@@ -11,6 +11,10 @@ iced = { version = "0.14", features = ["canvas", "tokio", "markdown", "highlight
 # slow/stalled file read (network mount, cloud-sync placeholder) can never
 # freeze the UI, which `iced`'s own re-exports don't expose directly.
 iced_runtime = "0.14"
+# Re-parses Markdown tables cell by cell for the preview (`state::
+# markdown_tables`), whose rows iced's own `markdown::Row` keeps private.
+# Pinned to the version `iced`'s markdown feature already builds.
+pulldown-cmark = { version = "0.12", default-features = false }
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }

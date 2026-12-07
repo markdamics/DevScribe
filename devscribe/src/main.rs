@@ -4,6 +4,7 @@ mod density;
 mod fonts;
 mod fs_tree;
 mod fuzzy;
+mod keymap;
 mod logging;
 mod recent_projects;
 mod server_install;
@@ -36,12 +37,26 @@ const ICON_SIZE: u32 = 64;
 /// "Open in New Window" prompt actually gets its new window onto the right
 /// project: it launches a second copy of this same binary with the target
 /// path as its one CLI argument (see `main`), and that argument flows here.
+/// Window settings that let the desktop match our windows to
+/// `devscribe.desktop` (dock icon, grouping). On Wayland this sets the
+/// `app_id`, on X11 the `WM_CLASS` — iced leaves both empty by default, which
+/// makes docks show a generic "unknown" icon.
+pub fn platform_specific() -> window::settings::PlatformSpecific {
+    #[allow(clippy::needless_update)]
+    window::settings::PlatformSpecific {
+        #[cfg(target_os = "linux")]
+        application_id: "devscribe".to_string(),
+        ..Default::default()
+    }
+}
+
 fn boot(project_path: Option<PathBuf>) -> (State, Task<Message>) {
     let mut state = State::default();
     let (id, opened) = window::open(window::Settings {
         icon: Some(window_icon()),
         maximized: true,
         size: (1280.0, 800.0).into(),
+        platform_specific: platform_specific(),
         ..window::Settings::default()
     });
     state.main_window_id = Some(id);

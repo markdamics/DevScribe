@@ -8,14 +8,16 @@
 use devscribe_core::theme::Palette;
 use iced::font::Weight;
 use iced::widget::markdown::Catalog as _;
-use iced::widget::{button, column, container, image, markdown, rich_text, row, scrollable, text, Space};
+use iced::widget::text::Wrapping;
+use iced::widget::{button, column, container, image, markdown, rich_text, row, scrollable, table, text, Space};
 use iced::{Alignment, Border, Color, ContentFit, Element, Length, Padding};
+use std::cell::Cell;
 use std::path::Path;
 
 use crate::color::color;
 use crate::fonts;
 use crate::state::{
-    self, resolve_local_markdown_path, EditorState, MarkdownHeading, Message, Pane,
+    self, resolve_local_markdown_path, EditorState, MarkdownHeading, MarkdownTable, Message, Pane,
     MARKDOWN_PREVIEW_ZOOM_MAX, MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_STEP,
 };
 use crate::widgets;
@@ -185,9 +187,16 @@ fn style(p: Palette) -> markdown::Style {
     }
 }
 
+/// How preview text breaks: at word boundaries, and inside a word only when
+/// one alone is wider than the pane (a long URL, a hash, a path) — so no
+/// line is ever wider than the preview and nothing needs scrolling sideways.
+const PREVIEW_WRAPPING: Wrapping = Wrapping::WordOrGlyph;
+
 /// A `markdown::Viewer` that renders `Item::Image` for real, instead of
-/// iced's own default (just the alt text, boxed like a code block) —
-/// everything else is left at the trait's defaults. `Message` stays `Uri`,
+/// iced's own default (just the alt text, boxed like a code block), and
+/// keeps every block within the pane's width: iced's defaults put code
+/// blocks and tables in their own horizontal scrollables and break text
+/// only at spaces, so a long line, table or URL forced sideways scrolling. `Message` stays `Uri`,
 /// same as iced's own `markdown::view`: link-click routing happens via
 /// `.map` at the call site (`view`, below), not here, since a link's
 /// destination pane isn't known until then.
@@ -202,6 +211,14 @@ struct PreviewViewer<'a> {
     /// so a resized image tracks the same zoom control rather than always
     /// filling the pane edge-to-edge regardless of it.
     zoom: f32,
+    /// `EditorState::markdown_tables` — every table's cells, in document
+    /// order. iced keeps `markdown::Row`'s cells private, so `table` below
+    /// lays each table out from these instead, matched up by `next_table`.
+    tables: &'a [MarkdownTable],
+    /// How many `table` calls this render has made so far — the index of
+    /// the next table in `tables`. The renderer visits items in document
+    /// order, the same order `markdown_tables` collected them in.
+    next_table: Cell<usize>,
 }
 
 /// A local image's width at 100% zoom, before the pane's own available
@@ -236,13 +253,117 @@ impl<'a> markdown::Viewer<'a, markdown::Uri> for PreviewViewer<'a> {
                 .into();
         };
 
+        // At most `IMAGE_BASE_WIDTH * zoom`, but never wider than the pane:
+        // a fixed width used to overflow a narrow preview.
+        container(image::Image::new(path).width(Length::Fill).content_fit(ContentFit::Contain))
+            .max_width(IMAGE_BASE_WIDTH * self.zoom)
+            .padding(settings.spacing.0 / 2.0)
+            .into()
+    }
+
+    /// iced's default paragraph, wrapping with `PREVIEW_WRAPPING`.
+    fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> Element<'a, markdown::Uri> {
+        rich_text(text.spans(settings.style))
+            .size(settings.text_size)
+            .wrapping(PREVIEW_WRAPPING)
+            .width(Length::Fill)
+            .on_link_click(Self::on_link_click)
+            .into()
+    }
+
+    /// iced's default heading (same sizes and top spacing), wrapping with
+    /// `PREVIEW_WRAPPING`.
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, markdown::Uri> {
+        use markdown::HeadingLevel as H;
+        let size = match level {
+            H::H1 => settings.h1_size,
+            H::H2 => settings.h2_size,
+            H::H3 => settings.h3_size,
+            H::H4 => settings.h4_size,
+            H::H5 => settings.h5_size,
+            H::H6 => settings.h6_size,
+        };
         container(
-            image::Image::new(path)
-                .width(Length::Fixed(IMAGE_BASE_WIDTH * self.zoom))
-                .content_fit(ContentFit::Contain),
+            rich_text(text.spans(settings.style))
+                .size(size)
+                .wrapping(PREVIEW_WRAPPING)
+                .width(Length::Fill)
+                .on_link_click(Self::on_link_click),
         )
-        .padding(settings.spacing.0 / 2.0)
+        .padding(Padding { top: if index > 0 { settings.text_size.0 / 2.0 } else { 0.0 }, ..Padding::ZERO })
         .into()
+    }
+
+    /// iced's default code block minus its horizontal scrollable: long
+    /// lines wrap inside the block instead, keeping their highlighting.
+    fn code_block(
+        &self,
+        settings: markdown::Settings,
+        _language: Option<&'a str>,
+        _code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> Element<'a, markdown::Uri> {
+        let lines = column(lines.iter().map(|line| {
+            rich_text(line.spans(settings.style))
+                .on_link_click(Self::on_link_click)
+                .font(settings.style.code_block_font)
+                .size(settings.code_size)
+                .wrapping(PREVIEW_WRAPPING)
+                .width(Length::Fill)
+                .into()
+        }))
+        .width(Length::Fill);
+        container(container(lines).padding(settings.code_size.0).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(settings.code_size.0 / 4.0)
+            .class(iced::Theme::code_block())
+            .into()
+    }
+
+    /// A table at the pane's width, every column sharing it equally so each
+    /// cell's text wraps, instead of iced's default (columns as wide as
+    /// their longest cell, inside a horizontal scrollable). Falls back to
+    /// that default if this table's re-parsed cells don't line up with what
+    /// iced parsed — a mismatch should never happen, but a scrolling table
+    /// beats a garbled one.
+    fn table(
+        &self,
+        settings: markdown::Settings,
+        columns: &'a [markdown::Column],
+        rows: &'a [markdown::Row],
+    ) -> Element<'a, markdown::Uri> {
+        let index = self.next_table.get();
+        self.next_table.set(index + 1);
+        let tables: &'a [MarkdownTable] = self.tables;
+        let Some(parsed) = tables.get(index).filter(|t| t.header.len() == columns.len() && t.rows.len() == rows.len()) else {
+            return markdown::table(self, settings, columns, rows);
+        };
+        let table_columns = columns.iter().enumerate().map(|(i, column)| {
+            table::column(markdown::items(self, settings, &parsed.header[i]), move |row: &'a Vec<Vec<markdown::Item>>| {
+                match row.get(i) {
+                    Some(cell) => markdown::items(self, settings, cell),
+                    None => text("").into(),
+                }
+            })
+            .width(Length::Fill)
+            .align_x(match column.alignment {
+                pulldown_cmark::Alignment::Center => iced::alignment::Horizontal::Center,
+                pulldown_cmark::Alignment::Right => iced::alignment::Horizontal::Right,
+                pulldown_cmark::Alignment::None | pulldown_cmark::Alignment::Left => iced::alignment::Horizontal::Left,
+            })
+        });
+        table(table_columns, &parsed.rows)
+            .width(Length::Fill)
+            .padding_x(settings.spacing.0)
+            .padding_y(settings.spacing.0 / 2.0)
+            .separator_x(0)
+            .into()
     }
 }
 
@@ -280,7 +401,7 @@ pub fn view(editor: &EditorState, pane: Pane, zoom: f32, p: Palette) -> Element<
         .padding([8.0, 12.0]);
 
     let settings = markdown::Settings::with_text_size(crate::text_scale::px(15.0) * zoom, style(p));
-    let viewer = PreviewViewer { base_dir: editor.path.parent(), zoom };
+    let viewer = PreviewViewer { base_dir: editor.path.parent(), zoom, tables: &editor.markdown_tables, next_table: Cell::new(0) };
     let rendered = markdown::view_with(content.items(), settings, &viewer)
         .map(move |url| Message::OpenMarkdownLink { pane, url });
 

@@ -1,5 +1,6 @@
 //! Persisted app-level settings: every value the Settings panel exposes —
-//! theme mode + accent, chrome density, UI/editor font size, tab size,
+//! theme mode + accent, syntax theme + its editor-look toggles, chrome
+//! style, chrome density, UI/editor font size, tab size,
 //! line-number visibility, word wrap, and the Explorer/Editor/Toolchains
 //! toggles — in one JSON file under
 //! `~/.config/devscribe/`, loaded once at startup, best-effort on write (a
@@ -9,7 +10,7 @@
 //! `Message` arm, so no such change can silently forget to save.
 use crate::density::Density;
 use crate::state::ChatMode;
-use devscribe_core::theme::{Accent, ThemeMode};
+use devscribe_core::theme::{Accent, ChromeStyle, SyntaxTheme, ThemeMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,26 @@ pub struct Settings {
     /// The "High Contrast" toggle (roadmap item 11) — see
     /// `theme::apply_high_contrast`.
     pub high_contrast: bool,
+    /// The editor's syntax-highlighting color scheme — see
+    /// `theme::apply_syntax_theme`.
+    pub syntax_theme: SyntaxTheme,
+    /// Paints the editor pane with the syntax theme's own background
+    /// (`Palette::editor_bg`) instead of the chrome's `bg_canvas`.
+    pub syntax_theme_background: bool,
+    /// Comments and keywords in the bundled italic face, the way
+    /// solarized-osaka.nvim styles them.
+    pub italic_syntax: bool,
+    /// Hybrid gutter numbers (Neovim `number` + `relativenumber`): the
+    /// cursor line shows its real number, every other line its distance.
+    pub relative_line_numbers: bool,
+    /// todo-comments.nvim-style badges on `TODO`/`FIXME`/`HACK`/`NOTE`
+    /// and friends inside comments.
+    pub todo_highlights: bool,
+    /// nvim-highlight-colors-style swatches: `#rrggbb`/`rgb(...)` literals
+    /// painted in the color they name.
+    pub color_previews: bool,
+    /// Tab bar / status bar / popup look — see `theme::ChromeStyle`.
+    pub chrome_style: ChromeStyle,
     pub density: Density,
     pub ui_font_scale: f32,
     pub editor_font_size: f32,
@@ -76,6 +97,13 @@ impl Default for Settings {
             accent: Accent::default(),
             custom_accent: None,
             high_contrast: false,
+            syntax_theme: SyntaxTheme::default(),
+            syntax_theme_background: true,
+            italic_syntax: true,
+            relative_line_numbers: false,
+            todo_highlights: true,
+            color_previews: true,
+            chrome_style: ChromeStyle::default(),
             density: Density::default(),
             ui_font_scale: crate::state::UI_FONT_SCALE_DEFAULT,
             editor_font_size: crate::state::EDITOR_FONT_SIZE_DEFAULT,
@@ -128,6 +156,20 @@ struct SettingsFile {
     custom_accent: Option<(u8, u8, u8)>,
     #[serde(default)]
     high_contrast: bool,
+    #[serde(default)]
+    syntax_theme: String,
+    #[serde(default = "default_true")]
+    syntax_theme_background: bool,
+    #[serde(default = "default_true")]
+    italic_syntax: bool,
+    #[serde(default)]
+    relative_line_numbers: bool,
+    #[serde(default = "default_true")]
+    todo_highlights: bool,
+    #[serde(default = "default_true")]
+    color_previews: bool,
+    #[serde(default)]
+    chrome_style: String,
     #[serde(default)]
     density: String,
     #[serde(default = "default_ui_font_scale")]
@@ -228,6 +270,28 @@ fn accent_from_key(key: &str) -> Option<Accent> {
     Accent::ALL.into_iter().find(|accent| accent_key(*accent) == key)
 }
 
+fn syntax_theme_key(syntax: SyntaxTheme) -> &'static str {
+    match syntax {
+        SyntaxTheme::SolarizedOsaka => "SolarizedOsaka",
+        SyntaxTheme::Maho => "Maho",
+    }
+}
+
+fn syntax_theme_from_key(key: &str) -> Option<SyntaxTheme> {
+    SyntaxTheme::ALL.into_iter().find(|syntax| syntax_theme_key(*syntax) == key)
+}
+
+fn chrome_style_key(style: ChromeStyle) -> &'static str {
+    match style {
+        ChromeStyle::Neovim => "Neovim",
+        ChromeStyle::Maho => "Maho",
+    }
+}
+
+fn chrome_style_from_key(key: &str) -> Option<ChromeStyle> {
+    ChromeStyle::ALL.into_iter().find(|style| chrome_style_key(*style) == key)
+}
+
 fn density_key(density: Density) -> &'static str {
     match density {
         Density::Compact => "Compact",
@@ -276,6 +340,13 @@ fn load_from(path: &Path) -> Option<Settings> {
         accent: accent_from_key(&file.accent).unwrap_or(defaults.accent),
         custom_accent: file.custom_accent,
         high_contrast: file.high_contrast,
+        syntax_theme: syntax_theme_from_key(&file.syntax_theme).unwrap_or(defaults.syntax_theme),
+        syntax_theme_background: file.syntax_theme_background,
+        italic_syntax: file.italic_syntax,
+        relative_line_numbers: file.relative_line_numbers,
+        todo_highlights: file.todo_highlights,
+        color_previews: file.color_previews,
+        chrome_style: chrome_style_from_key(&file.chrome_style).unwrap_or(defaults.chrome_style),
         density: density_from_key(&file.density).unwrap_or(defaults.density),
         ui_font_scale: file.ui_font_scale,
         editor_font_size: file.editor_font_size,
@@ -320,6 +391,13 @@ fn save_to(path: &Path, settings: &Settings) {
         accent: accent_key(settings.accent).to_string(),
         custom_accent: settings.custom_accent,
         high_contrast: settings.high_contrast,
+        syntax_theme: syntax_theme_key(settings.syntax_theme).to_string(),
+        syntax_theme_background: settings.syntax_theme_background,
+        italic_syntax: settings.italic_syntax,
+        relative_line_numbers: settings.relative_line_numbers,
+        todo_highlights: settings.todo_highlights,
+        color_previews: settings.color_previews,
+        chrome_style: chrome_style_key(settings.chrome_style).to_string(),
         density: density_key(settings.density).to_string(),
         ui_font_scale: settings.ui_font_scale,
         editor_font_size: settings.editor_font_size,

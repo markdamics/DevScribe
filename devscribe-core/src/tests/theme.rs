@@ -198,3 +198,92 @@ fn high_contrast_never_reduces_text_or_hairline_contrast() {
         }
     }
 }
+
+/// `Maho`'s tokens are the ones `palette_from_ramp` bakes in, so applying
+/// it must change nothing at all — not just the syntax fields.
+#[test]
+fn maho_syntax_theme_is_a_no_op() {
+    for mode in ThemeMode::ALL {
+        let p = palette(mode, Accent::Tsuki);
+        assert_eq!(apply_syntax_theme(p, mode, SyntaxTheme::Maho), p);
+    }
+}
+
+/// Solarized Osaka swaps the syntax hues for Solarized's accents and
+/// restyles the editor surface, but leaves the Maho chrome tokens — every
+/// background, surface, text, border, accent and status color outside the
+/// editor — alone: it's an editor scheme, not a UI theme.
+#[test]
+fn solarized_osaka_leaves_chrome_tokens_alone() {
+    for mode in ThemeMode::ALL {
+        let base = palette(mode, Accent::Fuji);
+        let p = apply_syntax_theme(base, mode, SyntaxTheme::SolarizedOsaka);
+        approx(p.syntax_keyword, Rgba::hex(0x849900), "keyword = green");
+        approx(p.syntax_type, Rgba::hex(0xB28500), "type = yellow");
+        approx(p.syntax_function, Rgba::hex(0x268BD3), "function = blue");
+        approx(p.syntax_string, Rgba::hex(0x29A298), "string = cyan");
+        approx(p.syntax_macro, Rgba::hex(0xDB302D), "macro = PreProc red");
+        let chrome = |q: &Palette| {
+            (
+                [q.bg_canvas, q.bg_base, q.surface_card, q.surface_raised, q.surface_sunken, q.surface_inset, q.surface_hover],
+                [q.text_strong, q.text_body, q.text_muted, q.text_faint, q.text_inverse, q.text_accent, q.text_seal],
+                [q.border_hairline, q.border_strong, q.border_accent, q.border_focus],
+                [q.accent_solid, q.accent_solid_hover, q.accent_quiet, q.accent_on, q.seal_solid],
+                [q.status_success, q.status_warning, q.status_danger, q.status_info],
+            )
+        };
+        assert_eq!(chrome(&p), chrome(&base), "{mode}: a chrome token changed");
+    }
+}
+
+/// The Osaka editor surface: `Normal` bg base04, `CursorLine` base03,
+/// `LineNr` yellow700, `CursorLineNr` orange — and a selection that stays
+/// distinguishable from the cursor-line band it most often sits on.
+#[test]
+fn solarized_osaka_editor_surface_matches_its_highlight_groups() {
+    let p = apply_syntax_theme(palette(ThemeMode::Dark, Accent::Tsuki), ThemeMode::Dark, SyntaxTheme::SolarizedOsaka);
+    approx(p.editor_bg, Rgba::hex(0x001419), "Normal bg = base04");
+    approx(p.editor_cursor_line, Rgba::hex(0x002C38), "CursorLine = base03");
+    approx(p.editor_line_number, Rgba::hex(0x664C00), "LineNr = yellow700");
+    approx(p.editor_line_number_active, Rgba::hex(0xC94C16), "CursorLineNr = orange");
+    approx(p.tab_active_bg, Rgba::hex(0xB28500), "active tab = yellow");
+    for mode in ThemeMode::ALL {
+        let q = apply_syntax_theme(palette(mode, Accent::Tsuki), mode, SyntaxTheme::SolarizedOsaka);
+        assert_ne!(q.editor_selection, q.editor_cursor_line, "{mode}");
+    }
+}
+
+/// `Maho` chrome keeps the popups exactly as they were before
+/// `ChromeStyle` existed; `Neovim` rounds them and lets 8% through.
+#[test]
+fn chrome_style_sets_popup_tokens() {
+    for mode in ThemeMode::ALL {
+        let base = palette(mode, Accent::Tsuki);
+        let maho = apply_chrome_style(base, ChromeStyle::Maho);
+        assert_eq!(maho, base, "{mode}: Maho chrome must be a no-op on a fresh palette");
+        let nvim = apply_chrome_style(base, ChromeStyle::Neovim);
+        assert!(nvim.popup_radius > maho.popup_radius);
+        assert!(nvim.popup_bg.a < 1.0 && nvim.popup_bg.a > 0.85, "{mode}: pumblend-ish alpha");
+        assert_eq!(nvim.popup_border.a, 1.0);
+    }
+}
+
+/// Solarized mirrors its base tones between modes: comments use the dimmer
+/// base01 on dark and base1 on light, never the same tone in both.
+#[test]
+fn solarized_osaka_comment_tone_follows_mode() {
+    let dark = apply_syntax_theme(palette(ThemeMode::Dark, Accent::Tsuki), ThemeMode::Dark, SyntaxTheme::SolarizedOsaka);
+    let light = apply_syntax_theme(palette(ThemeMode::Light, Accent::Tsuki), ThemeMode::Light, SyntaxTheme::SolarizedOsaka);
+    approx(dark.syntax_comment, Rgba::hex(0x576D74), "dark comment = base01");
+    approx(light.syntax_comment, Rgba::hex(0xADB7B7), "light comment = base1");
+}
+
+/// `syntax_text` was split out of `text_body`; under Maho the editor's
+/// plain code text must look exactly as it did before the split.
+#[test]
+fn maho_syntax_text_matches_body_text() {
+    for mode in ThemeMode::ALL {
+        let p = palette(mode, Accent::Tsuki);
+        assert_eq!(p.syntax_text, p.text_body, "{mode}");
+    }
+}

@@ -130,6 +130,216 @@ impl std::fmt::Display for Accent {
     }
 }
 
+/// The editor's syntax-highlighting color scheme — a third axis next to
+/// `ThemeMode`/`Accent`, overriding only the `syntax_*` and
+/// `bracket_pair_colors` tokens (see `apply_syntax_theme`), so the chrome
+/// keeps the Maho look whichever one is picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SyntaxTheme {
+    /// craftzdog's solarized-osaka.nvim: the Solarized accent hues
+    /// (green keywords, yellow types, blue functions, cyan strings, red
+    /// preprocessor) over muted base-tone comments and punctuation. Default.
+    #[default]
+    SolarizedOsaka,
+    /// The original "Cool Spectrum" blue/teal/green/amber set baked into
+    /// `palette_from_ramp`.
+    Maho,
+}
+
+impl SyntaxTheme {
+    pub const ALL: [SyntaxTheme; 2] = [SyntaxTheme::SolarizedOsaka, SyntaxTheme::Maho];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SyntaxTheme::SolarizedOsaka => "Solarized Osaka",
+            SyntaxTheme::Maho => "Default",
+        }
+    }
+}
+
+impl std::fmt::Display for SyntaxTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// How the app chrome around the editor is drawn — the tab bar, status
+/// bar and popups. Independent of `SyntaxTheme`, which supplies the colors
+/// either style paints with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChromeStyle {
+    /// Trapezoid tabs, a lualine-style status bar with a mode block, and
+    /// rounded translucent popups — the look of craftzdog's Neovim setup.
+    /// Default.
+    #[default]
+    Neovim,
+    /// The original Maho chrome: underlined tabs, a flat status bar and
+    /// square-cornered opaque popups.
+    Maho,
+}
+
+impl ChromeStyle {
+    pub const ALL: [ChromeStyle; 2] = [ChromeStyle::Neovim, ChromeStyle::Maho];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ChromeStyle::Neovim => "Neovim",
+            ChromeStyle::Maho => "Default",
+        }
+    }
+}
+
+impl std::fmt::Display for ChromeStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Sets the popup tokens for `style` (see `Palette::popup_bg`). Neovim's
+/// `pumblend = 10` is a 10% see-through popup; its border is
+/// `editor_line_number`, the same tone Osaka's `FloatBorder` (yellow700)
+/// shares with `LineNr`, so it follows whichever syntax theme set it.
+pub const fn apply_chrome_style(mut p: Palette, style: ChromeStyle) -> Palette {
+    match style {
+        ChromeStyle::Maho => {
+            p.popup_bg = p.bg_base;
+            p.popup_border = p.border_hairline;
+            p.popup_radius = 4.0;
+        }
+        ChromeStyle::Neovim => {
+            p.popup_bg = Rgba { a: 0.92, ..p.bg_base };
+            p.popup_border = Rgba { a: 1.0, ..p.editor_line_number };
+            p.popup_radius = 8.0;
+        }
+    }
+    p
+}
+
+/// solarized-osaka.nvim's palette (`lua/solarized-osaka/colors.lua`). The
+/// repo writes every color as `hsl(...)`; these are those values converted
+/// to hex, so they sit a step or two off Ethan Schoonover's reference
+/// Solarized hex. Accents are the `*500` shades, which the light variant
+/// keeps unchanged; only the base tones swap ends between modes.
+mod osaka {
+    pub const BASE04: u32 = 0x001419;
+    pub const BASE03: u32 = 0x002C38;
+    pub const BASE02: u32 = 0x063540;
+    pub const BASE01: u32 = 0x576D74;
+    pub const BASE00: u32 = 0x637981;
+    pub const BASE0: u32 = 0x9EABAC;
+    pub const BASE1: u32 = 0xADB7B7;
+    pub const BASE2: u32 = 0xEDE7D3;
+    pub const BASE3: u32 = 0xFDF5E2;
+    pub const BASE4: u32 = 0xFFFFFF;
+    pub const YELLOW: u32 = 0xB28500;
+    pub const ORANGE: u32 = 0xC94C16;
+    pub const RED: u32 = 0xDB302D;
+    pub const MAGENTA: u32 = 0xD23681;
+    pub const VIOLET: u32 = 0x6D71C4;
+    pub const BLUE: u32 = 0x268BD3;
+    pub const CYAN: u32 = 0x29A298;
+    pub const GREEN: u32 = 0x849900;
+    /// `yellow700`, Osaka's `LineNr` and `FloatBorder`.
+    pub const YELLOW700: u32 = 0x664C00;
+    /// `hsl(192, 81, 20)` — a step lighter than `base02`, Osaka's `Visual`.
+    /// `base02` sits so close to the `base03` cursor-line band that a
+    /// selection on the current line all but vanished in a GUI without a
+    /// terminal's own cell inversion to lean on.
+    pub const SELECTION_DARK: u32 = 0x0A4D5C;
+    /// Light-mode counterpart: a step darker than `base2`, the light
+    /// cursor-line band, for the same reason.
+    pub const SELECTION_LIGHT: u32 = 0xDFD7BC;
+}
+
+/// Overrides `p`'s syntax tokens with `syntax`'s scheme. `Maho` is a no-op,
+/// since its values are the ones `palette_from_ramp` already wrote. Applied
+/// last in `active_palette`, after `apply_high_contrast`, which leaves
+/// syntax tokens alone anyway.
+///
+/// Osaka's mapping follows its `groups/syntax.lua`/`treesitter.lua`:
+/// keywords and operators green, types yellow, functions blue, strings and
+/// numbers cyan, `PreProc` (macros, attributes) red, `Special` (builtin
+/// constants) orange, comments base01. `HighlightKind::Punctuation` covers
+/// operators and delimiters (both green there) as well as brackets
+/// (orange), so it takes green; brackets get their own colors from
+/// `bracket_pair_colors` when rainbow pairs are on.
+pub const fn apply_syntax_theme(mut p: Palette, mode: ThemeMode, syntax: SyntaxTheme) -> Palette {
+    use osaka::*;
+    match syntax {
+        SyntaxTheme::Maho => {}
+        SyntaxTheme::SolarizedOsaka => {
+            // `M.light` swaps base01<->base1 and base00<->base0, and sets
+            // its own foreground to the darker base01 tone.
+            let (text, comment) = match mode {
+                ThemeMode::Dark => (BASE0, BASE01),
+                ThemeMode::Light => (BASE01, BASE1),
+            };
+            p.syntax_text = Rgba::hex(text);
+            p.syntax_keyword = Rgba::hex(GREEN);
+            p.syntax_type = Rgba::hex(YELLOW);
+            p.syntax_function = Rgba::hex(BLUE);
+            p.syntax_macro = Rgba::hex(RED);
+            p.syntax_string = Rgba::hex(CYAN);
+            p.syntax_number = Rgba::hex(CYAN);
+            p.syntax_comment = Rgba::hex(comment);
+            p.syntax_constant = Rgba::hex(ORANGE);
+            p.syntax_attribute = Rgba::hex(RED);
+            p.syntax_punctuation = Rgba::hex(GREEN);
+            // `groups/rainbow-delimiters.lua`'s hues minus red, which would
+            // read as an error marker on a bracket.
+            p.bracket_pair_colors = [
+                Rgba::hex(YELLOW),
+                Rgba::hex(BLUE),
+                Rgba::hex(VIOLET),
+                Rgba::hex(ORANGE),
+                Rgba::hex(CYAN),
+                Rgba::hex(GREEN),
+            ];
+            // todo-comments.nvim's defaults read Osaka's diagnostic colors:
+            // error red, info blue, warning yellow, hint cyan.
+            p.todo_colors = [Rgba::hex(RED), Rgba::hex(BLUE), Rgba::hex(YELLOW), Rgba::hex(CYAN)];
+
+            // `editor.lua`, with `M.light`'s end-to-end base swap for light.
+            p.mode_normal = Rgba::hex(BLUE);
+            p.mode_insert = Rgba::hex(GREEN);
+            p.mode_visual = Rgba::hex(MAGENTA);
+            p.editor_line_number_active = Rgba::hex(ORANGE);
+            p.tab_active_bg = Rgba::hex(YELLOW);
+            match mode {
+                ThemeMode::Dark => {
+                    p.editor_bg = Rgba::hex(BASE04);
+                    p.editor_cursor_line = Rgba::hex(BASE03);
+                    p.editor_selection = Rgba::hex(SELECTION_DARK);
+                    p.editor_line_number = Rgba::hex(YELLOW700);
+                    p.tab_active_fg = Rgba::hex(BASE4);
+                    p.tab_inactive_bg = Rgba::hex(BASE02);
+                    p.tab_inactive_fg = Rgba::hex(BASE0);
+                    p.statusline_bg = Rgba::hex(BASE03);
+                    p.statusline_section_bg = Rgba::hex(BASE02);
+                    p.statusline_fg = Rgba::hex(BASE1);
+                    p.mode_fg = Rgba::hex(BASE04);
+                }
+                ThemeMode::Light => {
+                    p.editor_bg = Rgba::hex(BASE3);
+                    p.editor_cursor_line = Rgba::hex(BASE2);
+                    p.editor_selection = Rgba::hex(SELECTION_LIGHT);
+                    // Light yellow700 swaps to yellow300, which washes out
+                    // on cream; the light base1 tone keeps digits legible.
+                    p.editor_line_number = Rgba::hex(BASE1);
+                    p.tab_active_fg = Rgba::hex(BASE04);
+                    p.tab_inactive_bg = Rgba::hex(BASE2);
+                    p.tab_inactive_fg = Rgba::hex(BASE00);
+                    p.statusline_bg = Rgba::hex(BASE2);
+                    p.statusline_section_bg = Rgba::hex(SELECTION_LIGHT);
+                    p.statusline_fg = Rgba::hex(BASE01);
+                    p.mode_fg = Rgba::hex(BASE4);
+                }
+            }
+        }
+    }
+    p
+}
+
 /// One accent's 5-step ramp (`--a-200`..`--a-600`), as raw hex — combined
 /// with `ThemeMode` in `palette()` to derive the mode-appropriate semantic
 /// accent tokens (dark reads `a400`/`a300`, light reads `a600`/`a500`, per
@@ -231,6 +441,10 @@ pub struct Palette {
     /// amber spectrum (two shades each) for the eight semantic token kinds;
     /// `comment`/`punctuation` stay neutral cool grays since desaturated
     /// chrome for those two is conventional regardless of theme.
+    /// Code text no capture claimed (identifiers, plain-text files) —
+    /// `text_body`'s value under Maho, split out so a syntax scheme can set
+    /// its own foreground without touching the chrome's body text.
+    pub syntax_text: Rgba,
     pub syntax_keyword: Rgba,
     pub syntax_type: Rgba,
     pub syntax_function: Rgba,
@@ -248,6 +462,49 @@ pub struct Palette {
     /// in ordinary code, chosen to read distinctly from both each other and
     /// the `syntax_*` token colors above rather than reusing any of them.
     pub bracket_pair_colors: [Rgba; 6],
+
+    /// todo-comments.nvim-style keyword badges inside comments, in
+    /// `[FIX, TODO, HACK, NOTE]` order — see `editor_canvas::todo_keyword`
+    /// for which words map to which slot.
+    pub todo_colors: [Rgba; 4],
+
+    /// The editor surface itself: pane background, current-line band,
+    /// selection fill and gutter digits. A syntax scheme can restyle these
+    /// along with its token colors (Osaka's `Normal`/`CursorLine`/`Visual`/
+    /// `LineNr`/`CursorLineNr` groups) without touching the rest of the
+    /// chrome, which keeps using `bg_canvas` and friends.
+    pub editor_bg: Rgba,
+    pub editor_cursor_line: Rgba,
+    pub editor_selection: Rgba,
+    pub editor_line_number: Rgba,
+    pub editor_line_number_active: Rgba,
+
+    /// `ChromeStyle::Neovim`'s tabline: the active tab is a solid block
+    /// (Osaka: bold base4 on yellow), the rest a muted one.
+    pub tab_active_bg: Rgba,
+    pub tab_active_fg: Rgba,
+    pub tab_inactive_bg: Rgba,
+    pub tab_inactive_fg: Rgba,
+
+    /// `ChromeStyle::Neovim`'s lualine-style status bar: the bar itself,
+    /// the inner `b`/`y` sections, and the outer `a`/`z` mode blocks, whose
+    /// color follows the editing mode (`mode_fg` is the text on them).
+    pub statusline_bg: Rgba,
+    pub statusline_section_bg: Rgba,
+    pub statusline_fg: Rgba,
+    pub mode_normal: Rgba,
+    pub mode_insert: Rgba,
+    pub mode_visual: Rgba,
+    pub mode_fg: Rgba,
+
+    /// Floating popups (completion, hover, signature help, palettes) — set
+    /// by `apply_chrome_style`: opaque with a hairline under Maho; rounded,
+    /// slightly see-through (`pumblend`) and with a `FloatBorder`-colored
+    /// edge under Neovim. `popup_radius` is geometry, not a color, but it
+    /// travels with the other two so every popup reads one source.
+    pub popup_bg: Rgba,
+    pub popup_border: Rgba,
+    pub popup_radius: f32,
 }
 
 pub const fn palette(mode: ThemeMode, accent: Accent) -> Palette {
@@ -283,6 +540,7 @@ pub fn apply_high_contrast(mut p: Palette) -> Palette {
     p.border_hairline = Rgba { a: 1.0, ..p.border_hairline.lerp(p.text_strong, 0.35) };
     p.border_strong = p.border_strong.lerp(p.text_strong, 0.35);
     p.border_focus = p.border_focus.lerp(p.text_strong, 0.2);
+    p.editor_line_number = Rgba { a: 1.0, ..p.editor_line_number.lerp(p.text_strong, 0.45) };
     p
 }
 
@@ -323,6 +581,7 @@ const fn palette_from_ramp(mode: ThemeMode, r: Ramp) -> Palette {
             status_danger: Rgba::hex(0xE4714D),
             status_info: Rgba::hex(r.a400),
 
+            syntax_text: Rgba::hex(0xDCE3EB),
             syntax_keyword: Rgba::hex(0x5C9EE6),
             syntax_type: Rgba::hex(0x4FC7B8),
             syntax_function: Rgba::hex(0x82B8F0),
@@ -342,6 +601,36 @@ const fn palette_from_ramp(mode: ThemeMode, r: Ramp) -> Palette {
                 Rgba::hex(0x4FC7B8),
                 Rgba::hex(0xE4714D),
             ],
+
+            todo_colors: [
+                Rgba::hex(0xE4714D),
+                Rgba::hex(r.a400),
+                Rgba::hex(0xC4963F),
+                Rgba::hex(0x6E9E7F),
+            ],
+
+            editor_bg: Rgba::hex(0x04060A),
+            editor_cursor_line: Rgba::hex_a(r.a400, 0.08),
+            editor_selection: Rgba::hex_a(r.a400, 0.6),
+            editor_line_number: Rgba::hex_a(0x8794A4, 0.6),
+            editor_line_number_active: Rgba::hex(0xF5F7FA),
+
+            tab_active_bg: Rgba::hex(r.a400),
+            tab_active_fg: Rgba::hex(0x070A0F),
+            tab_inactive_bg: Rgba::hex(0x111823),
+            tab_inactive_fg: Rgba::hex(0x8794A4),
+
+            statusline_bg: Rgba::hex(0x070A0F),
+            statusline_section_bg: Rgba::hex(0x111823),
+            statusline_fg: Rgba::hex(0x8794A4),
+            mode_normal: Rgba::hex(r.a400),
+            mode_insert: Rgba::hex(0x6E9E7F),
+            mode_visual: Rgba::hex(0xA99BD6),
+            mode_fg: Rgba::hex(0x070A0F),
+
+            popup_bg: Rgba::hex(0x070A0F),
+            popup_border: Rgba::hex_a(0x2E3B4C, 0.6),
+            popup_radius: 4.0,
         },
         ThemeMode::Light => Palette {
             bg_canvas: Rgba::hex(0xE9EDF3),
@@ -378,6 +667,7 @@ const fn palette_from_ramp(mode: ThemeMode, r: Ramp) -> Palette {
             status_danger: Rgba::hex(0xA84124),
             status_info: Rgba::hex(r.a600),
 
+            syntax_text: Rgba::hex(0x111823),
             syntax_keyword: Rgba::hex(0x2A5DB0),
             syntax_type: Rgba::hex(0x1F8880),
             syntax_function: Rgba::hex(0x1E7FB8),
@@ -397,6 +687,36 @@ const fn palette_from_ramp(mode: ThemeMode, r: Ramp) -> Palette {
                 Rgba::hex(0x1F8880),
                 Rgba::hex(0xA84124),
             ],
+
+            todo_colors: [
+                Rgba::hex(0xA84124),
+                Rgba::hex(r.a600),
+                Rgba::hex(0x9C7326),
+                Rgba::hex(0x4E7D5F),
+            ],
+
+            editor_bg: Rgba::hex(0xE9EDF3),
+            editor_cursor_line: Rgba::hex_a(r.a600, 0.08),
+            editor_selection: Rgba::hex_a(r.a600, 0.6),
+            editor_line_number: Rgba::hex_a(0x5A6879, 0.6),
+            editor_line_number_active: Rgba::hex(0x070A0F),
+
+            tab_active_bg: Rgba::hex(r.a600),
+            tab_active_fg: Rgba::hex(0xFFFFFF),
+            tab_inactive_bg: Rgba::hex(0xFFFFFF),
+            tab_inactive_fg: Rgba::hex(0x5A6879),
+
+            statusline_bg: Rgba::hex(0xF5F7FA),
+            statusline_section_bg: Rgba::hex(0xFFFFFF),
+            statusline_fg: Rgba::hex(0x5A6879),
+            mode_normal: Rgba::hex(r.a600),
+            mode_insert: Rgba::hex(0x4E7D5F),
+            mode_visual: Rgba::hex(0x5E4E92),
+            mode_fg: Rgba::hex(0xFFFFFF),
+
+            popup_bg: Rgba::hex(0xF5F7FA),
+            popup_border: Rgba::hex_a(0xB4C0CD, 0.502),
+            popup_radius: 4.0,
         },
     }
 }

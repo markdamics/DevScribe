@@ -5,7 +5,7 @@
 //! popup (`signature_help_view`) — a separate popup, but close enough in
 //! purpose (both are "help while typing a call") to share this module.
 use devscribe_core::lsp::{self, CompletionItem, CompletionItemKind};
-use devscribe_core::theme::Palette;
+use devscribe_core::theme::{ChromeStyle, Palette};
 use iced::font::Weight;
 use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Space};
 use iced::{Border, Element, Length, Padding};
@@ -25,6 +25,36 @@ const HEADER_HEIGHT: f32 = 78.0;
 /// single/double-letter glyphs rather than an icon font this app doesn't
 /// have. `None` for kinds too rare in practice to bother tagging (`Color`,
 /// `Folder`, `Event`, ...); those just show no tag.
+/// The syntax color a completion kind's tag is drawn in — blink.cmp colors
+/// its kind icons by the treesitter group the item would highlight as, so
+/// a method reads blue, a type yellow, a keyword green under Osaka.
+fn kind_color(kind: Option<CompletionItemKind>, p: Palette) -> devscribe_core::theme::Rgba {
+    let Some(kind) = kind else {
+        return p.accent_solid;
+    };
+    if kind == CompletionItemKind::METHOD || kind == CompletionItemKind::FUNCTION || kind == CompletionItemKind::CONSTRUCTOR {
+        p.syntax_function
+    } else if kind == CompletionItemKind::CLASS
+        || kind == CompletionItemKind::STRUCT
+        || kind == CompletionItemKind::INTERFACE
+        || kind == CompletionItemKind::ENUM
+    {
+        p.syntax_type
+    } else if kind == CompletionItemKind::FIELD || kind == CompletionItemKind::PROPERTY {
+        p.syntax_attribute
+    } else if kind == CompletionItemKind::CONSTANT || kind == CompletionItemKind::ENUM_MEMBER {
+        p.syntax_constant
+    } else if kind == CompletionItemKind::KEYWORD {
+        p.syntax_keyword
+    } else if kind == CompletionItemKind::MODULE {
+        p.syntax_macro
+    } else if kind == CompletionItemKind::SNIPPET {
+        p.syntax_string
+    } else {
+        p.accent_solid
+    }
+}
+
 fn kind_tag(kind: Option<CompletionItemKind>) -> Option<&'static str> {
     let kind = kind?;
     Some(if kind == CompletionItemKind::METHOD {
@@ -77,15 +107,27 @@ fn item_row(
     });
 
     let mut contents: Vec<Element<'static, Message>> = Vec::new();
-    if let Some(tag) = kind_tag(item.kind) {
-        contents.push(
-            text(tag)
-                .font(fonts::mono(Weight::Medium))
-                .size(crate::text_scale::px(11.0))
-                .color(color(p.accent_solid))
-                .into(),
-        );
-    }
+    // A fixed-width kind badge, blank for untagged kinds, so every label
+    // starts in the same column — blink.cmp's icon gutter.
+    let kind_rgba = kind_color(item.kind, p);
+    let has_tag = kind_tag(item.kind).is_some();
+    contents.push(
+        container(
+            text(kind_tag(item.kind).unwrap_or(""))
+                .font(fonts::mono(Weight::Bold))
+                .size(crate::text_scale::px(10.5))
+                .color(color(kind_rgba)),
+        )
+        .width(Length::Fixed(28.0))
+        .align_x(iced::Alignment::Center)
+        .padding([1.0, 0.0])
+        .style(move |_theme| container::Style {
+            background: has_tag.then(|| color(devscribe_core::theme::Rgba { a: 0.16, ..kind_rgba }).into()),
+            border: Border { radius: 3.0.into(), ..Border::default() },
+            ..container::Style::default()
+        })
+        .into(),
+    );
     contents.push(label.into());
     contents.push(Space::new().width(Length::Fill).into());
     if let Some(det) = detail {
@@ -151,16 +193,32 @@ fn doc_panel(item: &CompletionItem, p: Palette) -> Option<Element<'static, Messa
             .width(Length::Fixed(220.0))
             .padding(Padding { top: 8.0, right: 10.0, bottom: 8.0, left: 10.0 })
             .style(move |_theme| container::Style {
-                background: Some(color(p.bg_base).into()),
+                background: Some(color(p.popup_bg).into()),
                 border: Border {
-                    color: color(p.border_hairline),
+                    color: color(p.popup_border),
                     width: 1.0,
-                    radius: 4.0.into(),
+                    radius: p.popup_radius.into(),
                 },
                 ..container::Style::default()
             })
             .into(),
     )
+}
+
+/// One completion row's height: `item_row`'s 13px label at iced's default
+/// 1.3 line height plus its 5px top and bottom padding.
+fn row_height() -> f32 {
+    crate::text_scale::px(13.0) * 1.3 + 10.0
+}
+
+/// The completion list's height. Maho keeps its fixed 220px window;
+/// Neovim sizes to the items, capped at 10 rows (`pumheight = 10`), so a
+/// two-item list isn't a mostly empty box.
+fn list_height(items: usize, style: ChromeStyle) -> f32 {
+    match style {
+        ChromeStyle::Maho => 220.0,
+        ChromeStyle::Neovim => items.clamp(1, 10) as f32 * row_height(),
+    }
 }
 
 /// Footer key-hint strip shown under the completion list.
@@ -207,21 +265,22 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     let list = scrollable(column(rows))
         .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
         .style(widgets::scrollbar_style(p))
-        .height(Length::Fixed(220.0));
+        .height(Length::Fixed(list_height(items.len(), state.chrome_style)));
 
     let popup = container(column![list, widgets::hline(color(p.border_hairline)), key_hints(p)])
         .width(Length::Fixed(280.0))
         .style(move |_theme| container::Style {
-            background: Some(color(p.bg_base).into()),
+            background: Some(color(p.popup_bg).into()),
             border: Border {
-                color: color(p.border_hairline),
+                color: color(p.popup_border),
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: p.popup_radius.into(),
             },
             ..container::Style::default()
         });
 
-    let with_docs: Element<'static, Message> = match doc_panel(&items[selected], p) {
+    let docs_due = !editor.completion_docs_pending();
+    let with_docs: Element<'static, Message> = match doc_panel(&items[selected], p).filter(|_| docs_due) {
         Some(docs) => row![popup, docs].spacing(4.0).into(),
         None => popup.into(),
     };
@@ -311,11 +370,11 @@ pub fn signature_help_view(state: &State, p: Palette) -> Option<Element<'static,
     let popup = container(label_row)
         .padding(Padding { top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 })
         .style(move |_theme| container::Style {
-            background: Some(color(p.bg_base).into()),
+            background: Some(color(p.popup_bg).into()),
             border: Border {
-                color: color(p.border_hairline),
+                color: color(p.popup_border),
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: p.popup_radius.into(),
             },
             ..container::Style::default()
         });

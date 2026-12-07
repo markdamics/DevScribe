@@ -33,7 +33,33 @@ const TEXT_INSET: f32 = 4.0;
 const TOP_PAD: f32 = 12.0;
 
 
+/// The Neovim-inspired rendering toggles from Settings → Editor, bundled so
+/// the canvas (and its `CacheSig`) take one value rather than four loose
+/// flags. Every field only changes how already-known text is painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EditorLook {
+    /// Comments and keywords in `fonts::mono_italic`.
+    pub italic_syntax: bool,
+    /// Hybrid gutter numbers — see `gutter_number`.
+    pub relative_line_numbers: bool,
+    /// `TODO:`-style badges inside comments — see `scan_todo_keywords`.
+    pub todo_highlights: bool,
+    /// Color-literal swatches — see `scan_color_literals`.
+    pub color_previews: bool,
+}
+
 pub struct EditorCanvas {
+    pub look: EditorLook,
+    /// A leader sequence is open (`state::LeaderState`): every key this
+    /// canvas would otherwise type goes to `Message::LeaderKey` instead.
+    pub leader_active: bool,
+    /// `state::State::focus_request` — `(pane, generation)`. The canvas
+    /// applies a generation it hasn't seen on the next key event: focus if
+    /// it names this pane, release focus otherwise. iced gives a canvas no
+    /// way to be focused from outside, so this is how `s h`/`s l` move it.
+    pub focus_request: Option<(Pane, u64)>,
+    /// mini.diff's overlay (`g d`) — see `draw_diff_overlay_band`.
+    pub diff_overlay: bool,
     pub document: Document,
     pub cursor: CursorPos,
     pub selection: Option<(usize, usize)>,
@@ -159,6 +185,8 @@ pub struct EditorCanvas {
 #[derive(Default)]
 pub struct CanvasState {
     focused: bool,
+    /// The last `EditorCanvas::focus_request` generation applied.
+    focus_gen_seen: u64,
     modifiers: keyboard::Modifiers,
     /// `true` from a left-button press until its matching release — while
     /// set, further `CursorMoved` events extend the selection (drag-select).
@@ -205,6 +233,8 @@ const CLICK_STREAK_WINDOW: Duration = Duration::from_millis(450);
 /// blink no longer re-tessellates every glyph in the visible viewport.
 #[derive(Clone, PartialEq)]
 struct CacheSig {
+    look: EditorLook,
+    diff_overlay: bool,
     /// Together with `content_revision`, distinguishes one open file from
     /// another reusing the same `CanvasState` (tab switches reuse one canvas
     /// widget instance) — two distinct files can otherwise land on the same
@@ -260,6 +290,8 @@ impl EditorCanvas {
     /// on the pointer instead would have made the cache never hit.
     fn cache_signature(&self) -> CacheSig {
         CacheSig {
+            look: self.look,
+            diff_overlay: self.diff_overlay,
             path: self.document.path().map(std::path::Path::to_path_buf),
             content_revision: self.content_revision,
             highlights_ptr: Rc::as_ptr(&self.highlights) as usize,
@@ -391,6 +423,15 @@ impl EditorCanvas {
         let mut i = start_idx;
         while i < self.bracket_depths.len() && self.bracket_depths[i].byte_idx < content_end_byte {
             let rel = self.bracket_depths[i].byte_idx - content_start_byte;
+            // Defensive: an offset that's gone stale relative to the text
+            // (it should never, see `EditorState::shift_highlights`) must not
+            // be sliced at — inside a multi-byte char that panics and takes
+            // the whole editor down. An ASCII bracket byte is always its own
+            // char, so checking for one also guarantees `rel..rel + 1` is safe.
+            if rel < cursor_byte || !matches!(content.as_bytes()[rel], b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+                i += 1;
+                continue;
+            }
             if rel > cursor_byte {
                 let piece = &content[cursor_byte..rel];
                 fill(frame, piece, base_x + cursor_chars as f32 * char_width, base_color);
@@ -405,6 +446,129 @@ impl EditorCanvas {
         }
         if cursor_byte < content.len() {
             fill(frame, &content[cursor_byte..], base_x + cursor_chars as f32 * char_width, base_color);
+        }
+    }
+
+    /// mini.diff's overlay, body half: a full-width tint behind a changed
+    /// line — green for added, the warning hue for modified — and a red rule
+    /// along the top of a line that has `HEAD` lines deleted above it.
+    fn draw_diff_overlay_band(&self, frame: &mut Frame, line: usize, y: f32, width: f32) {
+        let p = self.palette;
+        let Some(mark) = self.gutter_marks.get(line).and_then(Option::as_ref) else {
+            return;
+        };
+        let text_w = width - GUTTER_WIDTH;
+        match mark {
+            GutterMark::Added => {
+                frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, self.line_height())), tint(p.status_success, 0.14));
+            }
+            GutterMark::Modified { .. } => {
+                frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, self.line_height())), tint(p.status_warning, 0.12));
+            }
+            GutterMark::RemovedAbove { .. } => {
+                frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, 1.5)), tint(p.status_danger, 0.8));
+            }
+        }
+    }
+
+    /// mini.diff's overlay, text half: what the line replaced in `HEAD`,
+    /// dimmed after the line's end — `− old text` for a modified line,
+    /// `− N deleted: first line` above a deletion. The canvas lays out one
+    /// row per buffer line, so the removed text rides alongside rather than
+    /// as real virtual lines; mini.diff's `╱` filler marks the gap.
+    fn draw_diff_overlay_ghost(&self, frame: &mut Frame, line: usize, end_x: f32, y: f32, width: f32) {
+        let p = self.palette;
+        let label = match self.gutter_marks.get(line).and_then(Option::as_ref) {
+            Some(GutterMark::Modified { head_text }) => format!("\u{2571}  \u{2212} {}", head_text.trim_end()),
+            Some(GutterMark::RemovedAbove { head_lines }) => {
+                let first = head_lines.first().map(|l| l.trim()).unwrap_or("");
+                format!("\u{2571}  \u{2212}{} deleted: {first}", head_lines.len())
+            }
+            _ => return,
+        };
+        let x = end_x + self.char_width() * 2.0;
+        if x > width {
+            return;
+        }
+        frame.fill_text(Text {
+            content: label,
+            position: Point::new(x, y),
+            color: tint(p.status_danger, 0.75),
+            size: Pixels(self.font_size),
+            line_height: LineHeight::Absolute(Pixels(self.line_height())),
+            font: fonts::mono_italic(),
+            align_y: Vertical::Top,
+            ..Text::default()
+        });
+    }
+
+    /// The `HighlightKind` of the syntax span covering absolute byte `byte`
+    /// — `highlight_kind_at`'s byte-offset twin, for the per-row overlay
+    /// pass, which already works in bytes.
+    fn highlight_kind_at_byte(&self, byte: usize) -> Option<HighlightKind> {
+        let idx = self.highlights.partition_point(|s| s.end <= byte);
+        self.highlights.get(idx).filter(|s| s.start <= byte).map(|s| s.kind)
+    }
+
+    /// Paints `EditorLook`'s badge-style highlights over one already-drawn
+    /// visual row (`row_text`, starting at absolute byte
+    /// `row_start_byte_abs`): todo-comments' keyword badges and
+    /// nvim-highlight-colors' swatches. Both are an opaque fill with the
+    /// matched text redrawn on top in a contrasting color, so they fully
+    /// cover the syntax-colored glyphs underneath rather than blending
+    /// with them — which is also why this runs after the row's text, not
+    /// before it.
+    fn draw_row_overlays(&self, frame: &mut Frame, row_text: &str, row_start_byte_abs: usize, x0: f32, y: f32, max_x: f32) {
+        if !self.look.todo_highlights && !self.look.color_previews {
+            return;
+        }
+        let p = self.palette;
+        let mut badges: Vec<(usize, usize, Rgba, Rgba)> = Vec::new();
+        if self.look.todo_highlights {
+            // Only inside comments: a `TODO:` in a string or identifier is
+            // data, not a note. With no grammar at all there's nothing to
+            // tell the two apart, so plain-text files get no badges.
+            for (start, end, slot) in scan_todo_keywords(row_text) {
+                if self.highlight_kind_at_byte(row_start_byte_abs + start) == Some(HighlightKind::Comment) {
+                    let fill = p.todo_colors[slot];
+                    badges.push((start, end, fill, Rgba { a: 1.0, ..p.editor_bg }));
+                }
+            }
+        }
+        if self.look.color_previews {
+            for (start, end, swatch) in scan_color_literals(row_text) {
+                badges.push((start, end, swatch, contrast_text(swatch)));
+            }
+        }
+        if badges.is_empty() {
+            return;
+        }
+
+        let char_width = self.char_width();
+        let line_height = self.line_height();
+        let bold = fonts::mono(iced::font::Weight::Bold);
+        for (start, end, fill, fg) in badges {
+            let col = row_text[..start].chars().count();
+            let bx = x0 + col as f32 * char_width;
+            if bx > max_x {
+                continue;
+            }
+            let piece = &row_text[start..end];
+            let width = piece.chars().count() as f32 * char_width;
+            frame.fill(
+                &Path::rounded_rectangle(Point::new(bx - 1.0, y + 1.0), Size::new(width + 2.0, line_height - 2.0), 2.5.into()),
+                color(fill),
+            );
+            frame.fill_text(Text {
+                content: piece.to_string(),
+                position: Point::new(bx, y),
+                color: color(fg),
+                size: Pixels(self.font_size),
+                line_height: LineHeight::Absolute(Pixels(line_height)),
+                font: bold,
+                align_y: Vertical::Top,
+                ..Text::default()
+            });
         }
     }
 
@@ -564,6 +728,17 @@ impl EditorCanvas {
             };
         }
 
+        // `Alt+]`/`Alt+[`: next/previous occurrence of the identifier under
+        // the cursor (snacks.nvim's `]]`/`[[`, which a non-modal editor
+        // can't bind bare without eating the typed brackets).
+        if modifiers.alt()
+            && !modifiers.command()
+            && let Key::Character(c) = key.as_ref()
+            && (c == "]" || c == "[")
+        {
+            return publish(Message::EditorJumpOccurrence { forward: c == "]", pane });
+        }
+
         // Same reasoning as `plain` above, now for the `text` payload: Ctrl+S
         // shouldn't type an "s".
         if !plain {
@@ -600,6 +775,7 @@ impl EditorCanvas {
         let char_width = self.char_width();
 
         let mono = fonts::mono(iced::font::Weight::Normal);
+        let mono_italic = fonts::mono_italic();
 
         // Only the lines that could plausibly be visible need geometry —
         // `bounds` covers the whole (fixed-height) document, so without
@@ -768,8 +944,12 @@ impl EditorCanvas {
                             Point::new(GUTTER_WIDTH, y),
                             Size::new(bounds.width - GUTTER_WIDTH, line_height),
                         ),
-                        tint(p.accent_solid, 0.08),
+                        color(p.editor_cursor_line),
                     );
+                }
+
+                if self.diff_overlay {
+                    self.draw_diff_overlay_band(frame, line, y, bounds.width);
                 }
 
                 let row_start_idx = line_start_idx + row_start_char;
@@ -796,7 +976,7 @@ impl EditorCanvas {
                         Point::new(x0, y),
                         Size::new((x1 - x0).max(char_width * 0.4), line_height),
                     );
-                    frame.fill(&rect, tint(p.accent_solid, 0.6));
+                    frame.fill(&rect, color(p.editor_selection));
                 }
 
                 for (i, (start, end)) in find_visible.iter().enumerate() {
@@ -950,14 +1130,18 @@ impl EditorCanvas {
                     // a line number.
                     if armed || self.show_line_numbers {
                         frame.fill_text(Text {
-                            content: if armed { "Revert".to_string() } else { (line + 1).to_string() },
+                            content: if armed {
+                                "Revert".to_string()
+                            } else {
+                                gutter_number(line, self.cursor.line, self.look.relative_line_numbers).to_string()
+                            },
                             position: Point::new(GUTTER_WIDTH - if armed { 4.0 } else { 14.0 }, y),
                             color: if armed {
                                 color(p.status_danger)
                             } else if is_cursor_line {
-                                color(p.text_strong)
+                                color(p.editor_line_number_active)
                             } else {
-                                tint(p.text_muted, 0.6)
+                                color(p.editor_line_number)
                             },
                             size: Pixels(if armed { 10.0 } else { 11.0 }),
                             line_height: LineHeight::Absolute(Pixels(line_height)),
@@ -991,7 +1175,7 @@ impl EditorCanvas {
                             row_start_byte_abs,
                             text_x0,
                             y,
-                            color(p.text_body),
+                            color(p.syntax_text),
                             font_size,
                             line_height,
                             mono,
@@ -1015,7 +1199,10 @@ impl EditorCanvas {
                             let span = self.highlights[idx];
                             let seg_start = span.start.max(row_start_byte_abs) - line_start_byte;
                             let seg_end = span.end.min(row_end_byte_abs) - line_start_byte;
-                            if seg_start < seg_end {
+                            // Same defensive guard as `fill_span_text`'s: a
+                            // span boundary off a char boundary is skipped
+                            // for this frame rather than panicking.
+                            if seg_start < seg_end && text.is_char_boundary(seg_start) && text.is_char_boundary(seg_end) {
                                 if seg_start < walked_bytes {
                                     // Defensive: an out-of-order span would make
                                     // the forward walk wrong, so restart it.
@@ -1034,12 +1221,21 @@ impl EditorCanvas {
                                     highlight_color(span.kind, p),
                                     font_size,
                                     line_height,
-                                    mono,
+                                    if self.look.italic_syntax && matches!(span.kind, HighlightKind::Comment | HighlightKind::Keyword) {
+                                        mono_italic
+                                    } else {
+                                        mono
+                                    },
                                 );
                             }
                             idx += 1;
                         }
                     }
+                    self.draw_row_overlays(frame, row_text, row_start_byte_abs, text_x0, y, bounds.width);
+                }
+                if self.diff_overlay && row_is_last {
+                    let end_x = text_x0 + (row_end_char - row_start_char) as f32 * char_width;
+                    self.draw_diff_overlay_ghost(frame, line, end_x, y, bounds.width);
                 }
 
                 // Inline type hints (roadmap item 13) — dimmed ghost text
@@ -1543,8 +1739,30 @@ impl canvas::Program<Message> for EditorCanvas {
                 ..
             }) => {
                 state.modifiers = *modifiers;
+                if let Some((pane, generation)) = self.focus_request
+                    && generation != state.focus_gen_seen
+                {
+                    state.focus_gen_seen = generation;
+                    state.focused = pane == self.pane;
+                }
                 if !state.focused {
                     return None;
+                }
+                if self.leader_active {
+                    use keyboard::key::{Key, Named};
+                    if matches!(key, Key::Named(Named::Escape)) {
+                        return Some(canvas::Action::publish(Message::LeaderCancel).and_capture());
+                    }
+                    // Modifier-held keys still reach the app's own
+                    // shortcuts; everything else is swallowed so a sequence
+                    // never types into the buffer.
+                    if modifiers.command() || modifiers.control() || modifiers.alt() {
+                        return None;
+                    }
+                    return Some(match crate::state::leader_key_from(key, *modifiers, text.as_deref()) {
+                        Some(leader_key) => canvas::Action::publish(Message::LeaderKey(leader_key)).and_capture(),
+                        None => canvas::Action::capture(),
+                    });
                 }
                 self.handle_key(key, *modifiers, text.as_deref())
             }
@@ -1659,13 +1877,119 @@ fn draw_wavy_underline(frame: &mut Frame, x0: f32, x1: f32, y: f32, color: Color
     );
 }
 
+/// The gutter digit for `line` (0-based): its own 1-based number, or —
+/// with `relative` on, Neovim's `number` + `relativenumber` hybrid — its
+/// distance from `cursor_line`, keeping the real number on the cursor line
+/// itself so the absolute position is never lost.
+pub(crate) fn gutter_number(line: usize, cursor_line: usize, relative: bool) -> usize {
+    if relative && line != cursor_line { line.abs_diff(cursor_line) } else { line + 1 }
+}
+
+/// todo-comments.nvim's default keyword set, mapped onto
+/// `Palette::todo_colors`'s `[FIX, TODO, HACK, NOTE]` slots.
+fn todo_keyword(word: &str) -> Option<usize> {
+    Some(match word {
+        "FIX" | "FIXME" | "BUG" | "FIXIT" | "ISSUE" => 0,
+        "TODO" => 1,
+        "HACK" | "WARN" | "WARNING" | "XXX" => 2,
+        "NOTE" | "INFO" | "PERF" | "OPTIM" | "PERFORMANCE" | "OPTIMIZE" | "TEST" | "TESTING" | "PASSED" | "FAILED" => 3,
+        _ => return None,
+    })
+}
+
+/// Every `KEYWORD:` in `text` (todo-comments' own default pattern: an
+/// uppercase keyword from `todo_keyword`, at a word boundary, directly
+/// followed by a colon) as `(byte_start, byte_end, color_slot)`. The range
+/// covers the colon too, so the badge reads as `TODO:` rather than a bare
+/// word floating before its punctuation.
+pub(crate) fn scan_todo_keywords(text: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_uppercase() || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_uppercase() {
+            i += 1;
+        }
+        if i < bytes.len()
+            && bytes[i] == b':'
+            && let Some(slot) = todo_keyword(&text[start..i])
+        {
+            hits.push((start, i + 1, slot));
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// Every color literal in `text` nvim-highlight-colors would paint, as
+/// `(byte_start, byte_end, color)`: `#rgb`, `#rrggbb` and `#rrggbbaa` hex
+/// (not glued to a preceding word char, so `a#b12` or an HTML entity
+/// `&#123;` isn't one; not followed by another word char, so `#deadbeef1`
+/// isn't either), and CSS `rgb(r, g, b)` / `rgba(r, g, b, a)` with 0–255
+/// channels, comma- or space-separated.
+pub(crate) fn scan_color_literals(text: &str) -> Vec<(usize, usize, Rgba)> {
+    let bytes = text.as_bytes();
+    let mut hits = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'&')) {
+            let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            let glued = bytes.get(i + 1 + digits).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+            if !glued && matches!(digits, 3 | 6 | 8) {
+                let hex = &text[i + 1..i + 1 + digits];
+                let full = if digits == 3 { hex.chars().flat_map(|c| [c, c]).collect::<String>() } else { hex.to_string() };
+                if let Ok(v) = u32::from_str_radix(&full[..6], 16) {
+                    let a = if digits == 8 { u8::from_str_radix(&full[6..8], 16).map_or(1.0, |a| a as f32 / 255.0) } else { 1.0 };
+                    hits.push((i, i + 1 + digits, Rgba::hex_a(v, a)));
+                }
+                i += 1 + digits;
+                continue;
+            }
+        }
+        // Compared as bytes, not `text[i..]`: `i` walks every byte, so it
+        // regularly sits inside a multi-byte char, where slicing `text`
+        // panics. A match starts on ASCII `r`, so every slice below it is
+        // on a char boundary.
+        if (bytes[i..].starts_with(b"rgb(") || bytes[i..].starts_with(b"rgba("))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && let Some(close) = text[i..].find(')')
+        {
+            let open = text[i..].find('(').unwrap_or(0);
+            let args: Vec<&str> =
+                text[i + open + 1..i + close].split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|a| !a.is_empty()).collect();
+            let channels: Vec<u8> = args.iter().take(3).filter_map(|a| a.parse::<u8>().ok()).collect();
+            if channels.len() == 3 && (args.len() == 3 || args.len() == 4) {
+                let alpha = args.get(3).and_then(|a| a.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
+                hits.push((i, i + close + 1, Rgba { a: alpha, ..Rgba::from_rgb8(channels[0], channels[1], channels[2]) }));
+                i += close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    hits
+}
+
+/// Black or white, whichever reads better on `bg` — the swatch label color.
+/// Relative luminance with the sRGB coefficients; a translucent swatch is
+/// judged as if opaque, since its fill is what the eye reads the text on.
+fn contrast_text(bg: Rgba) -> Rgba {
+    let luminance = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b;
+    if luminance > 0.5 { Rgba::BLACK } else { Rgba::WHITE }
+}
+
 /// Maps a syntax category onto the current theme's dedicated `syntax_*`
 /// tokens — a wider, more mutually-distinct hue set than the chrome tokens
 /// (`accent_solid`, `status_info`, etc.) it used to borrow, which collapsed
 /// several kinds onto the same color (keyword and type were identical).
 pub(crate) fn highlight_color(kind: HighlightKind, p: Palette) -> Color {
     match kind {
-        HighlightKind::Default => color(p.text_body),
+        HighlightKind::Default => color(p.syntax_text),
         HighlightKind::Keyword => color(p.syntax_keyword),
         HighlightKind::Type => color(p.syntax_type),
         HighlightKind::Function => color(p.syntax_function),
@@ -1992,5 +2316,58 @@ mod tests {
             let byte_idx = char_to_byte(text, char_idx);
             assert_eq!(byte_to_char(text, byte_idx), char_idx, "char_idx {char_idx}");
         }
+    }
+
+    #[test]
+    fn gutter_number_is_hybrid_relative() {
+        assert_eq!(gutter_number(9, 9, true), 10, "cursor line keeps its real number");
+        assert_eq!(gutter_number(6, 9, true), 3);
+        assert_eq!(gutter_number(12, 9, true), 3);
+        assert_eq!(gutter_number(6, 9, false), 7);
+    }
+
+    #[test]
+    fn todo_keywords_need_a_colon_and_a_word_boundary() {
+        let text = "// TODO: fix FIXME: now, NOTE no colon, XTODO: glued, HACK:";
+        let hits: Vec<(&str, usize)> = scan_todo_keywords(text).into_iter().map(|(a, b, slot)| (&text[a..b], slot)).collect();
+        assert_eq!(hits, vec![("TODO:", 1), ("FIXME:", 0), ("HACK:", 2)]);
+        assert!(scan_todo_keywords("// Todo: lowercase isn't a keyword").is_empty());
+    }
+
+    #[test]
+    fn color_literals_cover_hex_and_rgb_forms() {
+        let text = r##"a: "#fff", b: #1a2b3c; c: #11223380 d: rgb(255, 0, 10) e: rgba(0 0 0 / 0.5)"##;
+        let hits: Vec<&str> = scan_color_literals(text).into_iter().map(|(a, b, _)| &text[a..b]).collect();
+        assert_eq!(hits, vec!["#fff", "#1a2b3c", "#11223380", "rgb(255, 0, 10)", "rgba(0 0 0 / 0.5)"]);
+
+        let (_, _, short) = scan_color_literals("#f80")[0];
+        assert_eq!(short, Rgba::hex(0xFF8800));
+        let (_, _, alpha) = scan_color_literals("#00000080")[0];
+        assert!((alpha.a - 128.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn color_literals_skip_lookalikes() {
+        for text in ["issue #12345", "a#fff", "&#123;", "#deadbeef1", "#ggg", "rgb(300, 0, 0)", "torgb(1, 2, 3)", "#12"] {
+            assert!(scan_color_literals(text).is_empty(), "{text}");
+        }
+    }
+
+    /// Regression: the scanner walks bytes, and once sliced `text` at each
+    /// of them, panicking the renderer on any non-ASCII line ("á").
+    #[test]
+    fn scanners_survive_multibyte_text() {
+        let text = "// Árvíztűrő tükörfúrógép: á #fff ünnep rgb(1, 2, 3) TODO: é";
+        let colors: Vec<&str> = scan_color_literals(text).into_iter().map(|(a, b, _)| &text[a..b]).collect();
+        assert_eq!(colors, vec!["#fff", "rgb(1, 2, 3)"]);
+        let todos: Vec<&str> = scan_todo_keywords(text).into_iter().map(|(a, b, _)| &text[a..b]).collect();
+        assert_eq!(todos, vec!["TODO:"]);
+        assert!(scan_color_literals("ááá#").is_empty());
+    }
+
+    #[test]
+    fn swatch_text_contrasts_with_its_fill() {
+        assert_eq!(contrast_text(Rgba::hex(0xFFFFFF)), Rgba::BLACK);
+        assert_eq!(contrast_text(Rgba::hex(0x001419)), Rgba::WHITE);
     }
 }

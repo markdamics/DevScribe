@@ -4530,6 +4530,29 @@ fn definition_event_routes_to_a_peek_when_one_is_pending_for_that_position() {
 }
 
 #[test]
+fn definition_event_still_routes_to_a_peek_after_the_mouse_has_since_left() {
+    // Regression test: the mouse leaving the position a peek's
+    // `GotoDefinition` was sent for (e.g. because the user clicked a
+    // different file in the sidebar while the request was still in flight)
+    // used to make the late-arriving reply get misread as an explicit "Go
+    // to Definition" query with zero results, surfacing a spurious "No
+    // definition found" toast right as the new file finished opening.
+    let files = TempFiles::new("definition-peek-outlives-hover-leave");
+    let mut state = State::default();
+    open_or_focus_file(&mut state, files.a.clone());
+    let uri = lsp::Url::from_file_path(&files.a).unwrap();
+    {
+        let editor = find_editor_mut(&mut state, &files.a).unwrap();
+        editor.mark_peek_requested(CursorPos { line: 0, col: 0 });
+        editor.clear_hover();
+    }
+
+    let _ = update(&mut state, Message::Lsp(LspEvent::Definition { uri, line: 0, character: 0, locations: vec![] }));
+
+    assert!(state.toasts.is_empty(), "a stale peek reply must never surface a toast, got: {:?}", state.toasts);
+}
+
+#[test]
 fn definition_event_jumps_normally_when_no_peek_is_pending() {
     let files = TempFiles::new("definition-jump-routing");
     std::fs::write(&files.b, "fn target() {}\n").unwrap();
@@ -4686,4 +4709,375 @@ fn ctrl_shift_m_toggles_a_bookmark_through_the_message_handler() {
 
     let _ = update(&mut state, Message::EditorToggleBookmark { pane: Pane::Primary });
     assert!(!find_editor(&state, &files.a).unwrap().bookmarks.contains(&1));
+}
+
+/// What `EditorCanvas::draw_content`/`fill_span_text` rely on when slicing
+/// each line's text: every rainbow-bracket offset points at an actual
+/// (single-byte) bracket, and every highlight span boundary is a char
+/// boundary. Either one failing is a `byte index N is not a char boundary`
+/// panic on the next frame, which takes the whole editor down.
+fn assert_render_offsets_valid(editor: &EditorState, context: &str) {
+    let text = editor.document.text().to_string();
+    for b in editor.bracket_depths.iter() {
+        assert!(
+            matches!(text.as_bytes().get(b.byte_idx), Some(b'(' | b')' | b'[' | b']' | b'{' | b'}')),
+            "{context}: bracket offset {} doesn't point at a bracket in {text:?}",
+            b.byte_idx
+        );
+    }
+    for span in editor.highlights.iter() {
+        assert!(
+            text.is_char_boundary(span.start) && text.is_char_boundary(span.end),
+            "{context}: highlight span {}..{} isn't on char boundaries in {text:?}",
+            span.start,
+            span.end
+        );
+    }
+}
+
+#[test]
+fn typing_over_a_selection_keeps_bracket_offsets_on_brackets() {
+    // Regression test: `bracket_depths` was only recomputed on the debounced
+    // reparse, never shifted by an edit, so replacing a multi-char selection
+    // left every later bracket offset pointing however many bytes off —
+    // often into the middle of a multi-byte char (`—`, `é`), which the
+    // renderer then sliced at and panicked, closing the editor.
+    let src = "fn a() { let s = 1; }\n// é — ü\nfn b(x: [u8; 2]) {}\n";
+    let mut editor = EditorState::new(Document::from_str(src), PathBuf::from("t.rs"));
+    assert!(!editor.bracket_depths.is_empty(), "test needs a highlighted Rust buffer");
+    editor.click(0, 9, false);
+    editor.click(0, 19, true);
+    editor.type_char('x');
+    assert_render_offsets_valid(&editor, "after typing over a selection");
+    editor.backspace();
+    assert_render_offsets_valid(&editor, "after backspace");
+    editor.select_all();
+    editor.click(0, 2, false);
+    editor.click(1, 4, true);
+    editor.insert_text("ééé");
+    assert_render_offsets_valid(&editor, "after pasting over a multi-line selection");
+}
+
+#[test]
+fn typing_over_multiple_selections_keeps_bracket_offsets_on_brackets() {
+    let src = "let ab = f(ab);\n// — é —\nlet ab2 = [ab];\n";
+    let mut editor = EditorState::new(Document::from_str(src), PathBuf::from("t.rs"));
+    editor.click(0, 5, false);
+    editor.select_next_occurrence();
+    editor.select_next_occurrence();
+    editor.select_next_occurrence();
+    assert!(!editor.extra_cursors.is_empty(), "test needs a multi-cursor selection");
+    editor.type_char('z');
+    assert_render_offsets_valid(&editor, "after typing over several selections");
+    editor.type_char('(');
+    assert_render_offsets_valid(&editor, "after wrapping several selections in brackets");
+}
+
+#[test]
+fn undo_and_redo_keep_render_offsets_in_step_with_the_restored_buffer() {
+    // `restore` swaps the whole document out but used to leave `highlights`
+    // and `bracket_depths` describing the pre-undo text until the next
+    // reparse — same char-boundary panic, via Ctrl+Z/Ctrl+Y.
+    let src = "fn a() { let s = \"é—ü\"; }\nfn b(x: [u8; 2]) {}\n";
+    let mut editor = EditorState::new(Document::from_str(src), PathBuf::from("t.rs"));
+    editor.click(0, 0, false);
+    editor.click(0, 9, true);
+    editor.type_char('x');
+    editor.reparse_now();
+    assert!(editor.undo());
+    assert_render_offsets_valid(&editor, "after undo");
+    editor.reparse_now();
+    assert!(editor.redo());
+    assert_render_offsets_valid(&editor, "after redo");
+}
+
+/// `active_palette` is what every view reads, so the syntax scheme has to be
+/// folded in there — and on top of high contrast, not discarded by it. Sets
+/// the field directly rather than sending `SetSyntaxTheme`, since that
+/// message persists to the real settings file.
+#[test]
+fn active_palette_applies_the_syntax_theme_over_high_contrast() {
+    let mut state = State::default();
+    state.high_contrast = true;
+    state.syntax_theme = SyntaxTheme::SolarizedOsaka;
+    let osaka = active_palette(&state);
+    state.syntax_theme = SyntaxTheme::Maho;
+    let maho = active_palette(&state);
+
+    assert_eq!(osaka.syntax_keyword, theme::Rgba::hex(0x849900));
+    assert_ne!(osaka.syntax_keyword, maho.syntax_keyword);
+    assert_eq!(osaka.text_muted, maho.text_muted, "chrome must not depend on the syntax theme");
+}
+
+#[test]
+fn palette_lists_every_syntax_theme() {
+    let state = State::default();
+    let entries = all_palette_entries(&state);
+    for syntax in SyntaxTheme::ALL {
+        assert!(
+            entries.iter().any(|e| matches!(e.action, PaletteAction::SetSyntaxTheme(s) if s == syntax)),
+            "no palette entry for {syntax}"
+        );
+    }
+}
+
+#[test]
+fn jump_to_occurrence_cycles_forward_and_back_with_wraparound() {
+    let mut editor = EditorState::new(Document::from_str("let foo = 1;\nlet bar = foo + foo;\n"), PathBuf::from("t.rs"));
+    editor.click(0, 5, false);
+    assert!(editor.jump_to_occurrence(true));
+    assert_eq!((editor.cursor.line, editor.cursor.col), (1, 10));
+    assert!(editor.jump_to_occurrence(true));
+    assert_eq!((editor.cursor.line, editor.cursor.col), (1, 16));
+    assert!(editor.jump_to_occurrence(true), "wraps past the last one");
+    assert_eq!((editor.cursor.line, editor.cursor.col), (0, 4));
+    assert!(editor.jump_to_occurrence(false), "and backwards past the first");
+    assert_eq!((editor.cursor.line, editor.cursor.col), (1, 16));
+}
+
+#[test]
+fn jump_to_occurrence_stays_put_on_a_lone_identifier() {
+    let mut editor = EditorState::new(Document::from_str("let foo = 1;\n"), PathBuf::from("t.rs"));
+    editor.click(0, 5, false);
+    assert!(!editor.jump_to_occurrence(true));
+    assert_eq!((editor.cursor.line, editor.cursor.col), (0, 5));
+}
+
+/// With "Theme background" off, Osaka still recolors the cursor line and
+/// gutter but the pane keeps the chrome's own background.
+#[test]
+fn active_palette_can_keep_the_chrome_background_under_osaka() {
+    let mut state = State::default();
+    state.syntax_theme = SyntaxTheme::SolarizedOsaka;
+    state.syntax_theme_background = true;
+    let themed = active_palette(&state);
+    state.syntax_theme_background = false;
+    let plain = active_palette(&state);
+    assert_eq!(themed.editor_bg, theme::Rgba::hex(0x001419));
+    assert_eq!(plain.editor_bg, theme::palette(state.theme_mode, state.accent).editor_bg);
+    assert_eq!(plain.editor_cursor_line, themed.editor_cursor_line);
+}
+
+#[test]
+fn active_palette_applies_the_chrome_style_last() {
+    let mut state = State::default();
+    state.chrome_style = ChromeStyle::Maho;
+    let maho = active_palette(&state);
+    state.chrome_style = ChromeStyle::Neovim;
+    let nvim = active_palette(&state);
+    assert_eq!(maho.popup_radius, 4.0);
+    assert!(nvim.popup_radius > maho.popup_radius);
+    // Neovim's float border follows the syntax theme's gutter tone.
+    assert_eq!(nvim.popup_border, theme::Rgba { a: 1.0, ..nvim.editor_line_number });
+}
+
+#[test]
+fn leader_sequence_runs_its_binding_and_closes() {
+    let files = TempFiles::new("leader-seq");
+    let mut state = State::default();
+    open_or_focus_file(&mut state, files.a.clone());
+    open_or_focus_file(&mut state, files.b.clone());
+    let _ = update(&mut state, Message::LeaderStart);
+    assert!(state.leader.is_some());
+    let _ = update(&mut state, Message::LeaderKey("<Tab>".into()));
+    assert!(state.leader.is_none(), "a complete sequence closes the layer");
+    assert_eq!(state.active_tab, Some(TabKey::File(files.a.clone())), "Tab wraps from the last tab to the first");
+}
+
+#[test]
+fn leader_prefix_waits_and_unknown_sequence_cancels() {
+    let mut state = State::default();
+    let _ = update(&mut state, Message::LeaderStart);
+    let _ = update(&mut state, Message::LeaderKey("g".into()));
+    assert_eq!(state.leader.as_ref().map(|l| l.seq.clone()), Some(vec!["g".to_string()]), "g is a prefix");
+    let _ = update(&mut state, Message::LeaderKey("z".into()));
+    assert!(state.leader.is_none(), "g z isn't bound");
+}
+
+#[test]
+fn stray_keys_without_a_leader_are_dropped() {
+    let mut state = State::default();
+    let _ = update(&mut state, Message::LeaderKey("t".into()));
+    assert!(state.leader.is_none());
+}
+
+#[test]
+fn escape_cancels_the_leader_before_anything_else() {
+    let mut state = State::default();
+    let _ = update(&mut state, Message::LeaderStart);
+    let _ = update(&mut state, Message::EscapePressed);
+    assert!(state.leader.is_none());
+}
+
+#[test]
+fn cycle_tab_steps_both_ways_with_wraparound() {
+    let files = TempFiles::new("cycle");
+    let mut state = State::default();
+    open_or_focus_file(&mut state, files.a.clone());
+    open_or_focus_file(&mut state, files.b.clone());
+    let _ = cycle_tab(&mut state, -1);
+    assert_eq!(state.active_tab, Some(TabKey::File(files.a.clone())));
+    let _ = cycle_tab(&mut state, -1);
+    assert_eq!(state.active_tab, Some(TabKey::File(files.b.clone())), "wraps backwards");
+}
+
+#[test]
+fn close_saved_tabs_keeps_active_dirty_and_pinned_tabs() {
+    let dir = std::env::temp_dir().join(format!("devscribe-close-saved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths: Vec<PathBuf> = ["clean.txt", "dirty.txt", "pinned.txt", "active.txt"].iter().map(|n| dir.join(n)).collect();
+    for p in &paths {
+        std::fs::write(p, "x").unwrap();
+    }
+    let mut state = State::default();
+    for p in &paths {
+        open_or_focus_file(&mut state, p.clone());
+    }
+    find_editor_mut(&mut state, &paths[1]).unwrap().insert_text("edit");
+    let _ = update(&mut state, Message::ToggleTabPinned(TabKey::File(paths[2].clone())));
+    close_saved_tabs(&mut state);
+    let open: Vec<TabKey> = state.open_tabs.iter().map(OpenTab::key).collect();
+    assert!(!open.contains(&TabKey::File(paths[0].clone())), "the clean background tab closes");
+    for kept in &paths[1..] {
+        assert!(open.contains(&TabKey::File(kept.clone())), "{kept:?} stays");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jump_to_hunk_visits_each_run_of_changes_once() {
+    let mut editor = EditorState::new(Document::from_str("a\nb\nc\nd\ne\nf\n"), PathBuf::from("t.txt"));
+    editor.gutter_marks = Rc::new(vec![
+        None,
+        Some(GutterMark::Added),
+        Some(GutterMark::Added),
+        None,
+        Some(GutterMark::Modified { head_text: "old".into() }),
+        None,
+    ]);
+    assert!(editor.jump_to_hunk(true));
+    assert_eq!(editor.cursor.line, 1);
+    assert!(editor.jump_to_hunk(true));
+    assert_eq!(editor.cursor.line, 4, "skips the rest of the first run");
+    assert!(editor.jump_to_hunk(true));
+    assert_eq!(editor.cursor.line, 1, "wraps");
+    assert!(editor.jump_to_hunk(false));
+    assert_eq!(editor.cursor.line, 4, "wraps backwards");
+
+    let mut clean = EditorState::new(Document::from_str("a\n"), PathBuf::from("t.txt"));
+    assert!(!clean.jump_to_hunk(true));
+}
+
+#[test]
+fn path_with_line_formats_relative_and_absolute() {
+    let root = PathBuf::from("/proj");
+    let path = PathBuf::from("/proj/src/main.rs");
+    assert_eq!(path_with_line(&path, &root, 11, false), "src/main.rs#L12");
+    assert_eq!(path_with_line(&path, &root, 0, true), "/proj/src/main.rs#L1");
+}
+
+#[test]
+fn markdown_code_block_tags_file_and_line_and_outfences_backticks() {
+    let root = PathBuf::from("/proj");
+    let block = markdown_code_block(&PathBuf::from("/proj/web/App.tsx"), &root, 4, "const a = 1;\n");
+    assert_eq!(block, "```tsx filename=\"web/App.tsx\" line=5\nconst a = 1;\n```\n");
+    let nested = markdown_code_block(&PathBuf::from("/proj/README.md"), &root, 0, "```sh\nls\n```");
+    assert!(nested.starts_with("````markdown "), "a fence longer than the content's own: {nested}");
+    assert_eq!(fence_language(&PathBuf::from("x.rs")), "rust");
+    assert_eq!(fence_language(&PathBuf::from("x.py")), "python");
+}
+
+#[test]
+fn completion_wants_parens_only_for_bare_callables() {
+    use devscribe_core::lsp::CompletionItemKind;
+    let mut editor = EditorState::new(Document::from_str("foo\nbar(x)\n"), PathBuf::from("t.rs"));
+    let item = |kind| CompletionItem { kind: Some(kind), ..CompletionItem::default() };
+    editor.click(0, 3, false);
+    assert!(completion_wants_parens(&item(CompletionItemKind::FUNCTION), "foo", &editor));
+    assert!(completion_wants_parens(&item(CompletionItemKind::METHOD), "foo", &editor));
+    assert!(!completion_wants_parens(&item(CompletionItemKind::FIELD), "foo", &editor), "not callable");
+    assert!(!completion_wants_parens(&item(CompletionItemKind::FUNCTION), "foo($1)", &editor), "already has parens");
+    editor.click(1, 3, false);
+    assert!(!completion_wants_parens(&item(CompletionItemKind::FUNCTION), "bar", &editor), "a ( already follows");
+}
+
+#[test]
+fn quick_open_scopes_list_recent_all_files_or_buffers() {
+    let files = TempFiles::new("scopes");
+    let mut state = State::default();
+    open_or_focus_file(&mut state, files.a.clone());
+    state.quick_open_scope = QuickOpenScope::Buffers;
+    assert_eq!(filtered_quick_open_entries(&state), vec![files.a.clone()]);
+    state.quick_open_scope = QuickOpenScope::AllFiles;
+    state.tree = vec![crate::fs_tree::Node::File {
+        name: "b.txt".into(),
+        path: files.b.clone(),
+        lang: crate::fs_tree::Lang::from_path(&files.b),
+    }];
+    let all = filtered_quick_open_entries(&state);
+    assert_eq!(all.first(), Some(&files.a), "recent files lead");
+    assert!(all.contains(&files.b), "then every file in the tree");
+    let _ = update(&mut state, Message::CloseQuickOpen);
+    assert_eq!(state.quick_open_scope, QuickOpenScope::Recent, "closing resets the scope");
+}
+
+#[test]
+fn pane_focus_requests_bump_their_generation() {
+    let mut state = State::default();
+    request_pane_focus(&mut state, Pane::Split);
+    let first = state.focus_request;
+    request_pane_focus(&mut state, Pane::Split);
+    assert_ne!(first, state.focus_request, "a repeat request is a new generation, so it applies again");
+    assert_eq!(state.active_pane, Pane::Split);
+    assert_eq!(leader_pane(&state), Pane::Primary, "no split open: actions fall back to the primary pane");
+}
+
+/// Plain text of a parsed preview cell, for asserting on `markdown_tables`.
+fn md_cell_text(items: &[iced::widget::markdown::Item]) -> String {
+    use iced::widget::markdown::Item;
+    let style = iced::widget::markdown::Style::from(iced::Theme::Light);
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Paragraph(text) | Item::Heading(_, text) => text.spans(style).iter().map(|s| s.text.to_string()).collect(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn markdown_tables_reads_every_cell_in_document_order() {
+    let text = "Intro\n\n| Name | Notes |\n|:--|--:|\n| `a` | a **very** long note |\n| b |  |\n\nmiddle\n\n| One |\n|---|\n| x |\n";
+    let tables = markdown_tables(text);
+    assert_eq!(tables.len(), 2);
+    let first = &tables[0];
+    assert_eq!(first.header.iter().map(|c| md_cell_text(c)).collect::<Vec<_>>(), vec!["Name", "Notes"]);
+    assert_eq!(first.rows.len(), 2);
+    assert_eq!(md_cell_text(&first.rows[0][0]), "a", "inline code keeps its text, pipes stripped");
+    assert_eq!(md_cell_text(&first.rows[0][1]), "a very long note", "inline formatting parses inside the cell");
+    assert_eq!(first.rows[1].len(), 2, "an empty cell is still a cell");
+    assert!(first.rows[1][1].is_empty());
+    assert_eq!(md_cell_text(&tables[1].rows[0][0]), "x");
+}
+
+/// The preview matches its re-parsed tables to iced's by count and shape,
+/// so the two parsers must agree on both for the wrapping layout to apply.
+#[test]
+fn markdown_tables_agree_with_iceds_own_table_items() {
+    use iced::widget::markdown::Item;
+    let text = "| a | b | c |\n|---|---|---|\n| 1 | 2 | 3 |\n| 4 | 5 | 6 |\n\n> | quoted | t |\n> |---|---|\n> | p | q |\n";
+    let content = iced::widget::markdown::Content::parse(text);
+    fn shapes(items: &[Item], out: &mut Vec<(usize, usize)>) {
+        for item in items {
+            match item {
+                Item::Table { columns, rows } => out.push((columns.len(), rows.len())),
+                Item::Quote(items) => shapes(items, out),
+                _ => {}
+            }
+        }
+    }
+    let mut iced_shapes = Vec::new();
+    shapes(content.items(), &mut iced_shapes);
+    let ours: Vec<(usize, usize)> = markdown_tables(text).iter().map(|t| (t.header.len(), t.rows.len())).collect();
+    assert_eq!(ours, iced_shapes);
 }

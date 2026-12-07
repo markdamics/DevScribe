@@ -11,7 +11,7 @@ use crate::ui::editor_canvas::{self, EditorCanvas};
 use crate::ui::{
     breadcrumb_bar, chat_panel, command_palette, completions, context_menu, diff_view, find_bar, flash,
     hover_popup, json_view, markdown_view, open_project_prompt, overview_ruler, quick_open, references_panel,
-    search_view, settings_panel, sidebar, status_bar, tab_bar, title_bar, toast, welcome,
+    search_view, settings_panel, sidebar, status_bar, tab_bar, title_bar, toast, welcome, which_key,
 };
 use crate::widgets;
 
@@ -101,6 +101,19 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     let show_line_numbers = state.show_line_numbers;
     let word_wrap = state.word_wrap;
     let font_size = state.editor_font_size;
+    let look = editor_canvas::EditorLook {
+        italic_syntax: state.italic_syntax,
+        relative_line_numbers: state.relative_line_numbers,
+        todo_highlights: state.todo_highlights,
+        color_previews: state.color_previews,
+    };
+    // incline.nvim hides a window's label while the cursor is on the line
+    // it would cover — the first visible one.
+    let incline_hidden = editor_canvas::first_visible_line(view.scroll_offset, font_size) == view.cursor.line;
+    let show_incline = state.split_tab.is_some() && matches!(pane, Pane::Primary | Pane::Split) && !incline_hidden;
+    let leader_active = state.leader.is_some();
+    let focus_request = state.focus_request;
+    let diff_overlay = state.diff_overlay;
     let scroll_offset = view.scroll_offset;
     // Roadmap item 18: which enclosing scopes have scrolled above the
     // viewport, pinned atop the content instead — see `EditorCanvas::
@@ -114,9 +127,13 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     // Position-checked here (not trusted from storage) — see
     // `GhostCompletion`'s own doc comment. Only the suggestion's first line
     // is shown; see `EditorCanvas::ghost_text`'s own doc comment for why.
+    // Hidden while the LSP completion popup is open: the two would both
+    // claim the cursor and `Tab` — blink.cmp turns its own ghost text off
+    // in that setup for the same reason. It comes back when the popup closes.
     let ghost_text = editor
         .ghost_completion
         .as_ref()
+        .filter(|_| editor.completions.is_none())
         .filter(|g| g.at == view.cursor)
         .and_then(|g| g.insert_text.lines().next())
         .filter(|line| !line.is_empty())
@@ -140,6 +157,10 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         });
 
         let program = EditorCanvas {
+            look,
+            leader_active,
+            focus_request,
+            diff_overlay,
             document: document.clone(),
             cursor,
             selection,
@@ -262,7 +283,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_theme| container::Style {
-            background: Some(color(p.bg_canvas).into()),
+            background: Some(color(p.editor_bg).into()),
             ..container::Style::default()
         });
 
@@ -292,7 +313,45 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         editor_area
     };
 
+    if show_incline {
+        let has_toggle = pane == Pane::Primary && view_mode_toggle(editor, p).is_some();
+        let positioned = container(incline_label(editor, pane == state::leader_pane(state), p))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_right(Length::Fill)
+            .padding(iced::Padding { top: if has_toggle { 44.0 } else { 8.0 }, right: overview_ruler::WIDTH + 10.0, bottom: 0.0, left: 0.0 });
+        return iced::widget::stack![editor_area, positioned].into();
+    }
+
     editor_area
+}
+
+/// incline.nvim's per-window tag, shown in each pane's top-right corner
+/// while the editor is split: the file's language badge and name, `[+]`
+/// when unsaved. The pane the leader layer targets (`leader_pane`) gets
+/// the solid active-tab colors, the other the muted inactive ones, so it's
+/// visible at a glance which side `g b` or `y f` would act on.
+fn incline_label(editor: &state::EditorState, focused: bool, p: Palette) -> Element<'static, Message> {
+    let (bg, fg) = if focused { (p.tab_active_bg, p.tab_active_fg) } else { (p.tab_inactive_bg, p.tab_inactive_fg) };
+    let fg = color(fg);
+    let code = crate::fs_tree::Lang::from_path(&editor.path).code(&editor.path);
+    let name = editor.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dirty = if editor.document.is_dirty() { " [+]" } else { "" };
+    container(
+        row![
+            widgets::lang_badge(code, fg, iced::Color { a: 0.18, ..fg }),
+            text(format!("{name}{dirty}")).font(fonts::mono(Weight::Bold)).size(crate::text_scale::px(12.0)).color(fg),
+        ]
+        .spacing(6.0)
+        .align_y(Alignment::Center),
+    )
+    .padding([3.0, 8.0])
+    .style(move |_theme| container::Style {
+        background: Some(iced::Color { a: 0.92, ..color(bg) }.into()),
+        border: iced::Border { radius: p.popup_radius.into(), ..iced::Border::default() },
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// The mockup's styled "no buffer open" state (item 22): a two-line message
@@ -547,6 +606,7 @@ pub fn view(state: &State, window: iced::window::Id) -> Element<'_, Message> {
     layers.extend(context_menu::rename_prompt_view(state, p));
     layers.extend(chat_panel::view_menu(state, p));
     layers.extend(chat_panel::actions_menu(state, p));
+    layers.extend(which_key::view(state, p));
     layers.extend(toast::view(state));
     layers.extend(flash::view(state));
 

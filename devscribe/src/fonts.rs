@@ -39,9 +39,20 @@ pub const fn mono(weight: Weight) -> Font {
     }
 }
 
+/// The editor's italic code face — comments and keywords when
+/// `State::italic_syntax` is on. Same family and advance width as `mono`,
+/// so swapping it in mid-line never shifts a column.
+pub const fn mono_italic() -> Font {
+    Font {
+        family: Family::Name(MONO),
+        style: iced::font::Style::Italic,
+        ..Font::MONOSPACE
+    }
+}
+
 /// Every embedded font file, to be registered with `Application::font` at
-/// startup. Only the weights the app actually uses are bundled (no italic —
-/// nothing in the UI renders it).
+/// startup. Only the weights the app actually uses are bundled, plus one
+/// regular-weight italic for the editor (`mono_italic`).
 pub const BYTES: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono-300.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-400.ttf"),
@@ -49,4 +60,5 @@ pub const BYTES: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono-600.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-700.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-800.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-400-Italic.ttf"),
 ];

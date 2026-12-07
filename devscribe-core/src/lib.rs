@@ -5,6 +5,7 @@ pub mod copilot_completion;
 pub mod diff;
 pub mod document;
 pub mod git;
+pub mod git_cli;
 pub mod lsp;
 pub mod outline;
 pub mod search;

@@ -343,6 +343,11 @@ pub struct EditorState {
     pub json_collapsed: HashSet<String>,
     pub json_text_mode: bool,
     pub markdown: Option<iced::widget::markdown::Content>,
+    /// Every table in `markdown`, in document order, re-parsed cell by cell
+    /// — see `markdown_tables`. Lets the preview lay tables out at the
+    /// pane's width with wrapping cells instead of iced's horizontally
+    /// scrolling default.
+    pub markdown_tables: Vec<MarkdownTable>,
     pub markdown_text_mode: bool,
     pub markdown_headings: Vec<MarkdownHeading>,
     pub markdown_toc_open: bool,
@@ -385,6 +390,10 @@ pub struct EditorState {
     completions_all: Option<Vec<CompletionItem>>,
     /// Keyboard-navigation index into `completions`.
     pub completion_selected: usize,
+    /// When `completion_selected` last changed (or the list last opened) —
+    /// the docs panel waits `COMPLETION_DOCS_DELAY` after it, so arrowing
+    /// quickly through the list doesn't flash a panel per row.
+    pub completion_selected_at: Instant,
     pub completion_anchor: CursorPos,
     pub ghost_completion: Option<GhostCompletion>,
     /// Active `textDocument/signatureHelp` popup, shown while typing a
@@ -419,8 +428,24 @@ pub struct EditorState {
     /// an explicit F12/"Go to Definition" (`Message::GoToDefinition` clears
     /// this before sending its own request, so it wins any race) — lets
     /// `LspEvent::Definition`'s handler tell which of the two a given reply
-    /// belongs to, since both ride the same request/event shape.
+    /// belongs to, since both ride the same request/event shape. Reset by
+    /// `hover_move`/`clear_hover` the moment the mouse leaves, since a
+    /// preview for a position no longer under the cursor shouldn't display
+    /// — see `peek_request_tag` for the longer-lived counterpart that keeps
+    /// the reply correctly identified as a peek even after that reset.
     peek_pending_for: Option<CursorPos>,
+    /// Mirrors `peek_pending_for` at the moment a peek request is sent, but
+    /// — unlike it — survives `hover_move`/`clear_hover` (only cleared when
+    /// the reply is consumed, or `clear_peek` supersedes it with a real F12
+    /// request). Opening a new file, clicking elsewhere, or otherwise moving
+    /// the mouse away while a peek's `GotoDefinition` is still in flight used
+    /// to clear `peek_pending_for` alone, which made `peek_requested_at`
+    /// return false for the reply that arrived moments later — so it fell
+    /// through to `apply_locations` and surfaced a "No definition found"
+    /// toast for a lookup the user never asked for. This field keeps that
+    /// identification intact regardless of what happened to the preview
+    /// display in the meantime.
+    peek_request_tag: Option<CursorPos>,
     /// The resolved preview and the position it's for, mirroring `hover`
     /// above — rendered by `hover_popup.rs` under the hover text.
     pub peek: Option<(CursorPos, PeekPreview)>,
@@ -472,6 +497,12 @@ pub struct UndoSnapshot {
     /// alongside the buffer so the dirty flag can be recomputed against
     /// `saved_revision` instead of being carried back inside `document`.
     revision: u64,
+    /// `EditorState::highlights`/`bracket_depths` as they stood alongside
+    /// `document` — restored with it, since both are byte offsets into that
+    /// exact text and the renderer slices lines at them (see
+    /// `shift_highlights`). Cheap `Rc` clones, not copies.
+    highlights: Rc<Vec<Span>>,
+    bracket_depths: Rc<Vec<BracketDepth>>,
 }
 
 /// What kind of edit just happened, for `record_undo_boundary`'s
@@ -577,6 +608,7 @@ impl EditorState {
             // file is usually opened to check or edit.
             json_text_mode: true,
             markdown: None,
+            markdown_tables: Vec::new(),
             markdown_text_mode: false,
             markdown_headings: Vec::new(),
             markdown_toc_open: false,
@@ -596,6 +628,7 @@ impl EditorState {
             completions: None,
             completions_all: None,
             completion_selected: 0,
+            completion_selected_at: Instant::now(),
             completion_anchor: CursorPos::default(),
             ghost_completion: None,
             signature_help: None,
@@ -605,6 +638,7 @@ impl EditorState {
             hover_requested_for: None,
             hover: None,
             peek_pending_for: None,
+            peek_request_tag: None,
             peek: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -824,11 +858,31 @@ impl EditorState {
     /// fires while keys keep arriving. This is an approximation (it cannot
     /// know that the token under the cursor just became a keyword), and the
     /// reparse corrects it the moment typing stops.
+    ///
+    /// `bracket_depths` slides along with them, for a stronger reason than
+    /// colouring: the canvas slices each line's text at those byte offsets,
+    /// so one left stale by an edit (typing over a selection shifts
+    /// everything after it by the selection's whole length) can land inside
+    /// a multi-byte char and panic the renderer outright.
     fn shift_highlights(&mut self, at: usize, removed: usize, inserted: usize) {
-        if self.highlights.is_empty() || (removed == 0 && inserted == 0) {
+        if removed == 0 && inserted == 0 {
             return;
         }
         let removed_end = at + removed;
+        if !self.bracket_depths.is_empty() {
+            // A bracket is a char, not a span boundary: one sitting exactly
+            // at `at` is pushed right by an insertion there, and one inside
+            // the removed region is gone. Brackets the edit itself inserted
+            // stay uncoloured until the reparse picks them up.
+            let depths = Rc::make_mut(&mut self.bracket_depths);
+            depths.retain(|b| b.byte_idx < at || b.byte_idx >= removed_end);
+            for b in depths.iter_mut().filter(|b| b.byte_idx >= removed_end) {
+                b.byte_idx = b.byte_idx - removed + inserted;
+            }
+        }
+        if self.highlights.is_empty() {
+            return;
+        }
         let shift = |x: usize| {
             if x <= at {
                 x
@@ -875,6 +929,7 @@ impl EditorState {
             .then(|| iced::widget::markdown::Content::parse(text));
         self.markdown_headings =
             self.markdown.as_ref().map(markdown_headings).unwrap_or_default();
+        self.markdown_tables = if self.markdown.is_some() { markdown_tables(text) } else { Vec::new() };
     }
 
     /// `refind_with`, materializing the buffer itself. For the two callers
@@ -1894,6 +1949,8 @@ impl EditorState {
             cursor: self.cursor,
             selection_anchor: self.selection_anchor,
             revision: self.revision,
+            highlights: self.highlights.clone(),
+            bracket_depths: self.bracket_depths.clone(),
         }
     }
 
@@ -1911,6 +1968,8 @@ impl EditorState {
         self.cursor = snapshot.cursor;
         self.selection_anchor = snapshot.selection_anchor;
         self.revision = snapshot.revision;
+        self.highlights = snapshot.highlights;
+        self.bracket_depths = snapshot.bracket_depths;
         self.document.set_dirty(self.revision != self.saved_revision);
         self.last_edit_kind = None;
         // `UndoSnapshot` doesn't carry `extra_cursors` (multi-cursor state
@@ -2190,6 +2249,24 @@ impl EditorState {
     /// that's already an active cursor. A no-op once every occurrence is
     /// already selected, the selection is empty, or `MAX_EXTRA_CURSORS` is
     /// already reached.
+    /// Moves the cursor to the start of the next (`forward`) or previous
+    /// occurrence of the identifier under it, wrapping at either end of the
+    /// file — snacks.nvim's `]]`/`[[` "words" jump, bound to `Alt+]`/`Alt+[`
+    /// here since the editor isn't modal. Returns whether it moved; a lone
+    /// occurrence (or no identifier) leaves the cursor where it was.
+    pub fn jump_to_occurrence(&mut self, forward: bool) -> bool {
+        let hits = self.word_occurrences(self.cursor.line, self.cursor.col);
+        if hits.len() < 2 {
+            return false;
+        }
+        let here = self.document.char_index(self.cursor.line, self.cursor.col);
+        let current = hits.iter().position(|&(start, end)| start <= here && here <= end).unwrap_or(0);
+        let target = if forward { (current + 1) % hits.len() } else { (current + hits.len() - 1) % hits.len() };
+        let (line, col) = self.document.line_col(hits[target].0);
+        self.click(line, col, false);
+        true
+    }
+
     pub fn select_next_occurrence(&mut self) {
         self.last_edit_kind = None;
         self.goal_col = None;
@@ -2320,6 +2397,7 @@ impl EditorState {
         self.completions = None;
         self.completions_all = None;
         self.completion_selected = 0;
+        self.completion_selected_at = Instant::now();
     }
 
     /// Dismisses the current ghost-text suggestion, if any — called
@@ -2375,6 +2453,7 @@ impl EditorState {
             items.sort_by(|a, b| completion_sort_key(a).cmp(&completion_sort_key(b)));
             self.completions = Some(items);
             self.completion_selected = 0;
+        self.completion_selected_at = Instant::now();
             return;
         }
         let line_text = self.document.line_text(anchor.line);
@@ -2400,6 +2479,13 @@ impl EditorState {
             Some(scored.into_iter().map(|(_, item)| item.clone()).collect())
         };
         self.completion_selected = 0;
+        self.completion_selected_at = Instant::now();
+    }
+
+    /// Whether the completion popup's docs panel is still waiting out
+    /// `COMPLETION_DOCS_DELAY` — what the docs tick subscription checks.
+    pub fn completion_docs_pending(&self) -> bool {
+        self.completions.is_some() && self.completion_selected_at.elapsed() < COMPLETION_DOCS_DELAY
     }
 
     /// Whether a snippet `Tab` walk is currently in progress — `Escape`
@@ -2495,7 +2581,8 @@ impl EditorState {
     /// `Message::EditorHoverMove`, which only fires on an actual cell
     /// change. Restarts the dwell timer and discards whatever tooltip (or
     /// pending request) was showing for the previous position, since it no
-    /// longer applies.
+    /// longer applies. Leaves `peek_request_tag` alone — see its own doc
+    /// comment for why.
     pub fn hover_move(&mut self, line: usize, col: usize) {
         self.hover_pending = Some((CursorPos { line, col }, Instant::now()));
         self.hover_requested_for = None;
@@ -2506,7 +2593,8 @@ impl EditorState {
 
     /// The mouse left the canvas, or some other action (a keypress, an
     /// edit, a click, ...) made a pending or shown hover no longer
-    /// meaningful.
+    /// meaningful. Leaves `peek_request_tag` alone — see its own doc comment
+    /// for why.
     pub fn clear_hover(&mut self) {
         self.hover_pending = None;
         self.hover_requested_for = None;
@@ -2561,27 +2649,42 @@ impl EditorState {
     /// Marks `pos` as the position a peek's `LspCommand::GotoDefinition`
     /// request has been sent for — the peek counterpart to
     /// `mark_hover_requested`, called right alongside it since both ride
-    /// the same dwell tick.
+    /// the same dwell tick. Also tags `peek_request_tag`, which — unlike
+    /// `peek_pending_for` — stays put through a `hover_move`/`clear_hover`
+    /// in between, so the reply is still correctly identified as a peek
+    /// even if the mouse has since moved on.
     pub fn mark_peek_requested(&mut self, pos: CursorPos) {
         self.peek_pending_for = Some(pos);
+        self.peek_request_tag = Some(pos);
     }
 
     /// Discards any in-flight peek request (and whatever peek is currently
     /// shown) without touching the hover tooltip — called right before an
     /// explicit F12/"Go to Definition" request, so its reply always wins
-    /// the race described on `peek_pending_for`.
+    /// the race described on `peek_pending_for`. Also clears
+    /// `peek_request_tag`, since this specific request is superseded by a
+    /// real one rather than merely the mouse moving on.
     pub fn clear_peek(&mut self) {
         self.peek_pending_for = None;
+        self.peek_request_tag = None;
         self.peek = None;
     }
 
-    /// Whether `peek_pending_for` currently exists and matches `(line,
+    /// Whether `peek_request_tag` currently exists and matches `(line,
     /// character)` — how `LspEvent::Definition`'s handler tells a peek
     /// reply apart from an explicit F12/"Go to Definition" one, since both
     /// ride the same event shape. `character` is UTF-16 columns, same as
     /// every other LSP-facing position in this file.
+    ///
+    /// Checks `peek_request_tag` rather than `peek_pending_for`: the latter
+    /// is reset by `hover_move`/`clear_hover` (e.g. the mouse leaving the
+    /// canvas to click a file in the sidebar) well before this reply
+    /// arrives, which used to make a perfectly ordinary empty peek result
+    /// get misread as an explicit "Go to Definition" query and surface a
+    /// spurious "No definition found" toast — often right as a new file
+    /// finished opening, since that's exactly when the mouse had just left.
     pub fn peek_requested_at(&self, line: u32, character: u32) -> bool {
-        self.peek_pending_for.is_some_and(|pos| {
+        self.peek_request_tag.is_some_and(|pos| {
             pos.line == line as usize
                 && char_col_to_utf16_col(&self.document.line_text(pos.line), pos.col) == character
         })
@@ -2594,6 +2697,10 @@ impl EditorState {
     /// hovering a symbol right at its own definition would otherwise "peek"
     /// a preview of exactly what's already on screen there.
     pub fn apply_peek_response(&mut self, line: u32, character: u32, preview: Option<PeekPreview>) {
+        // Consumes `peek_request_tag` unconditionally: this reply matched it
+        // (that's why `peek_requested_at` routed here), so it's answered
+        // either way, whether or not `peek_pending_for` also still holds it.
+        self.peek_request_tag = None;
         let Some(requested) = self.peek_pending_for.take() else {
             return;
         };
@@ -3090,6 +3197,58 @@ fn markdown_item_weight(item: &iced::widget::markdown::Item) -> f32 {
         Item::Rule => 0.5,
         Item::Table { rows, .. } => 1.0 + rows.len() as f32 * 0.8,
     }
+}
+
+/// One Markdown table's cells, each already parsed into preview `Item`s:
+/// `header[col]` and `rows[row][col]`.
+#[derive(Debug, Clone, Default)]
+pub struct MarkdownTable {
+    pub header: Vec<Vec<iced::widget::markdown::Item>>,
+    pub rows: Vec<Vec<Vec<iced::widget::markdown::Item>>>,
+}
+
+/// Every table in `text`, in document order — the same order iced's
+/// renderer reaches its `Item::Table`s, which is how the preview matches
+/// the two up. iced's `markdown::Row` keeps its cells private, so the
+/// preview can't lay a table out itself from `Content` alone; this
+/// re-reads each cell's source span with pulldown-cmark (same version and
+/// table extension iced parses with) and parses that span as Markdown on
+/// its own, so inline formatting and links inside a cell still render.
+pub fn markdown_tables(text: &str) -> Vec<MarkdownTable> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let parse_cell = |src: &str| -> Vec<iced::widget::markdown::Item> {
+        let src = src.trim().trim_matches('|').trim();
+        iced::widget::markdown::Content::parse(src).items().to_vec()
+    };
+    let mut tables = Vec::new();
+    let mut current: Option<MarkdownTable> = None;
+    let mut in_head = false;
+    for (event, range) in Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(_)) => current = Some(MarkdownTable::default()),
+            Event::End(TagEnd::Table) => tables.extend(current.take()),
+            Event::Start(Tag::TableHead) => in_head = true,
+            Event::End(TagEnd::TableHead) => in_head = false,
+            Event::Start(Tag::TableRow) => {
+                if let Some(table) = current.as_mut() {
+                    table.rows.push(Vec::new());
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some(table) = current.as_mut() {
+                    let cell = parse_cell(&text[range]);
+                    if in_head {
+                        table.header.push(cell);
+                    } else if let Some(row) = table.rows.last_mut() {
+                        row.push(cell);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tables
 }
 
 /// Extracts `content`'s headings for the table-of-contents panel and
@@ -3649,6 +3808,7 @@ pub fn open_in_new_window(state: &mut State, path: PathBuf) -> iced::Task<Messag
     let view = find_editor(state, &path).map(EditorState::view_snapshot).unwrap_or_default();
     let (id, opened) = iced::window::open(iced::window::Settings {
         size: iced::Size::new(900.0, 700.0),
+        platform_specific: crate::platform_specific(),
         ..iced::window::Settings::default()
     });
     state.solo_windows.insert(id, SoloWindow { path, view });
@@ -3826,7 +3986,12 @@ pub fn active_theme(state: &State) -> (ThemeMode, Accent, Option<(u8, u8, u8)>, 
 pub fn active_palette(state: &State) -> theme::Palette {
     let (mode, accent, custom, high_contrast) = active_theme(state);
     let p = theme::palette_custom(mode, accent, custom);
-    if high_contrast { theme::apply_high_contrast(p) } else { p }
+    let p = if high_contrast { theme::apply_high_contrast(p) } else { p };
+    let mut themed = theme::apply_syntax_theme(p, mode, state.syntax_theme);
+    if !state.syntax_theme_background {
+        themed.editor_bg = p.editor_bg;
+    }
+    theme::apply_chrome_style(themed, state.chrome_style)
 }
 
 /// Every currently open `File` tab's path — used to replay `didOpen` for all
@@ -4506,6 +4671,26 @@ pub fn maybe_trigger_completion(state: &mut State, path: &Path, text: &str) {
     }
 }
 
+/// blink.cmp's docs delay: the selected completion's documentation shows
+/// this long after the selection settles.
+pub const COMPLETION_DOCS_DELAY: Duration = Duration::from_millis(200);
+
+/// Whether accepting `item` (plain text `raw`) should add `()`: a function,
+/// method or constructor whose insert text has no parens of its own, not
+/// already followed by a `(` in the buffer (re-completing `foo|(x)` must
+/// not produce `foo()(x)`).
+pub fn completion_wants_parens(item: &CompletionItem, raw: &str, editor: &EditorState) -> bool {
+    use devscribe_core::lsp::CompletionItemKind;
+    let callable = item.kind.is_some_and(|k| {
+        k == CompletionItemKind::FUNCTION || k == CompletionItemKind::METHOD || k == CompletionItemKind::CONSTRUCTOR
+    });
+    if !callable || raw.contains('(') {
+        return false;
+    }
+    let next = editor.document.line_text(editor.cursor.line).chars().nth(editor.cursor.col);
+    next != Some('(')
+}
+
 /// Fires the LSP signature-help request that typing `(`, `,`, or `)` inside
 /// a call triggers — one request per keystroke rather than tracking paren
 /// depth client-side, same shape as `maybe_trigger_completion`. `)` is
@@ -4513,7 +4698,15 @@ pub fn maybe_trigger_completion(state: &mut State, path: &Path, text: &str) {
 /// closes the popup, rather than leaving the last argument list's signature
 /// stuck on screen.
 pub fn maybe_trigger_signature_help(state: &mut State, path: &Path, text: &str) {
-    if !matches!(state.lsp_status, LspStatus::Ready) || !matches!(text, "(" | "," | ")") {
+    if matches!(text, "(" | "," | ")") {
+        request_signature_help(state, path);
+    }
+}
+
+/// Sends a signature-help request for `path`'s cursor — the typing
+/// trigger above, and the leader layer's `g K`.
+pub fn request_signature_help(state: &mut State, path: &Path) {
+    if !matches!(state.lsp_status, LspStatus::Ready) {
         return;
     }
     let Some(editor) = find_editor(state, path) else {

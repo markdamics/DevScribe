@@ -65,12 +65,35 @@ fn accent_from_key_rejects_an_unrecognized_key() {
     assert_eq!(accent_from_key("NotARealAccent"), None);
 }
 
+#[test]
+fn chrome_style_keys_round_trip_and_reject_unknowns() {
+    for style in ChromeStyle::ALL {
+        assert_eq!(chrome_style_from_key(chrome_style_key(style)), Some(style));
+    }
+    assert_eq!(chrome_style_from_key("NotARealStyle"), None);
+}
+
+#[test]
+fn syntax_theme_keys_round_trip_and_reject_unknowns() {
+    for syntax in SyntaxTheme::ALL {
+        assert_eq!(syntax_theme_from_key(syntax_theme_key(syntax)), Some(syntax));
+    }
+    assert_eq!(syntax_theme_from_key("NotARealScheme"), None);
+}
+
 fn sample_settings() -> Settings {
     Settings {
         theme_mode: ThemeMode::Light,
         accent: Accent::Kohaku,
         custom_accent: Some((10, 20, 30)),
         high_contrast: true,
+        syntax_theme: SyntaxTheme::Maho,
+        syntax_theme_background: false,
+        italic_syntax: false,
+        relative_line_numbers: true,
+        todo_highlights: false,
+        color_previews: false,
+        chrome_style: ChromeStyle::Maho,
         density: Density::Compact,
         ui_font_scale: 1.2,
         editor_font_size: 16.0,

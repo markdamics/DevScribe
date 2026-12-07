@@ -139,8 +139,10 @@ fn tab_shell(
                 } else {
                     None
                 },
+                // `accent_on`: the readable text color on `accent_solid`,
+                // which the active tab is filled with below.
                 text_color: if active {
-                    color(p.text_strong)
+                    color(p.accent_on)
                 } else {
                     color(p.text_muted)
                 },
@@ -180,6 +182,8 @@ fn tab_shell(
                 // threaded into `pin_icon`'s construction.
                 text_color: if hovered {
                     color(p.text_strong)
+                } else if active {
+                    color(p.accent_on)
                 } else {
                     color(p.text_muted)
                 },
@@ -191,7 +195,9 @@ fn tab_shell(
     let inner = container(row![select, close].align_y(Alignment::Center))
         .height(Length::Fixed(tab_h))
         .style(move |_theme| container::Style {
-            background: active.then(|| color(p.bg_canvas).into()),
+            // The active tab is a solid block of the accent color, so it
+            // reads at a glance which file is in front.
+            background: active.then(|| color(p.accent_solid).into()),
             ..container::Style::default()
         });
 
@@ -232,15 +238,14 @@ fn file_tab_label(editor: &EditorState, p: Palette) -> Element<'static, Message>
     contents.into()
 }
 
-fn diff_tab_label(path: &std::path::Path, p: Palette) -> Element<'static, Message> {
+fn diff_tab_label(path: &std::path::Path) -> Element<'static, Message> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     row![text(format!("{name} \u{2194} HEAD"))
         .font(fonts::sans(Weight::Medium))
-        .size(crate::text_scale::px(15.0))
-        .color(color(p.text_strong))]
+        .size(crate::text_scale::px(15.0))]
     .into()
 }
 
@@ -265,7 +270,7 @@ fn closing_ghost_view(ghost: &state::ClosingTabGhost, bar_h: f32, p: Palette) ->
 fn chat_tab_label(p: Palette) -> Element<'static, Message> {
     row![
         widgets::dot(color(p.accent_solid), 6.0),
-        text("Chat").font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(15.0)).color(color(p.text_strong)),
+        text("Chat").font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(15.0)),
     ]
     .spacing(8.0)
     .align_y(Alignment::Center)
@@ -293,7 +298,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
         let active = state.active_tab.as_ref() == Some(&key);
         let label = match tab {
             OpenTab::File(editor) => file_tab_label(editor, p),
-            OpenTab::Diff(path) => diff_tab_label(path, p),
+            OpenTab::Diff(path) => diff_tab_label(path),
         };
         let pinned = state::is_tab_pinned(state, &key).then(|| Message::ToggleTabPinned(key.clone()));
         let shell = tab_shell(Message::SelectOpenTab(key.clone()), Message::CloseTab(key.clone()), active, pinned, p, state.density, label);
@@ -404,7 +409,10 @@ pub fn overflow_menu(state: &State, p: Palette) -> Option<Element<'static, Messa
     }
 
     let mut rows: Vec<Element<'static, Message>> =
-        vec![overflow_row("Close all other tabs", "\u{2325}\u{2318}W", Message::CloseOtherTabs, p)];
+        vec![
+            overflow_row("Close all other tabs", "\u{2325}\u{2318}W", Message::CloseOtherTabs, p),
+            overflow_row("Close saved tabs", "\u{2303}\u{2423} b d", Message::CloseSavedTabs, p),
+        ];
     // Only a `File` tab is pinnable (see `State::pinned_tabs`) — omitted
     // entirely rather than shown disabled when the active tab is
     // `Diff`/`Search`/`Chat`/nothing.
@@ -491,7 +499,7 @@ pub fn hover_preview(state: &State, p: Palette) -> Option<Element<'static, Messa
             .spacing(6.0)
             .into()
         }
-        TabKey::Diff(path) => diff_tab_label(path, p),
+        TabKey::Diff(path) => diff_tab_label(path),
         TabKey::Chat => chat_tab_label(p),
         // Not a hoverable tab (`hoverable` is never applied to it) — never
         // actually reached, but exhaustive rather than assuming so.
@@ -533,7 +541,7 @@ fn switcher_row(state: &State, key: &TabKey, selected: bool, p: Palette) -> Elem
         TabKey::File(path) => {
             state::find_editor(state, path).map(|e| file_tab_label(e, p)).unwrap_or_else(|| text("").into())
         }
-        TabKey::Diff(path) => diff_tab_label(path, p),
+        TabKey::Diff(path) => diff_tab_label(path),
         TabKey::Chat => chat_tab_label(p),
         TabKey::Search => text("Search").into(),
     };

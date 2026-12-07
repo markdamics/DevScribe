@@ -1,0 +1,214 @@
+//! The index-writing and history-reading git operations `git.rs`'s
+//! read-only `gix` wrapper deliberately doesn't do: line blame and staging
+//! or unstaging a file or a single hunk. These shell out to the `git` CLI,
+//! the same way gitsigns.nvim does: `gix` has no stable index writer, and
+//! a hunk stage is exactly `git apply --cached` of one hunk's patch.
+//!
+//! Every operation is async (`async_process`) so the UI thread never waits
+//! on a subprocess; the pure parsing halves (`parse_blame`, `parse_hunks`,
+//! `hunk_at_line`) are split out so they can be tested without a repo.
+use std::path::{Path, PathBuf};
+
+use futures::io::AsyncWriteExt;
+
+/// One line's `git blame --porcelain` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    /// Abbreviated (8-char) commit id; `None` for a line that isn't
+    /// committed yet (porcelain reports the all-zero id for those).
+    pub commit: Option<String>,
+    pub author: String,
+    /// `author-time`, seconds since the Unix epoch.
+    pub author_time: i64,
+    pub summary: String,
+}
+
+impl BlameLine {
+    /// gitsigns' current-line blame format: `author, 3 days ago · summary`.
+    pub fn describe(&self, now_unix: i64) -> String {
+        match &self.commit {
+            None => "Not committed yet".to_string(),
+            Some(id) => format!("{}, {} \u{b7} {} ({id})", self.author, relative_time(now_unix - self.author_time), self.summary),
+        }
+    }
+}
+
+/// `seconds` as a coarse "N units ago", like git's own `--date=relative`.
+pub fn relative_time(seconds: i64) -> String {
+    let s = seconds.max(0);
+    let (n, unit) = match s {
+        0..60 => return "just now".to_string(),
+        60..3_600 => (s / 60, "minute"),
+        3_600..86_400 => (s / 3_600, "hour"),
+        86_400..2_592_000 => (s / 86_400, "day"),
+        2_592_000..31_536_000 => (s / 2_592_000, "month"),
+        _ => (s / 31_536_000, "year"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// Parses one `git blame --porcelain -L n,n` record.
+pub fn parse_blame(porcelain: &str) -> Option<BlameLine> {
+    let mut lines = porcelain.lines();
+    let sha = lines.next()?.split_whitespace().next()?;
+    let mut author = String::new();
+    let mut author_time = 0;
+    let mut summary = String::new();
+    for line in lines {
+        if let Some(v) = line.strip_prefix("author ") {
+            author = v.to_string();
+        } else if let Some(v) = line.strip_prefix("author-time ") {
+            author_time = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("summary ") {
+            summary = v.to_string();
+        }
+    }
+    let uncommitted = sha.chars().all(|c| c == '0');
+    Some(BlameLine { commit: (!uncommitted).then(|| sha.chars().take(8).collect()), author, author_time, summary })
+}
+
+/// One `@@ -a,b +c,d @@` hunk of a `-U0` diff, with its patch text (the
+/// `@@` line and every `-`/`+` line under it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HunkPatch {
+    /// 1-based first line on the new side.
+    pub new_start: usize,
+    /// Lines on the new side; `0` for a pure deletion, which then sits
+    /// *after* `new_start`.
+    pub new_len: usize,
+    pub text: String,
+}
+
+/// Splits a single-file `git diff -U0` into its file header (`diff --git`
+/// through `+++`) and hunks. `None` when there's no change at all.
+pub fn parse_hunks(diff: &str) -> Option<(String, Vec<HunkPatch>)> {
+    let mut header = String::new();
+    let mut hunks: Vec<HunkPatch> = Vec::new();
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            let new = rest.split_whitespace().find(|t| t.starts_with('+'))?;
+            let mut parts = new[1..].splitn(2, ',');
+            let new_start = parts.next()?.parse().ok()?;
+            let new_len = parts.next().map_or(Some(1), |n| n.parse().ok())?;
+            hunks.push(HunkPatch { new_start, new_len, text: line.to_string() });
+        } else if let Some(hunk) = hunks.last_mut() {
+            hunk.text.push_str(line);
+        } else {
+            header.push_str(line);
+        }
+    }
+    (!hunks.is_empty()).then_some((header, hunks))
+}
+
+/// The hunk covering 1-based `line` on the new side. A pure deletion
+/// (`new_len == 0`) has no lines of its own, so it claims the line it sits
+/// after and the one after that, which is where the gutter marks it.
+pub fn hunk_at_line(hunks: &[HunkPatch], line: usize) -> Option<&HunkPatch> {
+    hunks.iter().find(|h| {
+        if h.new_len == 0 {
+            line == h.new_start || line == h.new_start + 1
+        } else {
+            (h.new_start..h.new_start + h.new_len).contains(&line)
+        }
+    })
+}
+
+async fn git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    async_process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("couldn't run git: {e}"))
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if msg.is_empty() { "git failed".to_string() } else { msg }
+}
+
+fn rel(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
+
+/// Blame for 1-based `line` of `path` as it stands in the working tree.
+pub async fn blame_line(root: PathBuf, path: PathBuf, line: usize) -> Result<BlameLine, String> {
+    let rel = rel(&root, &path);
+    let range = format!("{line},{line}");
+    let rel_s = rel.to_string_lossy();
+    let out = git(&root, &["blame", "--porcelain", "-L", &range, "--", &rel_s]).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    parse_blame(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| "no blame for this line".to_string())
+}
+
+async fn apply_cached(root: &Path, patch: &str, reverse: bool) -> Result<(), String> {
+    let mut args = vec!["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"];
+    if reverse {
+        args.push("--reverse");
+    }
+    args.push("-");
+    let mut child = async_process::Command::new("git")
+        .current_dir(root)
+        .args(&args)
+        .stdin(async_process::Stdio::piped())
+        .stdout(async_process::Stdio::null())
+        .stderr(async_process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run git: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(patch.as_bytes()).await.map_err(|e| e.to_string())?;
+        stdin.close().await.map_err(|e| e.to_string())?;
+    }
+    let out = child.output().await.map_err(|e| e.to_string())?;
+    if out.status.success() { Ok(()) } else { Err(stderr_of(&out)) }
+}
+
+/// gitsigns' `stage_hunk` / `undo_stage_hunk` in one: stages the unstaged
+/// hunk under 1-based `line`, or — when that line has nothing unstaged but
+/// a staged hunk covers it — unstages that one instead. Returns what it did.
+pub async fn toggle_stage_hunk(root: PathBuf, path: PathBuf, line: usize) -> Result<String, String> {
+    let rel = rel(&root, &path);
+    let rel_s = rel.to_string_lossy().to_string();
+    let unstaged = git(&root, &["diff", "-U0", "--no-color", "--no-ext-diff", "--", &rel_s]).await?;
+    if let Some((header, hunks)) = parse_hunks(&String::from_utf8_lossy(&unstaged.stdout))
+        && let Some(hunk) = hunk_at_line(&hunks, line)
+    {
+        apply_cached(&root, &format!("{header}{}", hunk.text), false).await?;
+        return Ok(format!("Staged hunk at line {line}"));
+    }
+    let staged = git(&root, &["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--", &rel_s]).await?;
+    if let Some((header, hunks)) = parse_hunks(&String::from_utf8_lossy(&staged.stdout))
+        && let Some(hunk) = hunk_at_line(&hunks, line)
+    {
+        apply_cached(&root, &format!("{header}{}", hunk.text), true).await?;
+        return Ok(format!("Unstaged hunk at line {line}"));
+    }
+    Err(format!("No change at line {line}"))
+}
+
+/// gitsigns' `stage_buffer` / `reset_buffer_index`: stages the whole file
+/// when it has unstaged changes (or is untracked), otherwise unstages it.
+pub async fn toggle_stage_file(root: PathBuf, path: PathBuf) -> Result<String, String> {
+    let rel = rel(&root, &path);
+    let rel_s = rel.to_string_lossy().to_string();
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| rel_s.clone());
+    let status = git(&root, &["status", "--porcelain", "--", &rel_s]).await?;
+    let line = String::from_utf8_lossy(&status.stdout).lines().next().unwrap_or("").to_string();
+    // Porcelain `XY`: `Y` is the worktree column, `??` an untracked file.
+    let worktree_dirty = line.starts_with("??") || line.chars().nth(1).is_some_and(|c| c != ' ');
+    if worktree_dirty {
+        let out = git(&root, &["add", "--", &rel_s]).await?;
+        return if out.status.success() { Ok(format!("Staged {name}")) } else { Err(stderr_of(&out)) };
+    }
+    if line.is_empty() {
+        return Err(format!("{name} has no changes"));
+    }
+    let out = git(&root, &["reset", "-q", "--", &rel_s]).await?;
+    if out.status.success() { Ok(format!("Unstaged {name}")) } else { Err(stderr_of(&out)) }
+}
+
+#[cfg(test)]
+#[path = "tests/git_cli.rs"]
+mod tests;

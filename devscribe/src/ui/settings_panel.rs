@@ -14,7 +14,7 @@
 //!
 //! Switch rows otherwise carry the mockup's own title + description copy
 //! verbatim — see `toggle_row`.
-use devscribe_core::theme::{Accent, Palette, Rgba, ThemeMode};
+use devscribe_core::theme::{self, Accent, ChromeStyle, Palette, Rgba, SyntaxTheme, ThemeMode};
 use iced::font::Weight;
 use iced::widget::{button, canvas, column, container, mouse_area, row, scrollable, slider, text, Space};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
@@ -449,6 +449,106 @@ fn density_row(state: &State, p: Palette) -> Element<'static, Message> {
     row(options).spacing(8.0).into()
 }
 
+/// The syntax color scheme picker — `density_row`'s option-button shape,
+/// with each option led by a strip of that scheme's own keyword/type/
+/// function/string/number colors (resolved for the current mode) so the
+/// choice reads before it's made.
+fn syntax_theme_row(state: &State, p: Palette) -> Element<'static, Message> {
+    let (mode, ..) = state::active_theme(state);
+    let options: Vec<Element<'static, Message>> = SyntaxTheme::ALL
+        .into_iter()
+        .map(|syntax| {
+            let active = state.syntax_theme == syntax;
+            let sp = theme::apply_syntax_theme(p, mode, syntax);
+            let swatches = row([sp.syntax_keyword, sp.syntax_type, sp.syntax_function, sp.syntax_string, sp.syntax_number]
+                .into_iter()
+                .map(|c| {
+                    container(Space::new().width(8.0).height(12.0))
+                        .style(move |_| container::Style {
+                            background: Some(color(c).into()),
+                            border: Border { radius: 1.5.into(), ..Border::default() },
+                            ..container::Style::default()
+                        })
+                        .into()
+                }))
+            .spacing(2.0);
+            button(
+                row![
+                    swatches,
+                    text(syntax.label())
+                        .font(fonts::mono(Weight::Medium))
+                        .size(crate::text_scale::px(15.0))
+                        .color(if active { color(p.accent_solid) } else { color(p.text_body) }),
+                ]
+                .spacing(10.0)
+                .align_y(Alignment::Center),
+            )
+            .padding([6.0, 14.0])
+            .on_press(Message::SetSyntaxTheme(syntax))
+            .style(move |_theme, status| {
+                let hovered = status == button::Status::Hovered;
+                button::Style {
+                    background: if active {
+                        Some(color(p.accent_quiet).into())
+                    } else if hovered {
+                        Some(color(p.surface_hover).into())
+                    } else {
+                        None
+                    },
+                    border: Border {
+                        color: if active { color(p.border_accent) } else { color(p.border_hairline) },
+                        width: 1.5,
+                        radius: 3.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .into()
+        })
+        .collect();
+
+    row(options).spacing(8.0).into()
+}
+
+/// The UI style picker (`ChromeStyle`) — `density_row`'s option buttons.
+fn chrome_style_row(state: &State, p: Palette) -> Element<'static, Message> {
+    let options: Vec<Element<'static, Message>> = ChromeStyle::ALL
+        .into_iter()
+        .map(|style| {
+            let active = state.chrome_style == style;
+            button(
+                text(style.label())
+                    .font(fonts::mono(Weight::Medium))
+                    .size(crate::text_scale::px(15.0))
+                    .color(if active { color(p.accent_solid) } else { color(p.text_body) }),
+            )
+            .padding([6.0, 14.0])
+            .on_press(Message::SetChromeStyle(style))
+            .style(move |_theme, status| {
+                let hovered = status == button::Status::Hovered;
+                button::Style {
+                    background: if active {
+                        Some(color(p.accent_quiet).into())
+                    } else if hovered {
+                        Some(color(p.surface_hover).into())
+                    } else {
+                        None
+                    },
+                    border: Border {
+                        color: if active { color(p.border_accent) } else { color(p.border_hairline) },
+                        width: 1.5,
+                        radius: 3.0.into(),
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .into()
+        })
+        .collect();
+
+    row(options).spacing(8.0).into()
+}
+
 /// One settings switch, as the mockup lays it out: a `--text-body-md`
 /// title over a `--text-body-sm`/`--text-muted` line saying what the switch
 /// actually does, with the control on the right. The app used to show a
@@ -577,6 +677,7 @@ fn explorer_content(state: &State, p: Palette) -> Element<'static, Message> {
             ),
         ]
         .spacing(8.0),
+        column![section_label("UI STYLE", p), chrome_style_row(state, p)].spacing(8.0),
         column![section_label("ROW DENSITY", p), density_row(state, p)].spacing(8.0),
         column![section_label("UI TEXT SIZE", p), ui_scale_row(state, p)].spacing(8.0),
         column![
@@ -627,6 +728,43 @@ fn explorer_content(state: &State, p: Palette) -> Element<'static, Message> {
 /// there's no reason to disallow that here.
 fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
     column![
+        column![
+            section_label("SYNTAX THEME", p),
+            syntax_theme_row(state, p),
+            toggle_row(
+                "Theme background",
+                "Paint the editor with the syntax theme's own background color",
+                state.syntax_theme_background,
+                Message::ToggleSyntaxThemeBackground,
+                p,
+            ),
+            toggle_row(
+                "Italic comments & keywords",
+                "Draw comments and keywords in the italic face",
+                state.italic_syntax,
+                Message::ToggleItalicSyntax,
+                p,
+            ),
+        ]
+        .spacing(8.0),
+        column![
+            section_label("HIGHLIGHTS", p),
+            toggle_row(
+                "TODO comments",
+                "Badge TODO, FIXME, HACK and NOTE keywords inside comments",
+                state.todo_highlights,
+                Message::ToggleTodoHighlights,
+                p,
+            ),
+            toggle_row(
+                "Color previews",
+                "Paint #rrggbb and rgb() literals in the color they name",
+                state.color_previews,
+                Message::ToggleColorPreviews,
+                p,
+            ),
+        ]
+        .spacing(8.0),
         column![section_label("FONT SIZE", p), font_size_row(state, p)].spacing(8.0),
         column![section_label("TAB SIZE", p), tab_size_row(state, p)].spacing(8.0),
         column![section_label("MARKDOWN PREVIEW ZOOM", p), markdown_zoom_row(state, p)].spacing(8.0),
@@ -637,6 +775,13 @@ fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
                 "Line number digits in the editor gutter",
                 state.show_line_numbers,
                 Message::ToggleShowLineNumbers,
+                p,
+            ),
+            toggle_row(
+                "Relative line numbers",
+                "Show each line's distance from the cursor, with the real number on the cursor line",
+                state.relative_line_numbers,
+                Message::ToggleRelativeLineNumbers,
                 p,
             ),
         ]
@@ -1012,6 +1157,11 @@ fn shortcuts_content(p: Palette) -> Element<'static, Message> {
                 shortcut_row("Toggle line comment", &[Primary, Lit("/")], p),
                 shortcut_row("Select next occurrence", &[Primary, Lit("D")], p),
                 shortcut_row_alt(
+                    "Jump to next / previous occurrence",
+                    &[&[Alt, Lit("]")], &[Alt, Lit("[")]],
+                    p,
+                ),
+                shortcut_row_alt(
                     "Move / select by word",
                     &[&[Primary, Lit("\u{2190}\u{2192}")], &[Shift, Primary, Lit("\u{2190}\u{2192}")]],
                     p,
@@ -1026,11 +1176,45 @@ fn shortcuts_content(p: Palette) -> Element<'static, Message> {
             column![
                 shortcut_row_alt("Go to definition", &[&[Primary, Lit("Click")], &[Lit("F12")]], p),
                 shortcut_row("Find all references", &[Shift, Lit("F12")], p),
+                shortcut_row_alt(
+                    "Next / previous tab",
+                    &[&[Control, Lit("PgDn")], &[Control, Lit("PgUp")]],
+                    p,
+                ),
             ]
         ]
         .spacing(8.0),
+        column![section_label("LEADER  (CTRL+SPACE, THEN KEYS)", p), leader_rows(p)].spacing(8.0),
     ]
     .spacing(24.0)
+    .into()
+}
+
+/// Every leader binding, straight from `crate::keymap::BINDINGS` — the
+/// same table the keys dispatch on and which-key lists, so this page can't
+/// fall out of date with either.
+fn leader_rows(p: Palette) -> Element<'static, Message> {
+    column(crate::keymap::BINDINGS.iter().map(|b| {
+        let chips = std::iter::once(key_chip(Key::Control, p))
+            .chain(std::iter::once(key_chip(Key::Lit("Space"), p)))
+            .chain(b.keys.iter().map(|k| {
+                key_chip(
+                    Key::Lit(match *k {
+                        "<Tab>" => "Tab",
+                        "<S-Tab>" => "Shift+Tab",
+                        other => other,
+                    }),
+                    p,
+                )
+            }));
+        row![
+            text(b.desc).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(15.0)).color(color(p.text_body)).width(Length::Fill),
+            row(chips).spacing(6.0).align_y(Alignment::Center),
+        ]
+        .align_y(Alignment::Center)
+        .padding([7.0, 0.0])
+        .into()
+    }))
     .into()
 }
 

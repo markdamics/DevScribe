@@ -1086,6 +1086,7 @@ dependencies = [
  "iced",
  "iced_runtime",
  "opener",
+ "pulldown-cmark",
  "rfd",
  "serde",
  "serde_json",

@@ -13,7 +13,7 @@ use devscribe_core::lsp::{self, CompletionItem, LspCommand, LspEvent, LspLanguag
 use devscribe_core::outline;
 use devscribe_core::search::{self, SearchHit};
 use devscribe_core::syntax::{self, Span};
-use devscribe_core::theme::{self, Accent, ThemeMode};
+use devscribe_core::theme::{self, Accent, ChromeStyle, SyntaxTheme, ThemeMode};
 use devscribe_core::watcher::{self, WatchEvent};
 use devscribe_core::{Document, Eol};
 use iced::futures::channel::mpsc;
@@ -29,9 +29,11 @@ use crate::ui::editor_canvas;
 
 mod chat;
 mod editor;
+mod leader;
 mod sidebar;
 pub use chat::*;
 pub use editor::*;
+pub use leader::*;
 pub use sidebar::*;
 
 /// Identifies one open tab. Doubles as the dedup/focus key: opening a file
@@ -162,6 +164,14 @@ impl SettingsCategory {
     }
 }
 
+/// See `State::quick_open_scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickOpenScope {
+    Recent,
+    AllFiles,
+    Buffers,
+}
+
 /// A runnable entry in the command palette: file to open, theme to switch
 /// to, action to run.
 #[derive(Debug, Clone)]
@@ -169,6 +179,11 @@ pub enum PaletteAction {
     OpenFile(PathBuf),
     SetThemeMode(ThemeMode),
     SetAccent(Accent),
+    SetSyntaxTheme(SyntaxTheme),
+    SetChromeStyle(ChromeStyle),
+    ToggleRelativeLineNumbers,
+    /// Any leader-layer action, run from the palette instead of its keys.
+    Leader(crate::keymap::LeaderAction),
     FocusSearchTab,
     /// Opens (or focuses) a diff tab for the currently active file tab.
     ViewDiffOfActiveFile,
@@ -268,6 +283,20 @@ pub struct State {
     pub custom_accent: Option<(u8, u8, u8)>,
     /// See `settings::Settings::high_contrast`'s own doc comment.
     pub high_contrast: bool,
+    /// See `settings::Settings::syntax_theme`'s own doc comment.
+    pub syntax_theme: SyntaxTheme,
+    /// See `settings::Settings::syntax_theme_background`'s own doc comment.
+    pub syntax_theme_background: bool,
+    /// See `settings::Settings::italic_syntax`'s own doc comment.
+    pub italic_syntax: bool,
+    /// See `settings::Settings::relative_line_numbers`'s own doc comment.
+    pub relative_line_numbers: bool,
+    /// See `settings::Settings::todo_highlights`'s own doc comment.
+    pub todo_highlights: bool,
+    /// See `settings::Settings::color_previews`'s own doc comment.
+    pub color_previews: bool,
+    /// See `settings::Settings::chrome_style`'s own doc comment.
+    pub chrome_style: ChromeStyle,
     /// The custom accent color picker's own RGB sliders (roadmap item 11)
     /// — live, uncommitted draft values, seeded from `custom_accent` if one
     /// was already set, else a reasonable starting color. Adjusting a
@@ -641,6 +670,26 @@ pub struct State {
     pub quick_open_open: bool,
     pub quick_open_query: String,
     pub quick_open_selected: usize,
+    /// What the quick-open overlay lists — recent files (`Cmd+E`), every
+    /// project file (`; f`) or open buffers (`\\`). Back to `Recent`
+    /// whenever the overlay closes.
+    pub quick_open_scope: QuickOpenScope,
+    /// The leader-key sequence in progress (`Ctrl+Space` then keys) — see
+    /// `leader.rs` / `crate::keymap`. `None` outside one.
+    pub leader: Option<LeaderState>,
+    /// Which editor pane leader actions target — the last one clicked or
+    /// focused with `s h`/`s l`. See `leader_pane`.
+    pub active_pane: Pane,
+    /// A pending "this pane takes keyboard focus" request, generation-
+    /// tagged so each canvas applies it exactly once — see
+    /// `EditorCanvas::focus_request`.
+    pub focus_request: Option<(Pane, u64)>,
+    pub focus_request_gen: u64,
+    /// mini.diff's overlay (`g d`): changed lines tinted in the editor body
+    /// with the `HEAD` text they replaced shown alongside.
+    pub diff_overlay: bool,
+    /// What `; ;` reopens.
+    pub last_picker: Option<Picker>,
     /// The most recent in-buffer find query (Ctrl+F/`FindState::query`),
     /// persisted per-project (`session::Session`) so reopening the project
     /// and pressing Ctrl+F again doesn't start from empty. Only ever a
@@ -891,6 +940,13 @@ impl Default for State {
             accent: settings.accent,
             custom_accent: settings.custom_accent,
             high_contrast: settings.high_contrast,
+            syntax_theme: settings.syntax_theme,
+            syntax_theme_background: settings.syntax_theme_background,
+            italic_syntax: settings.italic_syntax,
+            relative_line_numbers: settings.relative_line_numbers,
+            todo_highlights: settings.todo_highlights,
+            color_previews: settings.color_previews,
+            chrome_style: settings.chrome_style,
             custom_accent_draft: settings.custom_accent.unwrap_or((124, 156, 224)),
             theme_preview: None,
             open_tabs: Vec::new(),
@@ -983,6 +1039,13 @@ impl Default for State {
             quick_open_open: false,
             quick_open_query: String::new(),
             quick_open_selected: 0,
+            quick_open_scope: QuickOpenScope::Recent,
+            leader: None,
+            active_pane: Pane::Primary,
+            focus_request: None,
+            focus_request_gen: 0,
+            diff_overlay: false,
+            last_picker: None,
             last_find_query: String::new(),
             settings_open: false,
             settings_category: SettingsCategory::default(),
@@ -1335,6 +1398,26 @@ pub enum Message {
     EditorSelectAll { pane: Pane },
     /// `Ctrl+D` — see `EditorState::select_next_occurrence`.
     EditorSelectNextOccurrence { pane: Pane },
+    /// `Alt+]`/`Alt+[` — see `EditorState::jump_to_occurrence`.
+    EditorJumpOccurrence { forward: bool, pane: Pane },
+    /// `Ctrl+Space`: opens the leader layer (`leader.rs`).
+    LeaderStart,
+    /// One key typed while the leader layer is open, as text (`"t"`,
+    /// `"K"`) or `"<Tab>"`/`"<S-Tab>"` — from the focused canvas, or from
+    /// `global_keys` when nothing else captured it.
+    LeaderKey(String),
+    LeaderCancel,
+    /// Re-renders while a leader sequence waits, so which-key appears once
+    /// `WHICH_KEY_DELAY` passes.
+    LeaderTick,
+    /// Re-renders while the completion popup's docs wait out
+    /// `COMPLETION_DOCS_DELAY`.
+    CompletionDocsTick,
+    /// `Ctrl+PageDown` / `Ctrl+PageUp` — see `cycle_tab`.
+    CycleTab(i32),
+    CloseSavedTabs,
+    GitBlameDone(Result<devscribe_core::git_cli::BlameLine, String>),
+    GitStageDone(Result<String, String>),
     /// Alt-drag — see `EditorState::set_column_selection`. `anchor_*` is
     /// where the drag started, `to_*` is the current drag position; sent on
     /// every `CursorMoved` while the drag continues (`EditorCanvas::update`).
@@ -1438,6 +1521,13 @@ pub enum Message {
     ToggleSettings,
     CloseSettings,
     SetDensity(Density),
+    SetSyntaxTheme(SyntaxTheme),
+    SetChromeStyle(ChromeStyle),
+    ToggleSyntaxThemeBackground,
+    ToggleItalicSyntax,
+    ToggleRelativeLineNumbers,
+    ToggleTodoHighlights,
+    ToggleColorPreviews,
     ToggleProblemLens,
     SetSettingsCategory(SettingsCategory),
     ToggleGitStatusInTree,
@@ -2456,7 +2546,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 // can't both be showing at once in practice (see
                 // `GhostCompletion`'s own doc comment), but check this first
                 // regardless, same as the completions check right below it.
-                let ghost_showing = find_editor(state, &path).is_some_and(|e| e.ghost_completion.as_ref().is_some_and(|g| g.at == e.cursor));
+                // Hidden (and so not accepted) while the completion popup
+                // is open — see `shell.rs`'s `ghost_text`.
+                let ghost_showing = find_editor(state, &path)
+                    .is_some_and(|e| e.completions.is_none() && e.ghost_completion.as_ref().is_some_and(|g| g.at == e.cursor));
                 if ghost_showing {
                     return update(state, Message::AcceptGhostCompletion);
                 }
@@ -2535,6 +2628,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                         Direction::Up => {
                             editor.completion_selected =
                                 editor.completion_selected.saturating_sub(1);
+                            editor.completion_selected_at = Instant::now();
                             return iced::Task::none();
                         }
                         Direction::Down => {
@@ -2544,6 +2638,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                                 .map_or(0, |v| v.len().saturating_sub(1));
                             editor.completion_selected =
                                 (editor.completion_selected + 1).min(max);
+                            editor.completion_selected_at = Instant::now();
                             return iced::Task::none();
                         }
                         _ => {
@@ -2562,6 +2657,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             return scroll_cursor_into_view(state, pane);
         }
         Message::EditorClick { line, col, extend, pane } => {
+            state.active_pane = pane;
             if let Some(path) = pane_file_path(state, pane)
                 && let Some(editor) = find_editor_mut(state, &path)
             {
@@ -2585,6 +2681,38 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 editor.close_snippet();
                 editor.clear_hover();
                 editor.select_next_occurrence();
+            }
+            return scroll_cursor_into_view(state, pane);
+        }
+        Message::LeaderStart => leader_start(state),
+        Message::LeaderKey(key) => return leader_key(state, key),
+        Message::LeaderCancel => state.leader = None,
+        Message::LeaderTick | Message::CompletionDocsTick => {}
+        Message::CycleTab(step) => return cycle_tab(state, step),
+        Message::CloseSavedTabs => close_saved_tabs(state),
+        Message::GitBlameDone(result) => match result {
+            Ok(blame) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                push_toast(state, ToastKind::Success, blame.describe(now));
+            }
+            Err(err) => push_toast(state, ToastKind::Warning, format!("Blame failed: {err}")),
+        },
+        Message::GitStageDone(result) => {
+            match result {
+                Ok(did) => push_toast(state, ToastKind::Success, did),
+                Err(err) => push_toast(state, ToastKind::Warning, err),
+            }
+            refresh_changed_files(state);
+        }
+        Message::EditorJumpOccurrence { forward, pane } => {
+            if let Some(path) = pane_file_path(state, pane)
+                && let Some(editor) = find_editor_mut(state, &path)
+            {
+                editor.close_completions();
+                editor.clear_hover();
+                editor.jump_to_occurrence(forward);
             }
             return scroll_cursor_into_view(state, pane);
         }
@@ -3046,6 +3174,9 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::ClosePalette => state.palette_open = false,
         Message::ToggleQuickOpen => {
             state.quick_open_open = !state.quick_open_open;
+            if !state.quick_open_open {
+                state.quick_open_scope = QuickOpenScope::Recent;
+            }
             if state.quick_open_open {
                 state.quick_open_query.clear();
                 state.quick_open_selected = 0;
@@ -3054,7 +3185,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 return iced::widget::operation::focus(quick_open_query_id());
             }
         }
-        Message::CloseQuickOpen => state.quick_open_open = false,
+        Message::CloseQuickOpen => {
+            state.quick_open_open = false;
+            state.quick_open_scope = QuickOpenScope::Recent;
+        }
         Message::QuickOpenQueryChanged(query) => {
             state.quick_open_query = query;
             state.quick_open_selected = 0;
@@ -3064,9 +3198,11 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             if let Some(path) = filtered_quick_open_entries(state).get(state.quick_open_selected).cloned() {
                 open_or_focus_file(state, path);
             }
+            state.quick_open_scope = QuickOpenScope::Recent;
         }
         Message::QuickOpenOpen(path) => {
             state.quick_open_open = false;
+            state.quick_open_scope = QuickOpenScope::Recent;
             open_or_focus_file(state, path);
         }
         Message::OpenGoToLine => {
@@ -3143,6 +3279,28 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::SetDensity(density) => {
             state.density = density;
+            persist_settings(state);
+        }
+        Message::SetSyntaxTheme(syntax) => set_syntax_theme(state, syntax),
+        Message::SetChromeStyle(style) => set_chrome_style(state, style),
+        Message::ToggleSyntaxThemeBackground => {
+            state.syntax_theme_background = !state.syntax_theme_background;
+            persist_settings(state);
+        }
+        Message::ToggleItalicSyntax => {
+            state.italic_syntax = !state.italic_syntax;
+            persist_settings(state);
+        }
+        Message::ToggleRelativeLineNumbers => {
+            state.relative_line_numbers = !state.relative_line_numbers;
+            persist_settings(state);
+        }
+        Message::ToggleTodoHighlights => {
+            state.todo_highlights = !state.todo_highlights;
+            persist_settings(state);
+        }
+        Message::ToggleColorPreviews => {
+            state.color_previews = !state.color_previews;
             persist_settings(state);
         }
         Message::ToggleProblemLens => {
@@ -3642,6 +3800,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 complete_save_as(state, old_path, new_path);
             }
         }
+        Message::EscapePressed if state.leader.is_some() => state.leader = None,
         Message::EscapePressed => {
             let completions_open = active_file_path(state)
                 .and_then(|ref path| find_editor(state, path))
@@ -3788,6 +3947,12 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                                 .map(|s| (start + s.range.0, start + s.range.1))
                                 .collect();
                             editor.begin_snippet(stops);
+                        } else if completion_wants_parens(&item, raw, editor) {
+                            // blink.cmp's `auto_brackets`: a function or
+                            // method lands as `name()` with the cursor
+                            // between the parens, ready for arguments.
+                            editor.insert_text(&format!("{raw}()"));
+                            editor.cursor.col -= 1;
                         } else {
                             editor.insert_text(raw);
                         }
@@ -3961,6 +4126,10 @@ fn run_palette_action(state: &mut State, action: PaletteAction) -> iced::Task<Me
         PaletteAction::OpenFile(path) => open_or_focus_file(state, path),
         PaletteAction::SetThemeMode(mode) => set_theme_mode(state, mode),
         PaletteAction::SetAccent(accent) => set_accent(state, accent),
+        PaletteAction::SetSyntaxTheme(syntax) => set_syntax_theme(state, syntax),
+        PaletteAction::SetChromeStyle(style) => set_chrome_style(state, style),
+        PaletteAction::Leader(action) => return run_leader_action(state, action),
+        PaletteAction::ToggleRelativeLineNumbers => return update(state, Message::ToggleRelativeLineNumbers),
         PaletteAction::FocusSearchTab => focus_search(state),
         PaletteAction::ViewDiffOfActiveFile => {
             if let Some(path) = active_file_path(state) {
@@ -4051,6 +4220,13 @@ fn persist_settings(state: &State) {
         accent: state.accent,
         custom_accent: state.custom_accent,
         high_contrast: state.high_contrast,
+        syntax_theme: state.syntax_theme,
+        syntax_theme_background: state.syntax_theme_background,
+        italic_syntax: state.italic_syntax,
+        relative_line_numbers: state.relative_line_numbers,
+        todo_highlights: state.todo_highlights,
+        color_previews: state.color_previews,
+        chrome_style: state.chrome_style,
         density: state.density,
         ui_font_scale: state.ui_font_scale,
         editor_font_size: state.editor_font_size,
@@ -4220,6 +4396,16 @@ fn set_accent(state: &mut State, accent: Accent) {
     persist_settings(state);
 }
 
+fn set_syntax_theme(state: &mut State, syntax: SyntaxTheme) {
+    state.syntax_theme = syntax;
+    persist_settings(state);
+}
+
+fn set_chrome_style(state: &mut State, style: ChromeStyle) {
+    state.chrome_style = style;
+    persist_settings(state);
+}
+
 /// Closes every status-bar popover (Background Tasks, EOL, Language,
 /// Encoding) — all four anchor to roughly the same corner (see
 /// `status_bar.rs`'s own doc comments on why exact per-segment positioning
@@ -4325,6 +4511,42 @@ fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
             label: format!("Accent: {}", accent.label()),
             action: PaletteAction::SetAccent(accent),
         });
+    }
+    for syntax in SyntaxTheme::ALL {
+        entries.push(PaletteEntry {
+            label: format!("Syntax Theme: {}", syntax.label()),
+            action: PaletteAction::SetSyntaxTheme(syntax),
+        });
+    }
+    for style in ChromeStyle::ALL {
+        entries.push(PaletteEntry {
+            label: format!("UI Style: {}", style.label()),
+            action: PaletteAction::SetChromeStyle(style),
+        });
+    }
+    entries.push(PaletteEntry {
+        label: "Toggle Relative Line Numbers".to_string(),
+        action: PaletteAction::ToggleRelativeLineNumbers,
+    });
+    // The leader layer's review/copy actions — the ones worth reaching by
+    // name, not the navigation ones (tab cycling, pane focus) that only
+    // make sense as keys.
+    {
+        use crate::keymap::LeaderAction as L;
+        for (label, action) in [
+            ("Close Saved Tabs", L::CloseSavedTabs),
+            ("Git: Toggle Inline Diff", L::ToggleDiffOverlay),
+            ("Git: Blame Line", L::BlameLine),
+            ("Git: Stage / Unstage Hunk", L::StageHunk),
+            ("Git: Stage / Unstage File", L::StageFile),
+            ("Copy Relative Path with Line", L::CopyRelativePath),
+            ("Copy Absolute Path with Line", L::CopyAbsolutePath),
+            ("Copy Selection as Markdown", L::CopySelectionMarkdown),
+            ("Find Files", L::PickFiles),
+            ("Open Buffers", L::PickBuffers),
+        ] {
+            entries.push(PaletteEntry { label: label.to_string(), action: PaletteAction::Leader(action) });
+        }
     }
 
     entries.push(PaletteEntry {
@@ -4492,8 +4714,28 @@ pub fn filtered_palette_entries(state: &State) -> Vec<PaletteEntry> {
 /// `all_palette_entries`'s "Open: " entries.
 pub fn filtered_quick_open_entries(state: &State) -> Vec<PathBuf> {
     let query = state.quick_open_query.trim();
-    let mut scored: Vec<(i32, usize, &PathBuf)> = state
-        .recent_files
+    // The buffers picker lists open file tabs, most recently used first
+    // (the tab switcher's own order); the files picker every file in the
+    // project tree, recent ones first so an empty query still opens on
+    // what you were just in.
+    let listed: Vec<PathBuf> = match state.quick_open_scope {
+        QuickOpenScope::Recent => Vec::new(),
+        QuickOpenScope::Buffers => tab_switcher_entries(state)
+            .into_iter()
+            .filter_map(|key| match key {
+                TabKey::File(path) => Some(path),
+                _ => None,
+            })
+            .collect(),
+        QuickOpenScope::AllFiles => {
+            let mut all: Vec<PathBuf> = state.recent_files.clone();
+            let seen: HashSet<PathBuf> = all.iter().cloned().collect();
+            all.extend(fs_tree::flatten_files(&state.tree).into_iter().filter(|p| !seen.contains(*p)).map(Path::to_path_buf));
+            all
+        }
+    };
+    let source = if state.quick_open_scope == QuickOpenScope::Recent { &state.recent_files } else { &listed };
+    let mut scored: Vec<(i32, usize, &PathBuf)> = source
         .iter()
         .enumerate()
         .filter_map(|(i, path)| {
@@ -4543,6 +4785,29 @@ fn global_keys(event: keyboard::Event) -> Message {
         && !modifiers.control()
     {
         return Message::ConfirmTabSwitcher;
+    }
+    // The leader chord. Literal Ctrl on every platform, like Ctrl+Tab
+    // above: Cmd+Space is Spotlight on macOS.
+    if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event
+        && modifiers.control()
+        && matches!(key, keyboard::Key::Named(keyboard::key::Named::Space))
+    {
+        return Message::LeaderStart;
+    }
+    if let keyboard::Event::KeyPressed { key: keyboard::Key::Named(named), modifiers, .. } = &event
+        && modifiers.control()
+        && matches!(named, keyboard::key::Named::PageDown | keyboard::key::Named::PageUp)
+    {
+        return Message::CycleTab(if *named == keyboard::key::Named::PageDown { 1 } else { -1 });
+    }
+    // A key nothing focused captured, with no Ctrl/Cmd/Alt held, can only
+    // matter to an open leader sequence — `update` drops it otherwise (see
+    // `Message::LeaderKey`). Escape keeps its own route below.
+    if let keyboard::Event::KeyPressed { key, modifiers, text, .. } = &event
+        && !(modifiers.command() || modifiers.control() || modifiers.alt())
+        && let Some(leader_key) = leader_key_from(key, *modifiers, text.as_deref())
+    {
+        return Message::LeaderKey(leader_key);
     }
     if let keyboard::Event::KeyPressed { key, modifiers, .. } = event {
         if modifiers.command()
@@ -4627,6 +4892,19 @@ fn global_keys(event: keyboard::Event) -> Message {
         }
     }
     Message::Noop
+}
+
+/// A key press as the leader layer reads it: its typed text, or
+/// `<Tab>`/`<S-Tab>`. `None` for everything else (arrows, Escape, bare
+/// modifiers), which never continue a sequence.
+pub fn leader_key_from(key: &keyboard::Key, modifiers: keyboard::Modifiers, text: Option<&str>) -> Option<String> {
+    match key {
+        keyboard::Key::Named(keyboard::key::Named::Tab) => {
+            Some(if modifiers.shift() { "<S-Tab>" } else { "<Tab>" }.to_string())
+        }
+        keyboard::Key::Named(_) => None,
+        _ => text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)).map(str::to_string),
+    }
 }
 
 /// Maps `iced::window::events()` to `Message::WindowUnfocused`/`WindowFocused`/
@@ -4729,6 +5007,15 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     // subscribed only while there is actually an edit waiting to settle.
     if state.edit_settled_at.is_some() {
         subs.push(iced::time::every(EDIT_SETTLE / 3).map(|_| Message::EditSettleTick));
+    }
+    // Only while a leader sequence is waiting for which-key to appear, and
+    // only until it has — same "tick only while there's something to wait
+    // for" shape as the debounces around it.
+    if state.leader.as_ref().is_some_and(|l| !l.which_key_due()) {
+        subs.push(iced::time::every(Duration::from_millis(100)).map(|_| Message::LeaderTick));
+    }
+    if active_editor(state).is_some_and(EditorState::completion_docs_pending) {
+        subs.push(iced::time::every(Duration::from_millis(50)).map(|_| Message::CompletionDocsTick));
     }
     if state.search_query_changed_at.is_some() {
         subs.push(iced::time::every(Duration::from_millis(100)).map(|_| Message::SearchDebounceTick));

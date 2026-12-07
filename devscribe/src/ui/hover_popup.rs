@@ -81,11 +81,11 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
         .max_width(MAX_WIDTH)
         .max_height(MAX_HEIGHT)
         .style(move |_theme| container::Style {
-            background: Some(color(p.bg_base).into()),
+            background: Some(color(p.popup_bg).into()),
             border: Border {
-                color: color(p.border_hairline),
+                color: color(p.popup_border),
                 width: 1.0,
-                radius: 4.0.into(),
+                radius: p.popup_radius.into(),
             },
             ..container::Style::default()
         });

@@ -76,10 +76,10 @@ pub fn view(state: &State) -> Option<Element<'static, Message>> {
     let selected = state.quick_open_selected.min(entries.len().saturating_sub(1));
 
     let results: Element<'static, Message> = if entries.is_empty() {
-        let message = if state.recent_files.is_empty() {
-            "No files opened yet this session"
-        } else {
-            "No matches"
+        let message = match state.quick_open_scope {
+            state::QuickOpenScope::Recent if state.recent_files.is_empty() => "No files opened yet this session",
+            state::QuickOpenScope::Buffers if state.quick_open_query.trim().is_empty() => "No open files",
+            _ => "No matches",
         };
         container(
             text(message)
@@ -105,7 +105,12 @@ pub fn view(state: &State) -> Option<Element<'static, Message>> {
             .into()
     };
 
-    let input = text_input("Search recent files\u{2026}", &state.quick_open_query)
+    let placeholder = match state.quick_open_scope {
+        state::QuickOpenScope::Recent => "Search recent files\u{2026}",
+        state::QuickOpenScope::AllFiles => "Find files\u{2026}",
+        state::QuickOpenScope::Buffers => "Open buffers\u{2026}",
+    };
+    let input = text_input(placeholder, &state.quick_open_query)
         .id(state::quick_open_query_id())
         .font(fonts::mono(Weight::Medium))
         .size(crate::text_scale::px(15.0))
