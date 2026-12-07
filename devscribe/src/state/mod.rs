@@ -1885,7 +1885,16 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
         Some(Pane::Solo(id)) => enter_solo_view(state, id).map(|(path, stashed)| (id, path, stashed)),
         _ => None,
     };
-    let task = update_impl(state, message);
+    let chat_was_visible = chat_thread_visible(state);
+    let mut task = update_impl(state, message);
+    // Coming back to the chat (switching to its tab from any route — tab
+    // bar, MRU switcher, leader keys, session restore — or re-docking it)
+    // always lands on the latest message. The scrollable isn't in the
+    // widget tree while hidden, so it would otherwise come back at the top.
+    if !chat_was_visible && chat_thread_visible(state) {
+        state.chat_pinned_to_bottom = true;
+        task = iced::Task::batch([task, iced::widget::operation::snap_to_end(chat_scroll_id())]);
+    }
     if let Some((id, path, stashed)) = solo {
         exit_solo_view(state, id, path, stashed);
     }
@@ -1899,6 +1908,12 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
         state.split_tab = None;
     }
     task
+}
+
+/// Whether the chat transcript is on screen in either presentation — the
+/// docked side panel, or the chat tab being the active tab.
+fn chat_thread_visible(state: &State) -> bool {
+    state.chat_mode == ChatMode::Docked || (state.chat_tab_open && state.active_tab == Some(TabKey::Chat))
 }
 
 fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {

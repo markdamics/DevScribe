@@ -1361,6 +1361,16 @@ fn chat_focus_leaves_an_already_open_panel_open_unlike_chat_toggle() {
 }
 
 #[test]
+fn returning_to_the_chat_tab_re_pins_to_the_latest_message() {
+    let mut state = State { chat_tab_open: true, chat_mode: ChatMode::Closed, active_tab: None, ..State::default() };
+    let _ = update(&mut state, Message::ChatScrolled(CHAT_SCROLL_PIN_SLACK + 100.0));
+    assert!(!state.chat_pinned_to_bottom);
+    let _ = update(&mut state, Message::SelectTabSwitcherEntry(TabKey::Chat));
+    assert_eq!(state.active_tab, Some(TabKey::Chat));
+    assert!(state.chat_pinned_to_bottom, "switching back to the chat tab must land on the latest message");
+}
+
+#[test]
 fn chat_scrolled_pins_within_slack_of_the_bottom_and_unpins_past_it() {
     let mut state = State::default();
     let _ = update(&mut state, Message::ChatScrolled(CHAT_SCROLL_PIN_SLACK));
