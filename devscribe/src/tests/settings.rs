@@ -66,14 +66,6 @@ fn accent_from_key_rejects_an_unrecognized_key() {
 }
 
 #[test]
-fn chrome_style_keys_round_trip_and_reject_unknowns() {
-    for style in ChromeStyle::ALL {
-        assert_eq!(chrome_style_from_key(chrome_style_key(style)), Some(style));
-    }
-    assert_eq!(chrome_style_from_key("NotARealStyle"), None);
-}
-
-#[test]
 fn syntax_theme_keys_round_trip_and_reject_unknowns() {
     for syntax in SyntaxTheme::ALL {
         assert_eq!(syntax_theme_from_key(syntax_theme_key(syntax)), Some(syntax));
@@ -93,7 +85,8 @@ fn sample_settings() -> Settings {
         relative_line_numbers: true,
         todo_highlights: false,
         color_previews: false,
-        chrome_style: ChromeStyle::Maho,
+        follow_wallpaper: true,
+        wallpaper_syntax: true,
         density: Density::Compact,
         ui_font_scale: 1.2,
         editor_font_size: 16.0,
@@ -104,6 +97,7 @@ fn sample_settings() -> Settings {
         save_on_focus_loss: true,
         autosave_interval_secs: 60,
         lsp_enabled: false,
+        rust_analyzer_low_memory: true,
         copilot_inline_enabled: true,
         chat_mode: ChatMode::Collapsed,
         chat_panel_width: 420.0,

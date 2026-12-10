@@ -5,7 +5,7 @@
 //! popup (`signature_help_view`) — a separate popup, but close enough in
 //! purpose (both are "help while typing a call") to share this module.
 use devscribe_core::lsp::{self, CompletionItem, CompletionItemKind};
-use devscribe_core::theme::{ChromeStyle, Palette};
+use devscribe_core::theme::Palette;
 use iced::font::Weight;
 use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Space};
 use iced::{Border, Element, Length, Padding};
@@ -205,21 +205,8 @@ fn doc_panel(item: &CompletionItem, p: Palette) -> Option<Element<'static, Messa
     )
 }
 
-/// One completion row's height: `item_row`'s 13px label at iced's default
-/// 1.3 line height plus its 5px top and bottom padding.
-fn row_height() -> f32 {
-    crate::text_scale::px(13.0) * 1.3 + 10.0
-}
-
-/// The completion list's height. Maho keeps its fixed 220px window;
-/// Neovim sizes to the items, capped at 10 rows (`pumheight = 10`), so a
-/// two-item list isn't a mostly empty box.
-fn list_height(items: usize, style: ChromeStyle) -> f32 {
-    match style {
-        ChromeStyle::Maho => 220.0,
-        ChromeStyle::Neovim => items.clamp(1, 10) as f32 * row_height(),
-    }
-}
+/// The completion list's fixed height.
+const LIST_HEIGHT: f32 = 220.0;
 
 /// Footer key-hint strip shown under the completion list.
 fn key_hints(p: Palette) -> Element<'static, Message> {
@@ -265,7 +252,7 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     let list = scrollable(column(rows))
         .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
         .style(widgets::scrollbar_style(p))
-        .height(Length::Fixed(list_height(items.len(), state.chrome_style)));
+        .height(Length::Fixed(LIST_HEIGHT));
 
     let popup = container(column![list, widgets::hline(color(p.border_hairline)), key_hints(p)])
         .width(Length::Fixed(280.0))

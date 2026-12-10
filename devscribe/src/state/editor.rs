@@ -3912,7 +3912,17 @@ pub fn rebuild_editor_from_disk(state: &mut State, path: &Path) {
         return;
     };
     if let Some(editor) = find_editor_mut(state, path) {
+        // The user's chosen view (Markdown source vs. preview, JSON text vs.
+        // tree, TOC panel) is a property of the tab, not of the file's
+        // content — carry it across the rebuild instead of letting
+        // `EditorState::new` snap it back to the defaults.
+        let markdown_text_mode = editor.markdown_text_mode;
+        let markdown_toc_open = editor.markdown_toc_open;
+        let json_text_mode = editor.json_text_mode;
         *editor = EditorState::new(document, path.to_path_buf());
+        editor.markdown_text_mode = markdown_text_mode;
+        editor.markdown_toc_open = markdown_toc_open;
+        editor.json_text_mode = json_text_mode;
     }
     send_did_change_for(state, path);
     recompute_diff_for(state, path);
@@ -3923,8 +3933,19 @@ pub fn rebuild_editor_from_disk(state: &mut State, path: &Path) {
 /// buffer is left alone rather than clobbering in-progress local edits;
 /// the git-changes panel and the tab's own modified indicator already make
 /// that divergence visible without DevScribe silently picking a side.
+///
+/// Also a no-op when the file on disk already matches the buffer — most
+/// commonly the watcher echoing DevScribe's own save back at it. Rebuilding
+/// there would gain nothing and would throw away the cursor, scroll
+/// position, and undo history the user just saved from.
 pub fn reload_editor_from_disk(state: &mut State, path: &Path) {
-    if find_editor(state, path).is_some_and(|e| e.document.is_dirty()) {
+    let Some(editor) = find_editor(state, path) else {
+        return;
+    };
+    if editor.document.is_dirty() {
+        return;
+    }
+    if Document::open(path).is_ok_and(|on_disk| on_disk.text() == editor.document.text()) {
         return;
     }
     rebuild_editor_from_disk(state, path);
@@ -3967,31 +3988,62 @@ pub fn active_editor(state: &State) -> Option<&EditorState> {
     find_editor(state, &active_file_path(state)?)
 }
 
+/// The DMS wallpaper scheme the palette should follow right now: `Some`
+/// only while the "Follow wallpaper" setting is on *and* a scheme has been
+/// read. With either missing, everything falls back to the app's own
+/// theme mode/accent settings.
+pub fn active_wallpaper(state: &State) -> Option<&devscribe_core::wallpaper::WallpaperScheme> {
+    state.wallpaper_scheme.as_ref().filter(|_| state.follow_wallpaper)
+}
+
 /// `(theme_mode, accent, custom_accent, high_contrast)` — `state.theme_preview`
 /// when the settings panel is live-previewing a change, else the committed
 /// settings. The single source every `active_palette` call (and so every
 /// `view()` in the app) reads, so a hovered swatch previews everywhere at
 /// once rather than just inside the settings panel itself (roadmap item 11).
+/// While following the wallpaper, the mode is DMS's, whatever either of
+/// those says.
 pub fn active_theme(state: &State) -> (ThemeMode, Accent, Option<(u8, u8, u8)>, bool) {
-    match state.theme_preview {
+    let (mode, accent, custom, high_contrast) = match state.theme_preview {
         Some(preview) => (preview.theme_mode, preview.accent, preview.custom_accent, preview.high_contrast),
         None => (state.theme_mode, state.accent, state.custom_accent, state.high_contrast),
-    }
+    };
+    let mode = active_wallpaper(state).map_or(mode, |scheme| scheme.mode);
+    (mode, accent, custom, high_contrast)
 }
 
 /// The resolved `Palette` for whatever `active_theme` currently says —
 /// every `view()` function should call this rather than
 /// `devscribe_core::theme::palette(state.theme_mode, state.accent)`
 /// directly, or it won't pick up a live preview (roadmap item 11).
+///
+/// Following the wallpaper slots in after the syntax theme (so it replaces
+/// the editor background/tab/status colors a scheme like Osaka sets) and
+/// moves the high-contrast pass after itself, or the wallpaper's own text
+/// and border colors would undo it.
 pub fn active_palette(state: &State) -> theme::Palette {
+    use devscribe_core::wallpaper;
     let (mode, accent, custom, high_contrast) = active_theme(state);
+    let scheme = active_wallpaper(state);
     let p = theme::palette_custom(mode, accent, custom);
-    let p = if high_contrast { theme::apply_high_contrast(p) } else { p };
+    let p = if high_contrast && scheme.is_none() { theme::apply_high_contrast(p) } else { p };
     let mut themed = theme::apply_syntax_theme(p, mode, state.syntax_theme);
     if !state.syntax_theme_background {
         themed.editor_bg = p.editor_bg;
     }
-    theme::apply_chrome_style(themed, state.chrome_style)
+    if let Some(scheme) = scheme {
+        let roles = scheme.roles(mode);
+        themed = wallpaper::apply_wallpaper(themed, roles, mode);
+        if state.wallpaper_syntax
+            && let Some(terminal) = scheme.terminal(mode)
+        {
+            themed = wallpaper::apply_wallpaper_syntax(themed, roles, terminal);
+        }
+        if high_contrast {
+            themed = theme::apply_high_contrast(themed);
+        }
+    }
+    theme::apply_popup_tokens(themed)
 }
 
 /// Every currently open `File` tab's path — used to replay `didOpen` for all
@@ -4998,18 +5050,21 @@ pub fn active_server_name(state: &State) -> &'static str {
 /// - switching the active file to a different language does the same
 /// - a successful auto-install increments `restart_token`, forcing iced to
 ///   respawn the worker so it picks up the newly installed binary
+/// - toggling `low_memory` (Rust only, see `State::rust_analyzer_low_memory`)
+///   respawns rust-analyzer with the matching `initializationOptions`
 ///
 /// Binary resolution happens inside the async stream body so the main thread
 /// never blocks: if the binary isn't found, `NeedsInstall` is emitted and
 /// the worker exits cleanly.
-pub fn lsp_worker((root, language, _token): &(PathBuf, LspLanguage, u64)) -> impl iced::futures::Stream<Item = LspEvent> + use<> {
+pub fn lsp_worker((root, language, _token, low_memory): &(PathBuf, LspLanguage, u64, bool)) -> impl iced::futures::Stream<Item = LspEvent> + use<> {
     let root = root.clone();
     let language = *language;
+    let init_options = lsp::initialization_options(language, *low_memory);
     iced::stream::channel(32, async move |mut output| {
         use iced::futures::SinkExt as _;
         let spec = crate::server_install::spec_for(language);
         match crate::server_install::resolve_binary(&spec) {
-            Some(binary) => lsp::run(root, language, binary, output).await,
+            Some(binary) => lsp::run(root, language, binary, init_options, output).await,
             None => { let _ = output.send(LspEvent::NeedsInstall).await; }
         }
     })

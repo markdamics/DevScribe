@@ -14,7 +14,7 @@
 //!
 //! Switch rows otherwise carry the mockup's own title + description copy
 //! verbatim — see `toggle_row`.
-use devscribe_core::theme::{self, Accent, ChromeStyle, Palette, Rgba, SyntaxTheme, ThemeMode};
+use devscribe_core::theme::{self, Accent, Palette, Rgba, SyntaxTheme, ThemeMode};
 use iced::font::Weight;
 use iced::widget::{button, canvas, column, container, mouse_area, row, scrollable, slider, text, Space};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
@@ -510,43 +510,20 @@ fn syntax_theme_row(state: &State, p: Palette) -> Element<'static, Message> {
     row(options).spacing(8.0).into()
 }
 
-/// The UI style picker (`ChromeStyle`) — `density_row`'s option buttons.
-fn chrome_style_row(state: &State, p: Palette) -> Element<'static, Message> {
-    let options: Vec<Element<'static, Message>> = ChromeStyle::ALL
-        .into_iter()
-        .map(|style| {
-            let active = state.chrome_style == style;
-            button(
-                text(style.label())
-                    .font(fonts::mono(Weight::Medium))
-                    .size(crate::text_scale::px(15.0))
-                    .color(if active { color(p.accent_solid) } else { color(p.text_body) }),
-            )
-            .padding([6.0, 14.0])
-            .on_press(Message::SetChromeStyle(style))
-            .style(move |_theme, status| {
-                let hovered = status == button::Status::Hovered;
-                button::Style {
-                    background: if active {
-                        Some(color(p.accent_quiet).into())
-                    } else if hovered {
-                        Some(color(p.surface_hover).into())
-                    } else {
-                        None
-                    },
-                    border: Border {
-                        color: if active { color(p.border_accent) } else { color(p.border_hairline) },
-                        width: 1.5,
-                        radius: 3.0.into(),
-                    },
-                    ..button::Style::default()
-                }
-            })
-            .into()
-        })
-        .collect();
-
-    row(options).spacing(8.0).into()
+/// Under the syntax picker: says when "Wallpaper syntax colors" is what's
+/// actually coloring code, so the picker doesn't look broken. Empty
+/// otherwise.
+fn wallpaper_syntax_note(state: &State, p: Palette) -> Element<'static, Message> {
+    let overridden = state.wallpaper_syntax
+        && state::active_wallpaper(state).is_some_and(|scheme| scheme.terminal(scheme.mode).is_some());
+    if !overridden {
+        return Space::new().into();
+    }
+    text("Overridden by wallpaper syntax colors (Settings \u{203a} Explorer \u{203a} Wallpaper)")
+        .font(fonts::mono(Weight::Normal))
+        .size(crate::text_scale::px(13.0))
+        .color(color(p.text_muted))
+        .into()
 }
 
 /// One settings switch, as the mockup lays it out: a `--text-body-md`
@@ -607,6 +584,53 @@ fn toggle_row(
     .into()
 }
 
+/// "Follow wallpaper" plus, once it's on, a line saying whether DMS's color
+/// file was actually found (so a missing DMS doesn't look like a broken
+/// toggle) and the dependent "Wallpaper syntax colors" switch, which does
+/// nothing on its own and so stays hidden until then.
+fn wallpaper_section(state: &State, p: Palette) -> Element<'static, Message> {
+    let mut rows: Vec<Element<'static, Message>> = vec![toggle_row(
+        "Follow wallpaper",
+        "Use DankMaterialShell's wallpaper colors and light/dark mode",
+        state.follow_wallpaper,
+        Message::ToggleFollowWallpaper,
+        p,
+    )];
+    if state.follow_wallpaper {
+        let path = devscribe_core::wallpaper::dms_colors_path()
+            .map(|path| match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(|rel| rel.to_path_buf())) {
+                Some(rel) => format!("~/{}", rel.display()),
+                None => path.display().to_string(),
+            })
+            .unwrap_or_else(|| "dms-colors.json".to_string());
+        let (status, tone) = match &state.wallpaper_scheme {
+            Some(scheme) => (
+                format!("Following {path} ({}). Theme and accent below are overridden.", scheme.mode.label().to_lowercase()),
+                p.status_success,
+            ),
+            None => (format!("No colors found at {path}. Using the theme and accent below."), p.status_warning),
+        };
+        rows.push(
+            container(
+                text(status)
+                    .font(fonts::mono(Weight::Normal))
+                    .size(crate::text_scale::px(13.0))
+                    .color(color(tone)),
+            )
+            .padding([0.0, 10.0])
+            .into(),
+        );
+        rows.push(toggle_row(
+            "Wallpaper syntax colors",
+            "Color code with the wallpaper's terminal palette instead of the syntax theme",
+            state.wallpaper_syntax,
+            Message::ToggleWallpaperSyntax,
+            p,
+        ));
+    }
+    column(rows).spacing(8.0).into()
+}
+
 fn category_nav_row(category: SettingsCategory, active: bool, p: Palette) -> Element<'static, Message> {
     button(
         text(category.label())
@@ -663,6 +687,7 @@ fn category_nav(state: &State, p: Palette) -> Element<'static, Message> {
 /// didn't match the mockup's own categorization.
 fn explorer_content(state: &State, p: Palette) -> Element<'static, Message> {
     column![
+        column![section_label("WALLPAPER", p), wallpaper_section(state, p)].spacing(8.0),
         column![section_label("THEME", p), theme_mode_row(state, p)].spacing(8.0),
         column![section_label("ACCENT", p), accent_row(state, p)].spacing(8.0),
         column![section_label("CUSTOM ACCENT", p), custom_accent_picker(state, p)].spacing(8.0),
@@ -677,7 +702,6 @@ fn explorer_content(state: &State, p: Palette) -> Element<'static, Message> {
             ),
         ]
         .spacing(8.0),
-        column![section_label("UI STYLE", p), chrome_style_row(state, p)].spacing(8.0),
         column![section_label("ROW DENSITY", p), density_row(state, p)].spacing(8.0),
         column![section_label("UI TEXT SIZE", p), ui_scale_row(state, p)].spacing(8.0),
         column![
@@ -731,6 +755,7 @@ fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
         column![
             section_label("SYNTAX THEME", p),
             syntax_theme_row(state, p),
+            wallpaper_syntax_note(state, p),
             toggle_row(
                 "Theme background",
                 "Paint the editor with the syntax theme's own background color",
@@ -935,6 +960,13 @@ fn toolchains_content(state: &State, p: Palette) -> Element<'static, Message> {
         "Fetch syntax and language servers on first open",
         state.lsp_enabled,
         Message::ToggleLspEnabled,
+        p,
+    ));
+    col = col.push(toggle_row(
+        "Low-memory rust-analyzer",
+        "Skip cache priming and proc-macro expansion, smaller cache — far less RAM, but derive-generated items lose completions. Restarts rust-analyzer",
+        state.rust_analyzer_low_memory,
+        Message::ToggleRustAnalyzerLowMemory,
         p,
     ));
 

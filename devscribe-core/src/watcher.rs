@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use futures::channel::mpsc;
 use futures::{SinkExt, StreamExt};
-use notify::event::ModifyKind;
+use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// Directories never worth watching (or walking — see `devscribe`'s
@@ -121,6 +121,73 @@ pub async fn run(root: PathBuf, mut output: mpsc::Sender<Vec<WatchEvent>>) {
 
     while let Some(batch) = batch_rx.next().await {
         if output.send(batch).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Watches the single file `path`, sending `()` once per debounced burst of
+/// writes to it. Watches the *parent directory* non-recursively rather than
+/// the file itself: a writer that replaces the file by rename (the usual
+/// atomic-save pattern) gives it a new inode, which a watch on the old one
+/// would never hear about. Other files in that directory are ignored.
+///
+/// Returns at once if the directory doesn't exist (nothing to watch — e.g.
+/// the program that writes `path` isn't installed), and otherwise runs until
+/// `output`'s receiver is dropped.
+pub async fn watch_file(path: PathBuf, mut output: mpsc::Sender<()>) {
+    let (Some(dir), Some(name)) = (path.parent().map(Path::to_path_buf), path.file_name().map(|n| n.to_os_string())) else {
+        return;
+    };
+    let (raw_tx, raw_rx) = std_mpsc::channel::<notify::Result<Event>>();
+    let mut watcher = match RecommendedWatcher::new(raw_tx, notify::Config::default()) {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    if watcher.watch(&dir, RecursiveMode::NonRecursive).is_err() {
+        return;
+    }
+
+    let (tick_tx, mut tick_rx) = mpsc::unbounded::<()>();
+    std::thread::spawn(move || {
+        let _watcher = watcher;
+        let mut pending = false;
+        loop {
+            let recv = if pending {
+                raw_rx.recv_timeout(DEBOUNCE).map_err(|_| ())
+            } else {
+                raw_rx.recv().map_err(|_| ())
+            };
+            match recv {
+                Ok(Ok(event)) => {
+                    // `run`'s content-change filter, plus close-after-write:
+                    // the one event that reliably marks the *end* of an
+                    // in-place rewrite. Plain reads (Access(Open/Close(Read)))
+                    // still don't count.
+                    let is_write = matches!(
+                        event.kind,
+                        EventKind::Create(_)
+                            | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Name(_))
+                            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+                    );
+                    if is_write && event.paths.iter().any(|p| p.file_name() == Some(name.as_os_str())) {
+                        pending = true;
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(()) if pending => {
+                    pending = false;
+                    if tick_tx.unbounded_send(()).is_err() {
+                        return;
+                    }
+                }
+                Err(()) => return,
+            }
+        }
+    });
+
+    while tick_rx.next().await.is_some() {
+        if output.send(()).await.is_err() {
             return;
         }
     }

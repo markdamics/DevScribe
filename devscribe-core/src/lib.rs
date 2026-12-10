@@ -11,6 +11,7 @@ pub mod outline;
 pub mod search;
 pub mod syntax;
 pub mod theme;
+pub mod wallpaper;
 pub mod watcher;
 
 pub use document::{Document, Eol};

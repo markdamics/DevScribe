@@ -45,8 +45,9 @@ impl Rgba {
 
     /// Linear interpolation toward `other`, `t` in `0.0..=1.0` — the custom
     /// accent ramp's only color math (`ramp_from_rgb`) and the high-contrast
-    /// post-pass's (`apply_high_contrast`).
-    fn lerp(self, other: Rgba, t: f32) -> Rgba {
+    /// post-pass's (`apply_high_contrast`), plus `wallpaper`'s hover-tone
+    /// derivation.
+    pub(crate) fn lerp(self, other: Rgba, t: f32) -> Rgba {
         Rgba {
             r: self.r + (other.r - self.r) * t,
             g: self.g + (other.g - self.g) * t,
@@ -163,55 +164,14 @@ impl std::fmt::Display for SyntaxTheme {
     }
 }
 
-/// How the app chrome around the editor is drawn — the tab bar, status
-/// bar and popups. Independent of `SyntaxTheme`, which supplies the colors
-/// either style paints with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ChromeStyle {
-    /// Trapezoid tabs, a lualine-style status bar with a mode block, and
-    /// rounded translucent popups — the look of craftzdog's Neovim setup.
-    /// Default.
-    #[default]
-    Neovim,
-    /// The original Maho chrome: underlined tabs, a flat status bar and
-    /// square-cornered opaque popups.
-    Maho,
-}
-
-impl ChromeStyle {
-    pub const ALL: [ChromeStyle; 2] = [ChromeStyle::Neovim, ChromeStyle::Maho];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            ChromeStyle::Neovim => "Neovim",
-            ChromeStyle::Maho => "Default",
-        }
-    }
-}
-
-impl std::fmt::Display for ChromeStyle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.label())
-    }
-}
-
-/// Sets the popup tokens for `style` (see `Palette::popup_bg`). Neovim's
-/// `pumblend = 10` is a 10% see-through popup; its border is
-/// `editor_line_number`, the same tone Osaka's `FloatBorder` (yellow700)
-/// shares with `LineNr`, so it follows whichever syntax theme set it.
-pub const fn apply_chrome_style(mut p: Palette, style: ChromeStyle) -> Palette {
-    match style {
-        ChromeStyle::Maho => {
-            p.popup_bg = p.bg_base;
-            p.popup_border = p.border_hairline;
-            p.popup_radius = 4.0;
-        }
-        ChromeStyle::Neovim => {
-            p.popup_bg = Rgba { a: 0.92, ..p.bg_base };
-            p.popup_border = Rgba { a: 1.0, ..p.editor_line_number };
-            p.popup_radius = 8.0;
-        }
-    }
+/// Re-derives the popup tokens (see `Palette::popup_bg`) from the final
+/// `bg_base`/`border_hairline`, so popups track whatever syntax theme,
+/// wallpaper scheme or high-contrast pass changed those: opaque, hairline
+/// border, 4px corners.
+pub const fn apply_popup_tokens(mut p: Palette) -> Palette {
+    p.popup_bg = p.bg_base;
+    p.popup_border = p.border_hairline;
+    p.popup_radius = 4.0;
     p
 }
 
@@ -479,14 +439,14 @@ pub struct Palette {
     pub editor_line_number: Rgba,
     pub editor_line_number_active: Rgba,
 
-    /// `ChromeStyle::Neovim`'s tabline: the active tab is a solid block
-    /// (Osaka: bold base4 on yellow), the rest a muted one.
+    /// Tab colors: the active tab is a solid block (Osaka: bold base4 on
+    /// yellow), the rest a muted one.
     pub tab_active_bg: Rgba,
     pub tab_active_fg: Rgba,
     pub tab_inactive_bg: Rgba,
     pub tab_inactive_fg: Rgba,
 
-    /// `ChromeStyle::Neovim`'s lualine-style status bar: the bar itself,
+    /// Lualine-style status bar tokens: the bar itself,
     /// the inner `b`/`y` sections, and the outer `a`/`z` mode blocks, whose
     /// color follows the editing mode (`mode_fg` is the text on them).
     pub statusline_bg: Rgba,
@@ -498,10 +458,8 @@ pub struct Palette {
     pub mode_fg: Rgba,
 
     /// Floating popups (completion, hover, signature help, palettes) — set
-    /// by `apply_chrome_style`: opaque with a hairline under Maho; rounded,
-    /// slightly see-through (`pumblend`) and with a `FloatBorder`-colored
-    /// edge under Neovim. `popup_radius` is geometry, not a color, but it
-    /// travels with the other two so every popup reads one source.
+    /// by `apply_popup_tokens`. `popup_radius` is geometry, not a color, but
+    /// it travels with the other two so every popup reads one source.
     pub popup_bg: Rgba,
     pub popup_border: Rgba,
     pub popup_radius: f32,

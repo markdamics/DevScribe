@@ -68,3 +68,16 @@ fn inlay_hint_to_entry_drops_an_empty_label() {
     let hint = sample_hint(InlayHintLabel::String("   ".into()), Some(InlayHintKind::TYPE));
     assert!(inlay_hint_to_entry(hint).is_none());
 }
+
+#[test]
+fn initialization_options_only_set_for_low_memory_rust() {
+    assert_eq!(initialization_options(LspLanguage::Rust, false), None);
+    assert_eq!(initialization_options(LspLanguage::Python, true), None);
+    assert_eq!(initialization_options(LspLanguage::Cpp, true), None);
+
+    let opts = initialization_options(LspLanguage::Rust, true).expect("low-memory rust sets options");
+    assert_eq!(opts["cachePriming"]["enable"], false);
+    assert_eq!(opts["procMacro"]["enable"], false);
+    assert_eq!(opts["lru"]["capacity"], 64);
+    assert!(opts.get("checkOnSave").is_none(), "on-save diagnostics stay on");
+}

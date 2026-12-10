@@ -253,18 +253,17 @@ fn solarized_osaka_editor_surface_matches_its_highlight_groups() {
     }
 }
 
-/// `Maho` chrome keeps the popups exactly as they were before
-/// `ChromeStyle` existed; `Neovim` rounds them and lets 8% through.
+/// Popup tokens are a no-op on a fresh palette and follow `bg_base` after
+/// a syntax theme repaints it.
 #[test]
-fn chrome_style_sets_popup_tokens() {
+fn popup_tokens_follow_the_final_background() {
     for mode in ThemeMode::ALL {
         let base = palette(mode, Accent::Tsuki);
-        let maho = apply_chrome_style(base, ChromeStyle::Maho);
-        assert_eq!(maho, base, "{mode}: Maho chrome must be a no-op on a fresh palette");
-        let nvim = apply_chrome_style(base, ChromeStyle::Neovim);
-        assert!(nvim.popup_radius > maho.popup_radius);
-        assert!(nvim.popup_bg.a < 1.0 && nvim.popup_bg.a > 0.85, "{mode}: pumblend-ish alpha");
-        assert_eq!(nvim.popup_border.a, 1.0);
+        assert_eq!(apply_popup_tokens(base), base, "{mode}");
+        let themed = apply_popup_tokens(apply_syntax_theme(base, mode, SyntaxTheme::SolarizedOsaka));
+        assert_eq!(themed.popup_bg, themed.bg_base, "{mode}");
+        assert_eq!(themed.popup_border, themed.border_hairline, "{mode}");
+        assert_eq!(themed.popup_radius, 4.0);
     }
 }
 

@@ -2523,6 +2523,46 @@ fn markdown_files_get_a_parsed_preview_and_other_files_do_not() {
 }
 
 #[test]
+fn saving_a_markdown_file_in_edit_mode_stays_in_edit_mode() {
+    let files = TempFiles::new("md-save-keeps-edit-mode");
+    let md = files.a.parent().unwrap().join("notes.md");
+    std::fs::write(&md, "# Title\n").unwrap();
+    let mut state = state_with_project_open(files.a.parent().unwrap().to_path_buf());
+    open_or_focus_file(&mut state, md.clone());
+
+    let editor = find_editor_mut(&mut state, &md).unwrap();
+    editor.markdown_text_mode = true;
+    editor.cursor = editor.document.line_col(editor.document.text().len_chars()).into();
+    editor.insert_text("More text.\n");
+    let cursor_before = editor.cursor;
+    let _ = save_current_file(&mut state);
+
+    // The watcher then echoes our own write back as an external change.
+    let _ = update(&mut state, Message::FilesChanged(vec![WatchEvent::Changed(md.clone())]));
+
+    let editor = find_editor(&state, &md).unwrap();
+    assert!(editor.markdown_text_mode, "saving must not flip a Markdown tab back to preview");
+    assert_eq!(editor.cursor, cursor_before, "the save echo must not rebuild the editor and reset the cursor");
+}
+
+#[test]
+fn external_change_to_a_markdown_file_keeps_its_view_mode() {
+    let files = TempFiles::new("md-external-keeps-edit-mode");
+    let md = files.a.parent().unwrap().join("notes.md");
+    std::fs::write(&md, "# Title\n").unwrap();
+    let mut state = state_with_project_open(files.a.parent().unwrap().to_path_buf());
+    open_or_focus_file(&mut state, md.clone());
+    find_editor_mut(&mut state, &md).unwrap().markdown_text_mode = true;
+
+    std::fs::write(&md, "# Title\n\nChanged elsewhere.\n").unwrap();
+    let _ = update(&mut state, Message::FilesChanged(vec![WatchEvent::Changed(md.clone())]));
+
+    let editor = find_editor(&state, &md).unwrap();
+    assert!(editor.document.text().to_string().contains("Changed elsewhere."), "a real external change must still reload");
+    assert!(editor.markdown_text_mode, "reloading must keep the tab in edit mode");
+}
+
+#[test]
 fn editing_a_markdown_buffer_reparses_the_preview_only_once_settled() {
     let mut editor = EditorState::new(Document::from_str("# Title\n"), PathBuf::from("t.md"));
     let before = editor.markdown.as_ref().unwrap().items().len();
@@ -4869,16 +4909,12 @@ fn active_palette_can_keep_the_chrome_background_under_osaka() {
 }
 
 #[test]
-fn active_palette_applies_the_chrome_style_last() {
-    let mut state = State::default();
-    state.chrome_style = ChromeStyle::Maho;
-    let maho = active_palette(&state);
-    state.chrome_style = ChromeStyle::Neovim;
-    let nvim = active_palette(&state);
-    assert_eq!(maho.popup_radius, 4.0);
-    assert!(nvim.popup_radius > maho.popup_radius);
-    // Neovim's float border follows the syntax theme's gutter tone.
-    assert_eq!(nvim.popup_border, theme::Rgba { a: 1.0, ..nvim.editor_line_number });
+fn active_palette_derives_popup_tokens_last() {
+    let state = State::default();
+    let p = active_palette(&state);
+    assert_eq!(p.popup_radius, 4.0);
+    assert_eq!(p.popup_bg, p.bg_base);
+    assert_eq!(p.popup_border, p.border_hairline);
 }
 
 #[test]
@@ -5090,4 +5126,158 @@ fn markdown_tables_agree_with_iceds_own_table_items() {
     shapes(content.items(), &mut iced_shapes);
     let ours: Vec<(usize, usize)> = markdown_tables(text).iter().map(|t| (t.header.len(), t.rows.len())).collect();
     assert_eq!(ours, iced_shapes);
+}
+
+/// A wallpaper scheme with recognizably distinct roles per mode, built
+/// directly rather than parsed (parsing is `devscribe_core::wallpaper`'s
+/// own tests' job).
+fn test_wallpaper_scheme(mode: ThemeMode) -> devscribe_core::wallpaper::WallpaperScheme {
+    use devscribe_core::wallpaper::{MaterialRoles, WallpaperScheme};
+    let roles = |base: u32| MaterialRoles {
+        primary: theme::Rgba::hex(base + 1),
+        on_primary: theme::Rgba::hex(base + 2),
+        primary_container: theme::Rgba::hex(base + 3),
+        tertiary: theme::Rgba::hex(base + 4),
+        error: theme::Rgba::hex(base + 5),
+        surface: theme::Rgba::hex(base + 6),
+        surface_container_lowest: theme::Rgba::hex(base + 7),
+        surface_container_low: theme::Rgba::hex(base + 8),
+        surface_container: theme::Rgba::hex(base + 9),
+        surface_container_high: theme::Rgba::hex(base + 10),
+        surface_container_highest: theme::Rgba::hex(base + 11),
+        on_surface: theme::Rgba::hex(base + 12),
+        on_surface_variant: theme::Rgba::hex(base + 13),
+        outline: theme::Rgba::hex(base + 14),
+        outline_variant: theme::Rgba::hex(base + 15),
+    };
+    let terminal = |base: u32| std::array::from_fn(|i| theme::Rgba::hex(base + i as u32));
+    WallpaperScheme {
+        mode,
+        dark: roles(0x100000),
+        light: roles(0x200000),
+        terminal_dark: Some(terminal(0x300000)),
+        terminal_light: Some(terminal(0x400000)),
+    }
+}
+
+/// Off by default, and with the toggle off a loaded scheme changes nothing —
+/// the feature is strictly opt-in.
+#[test]
+fn wallpaper_scheme_is_ignored_unless_follow_wallpaper_is_on() {
+    let mut state = State::default();
+    assert!(!state.follow_wallpaper && !state.wallpaper_syntax);
+    let before = active_palette(&state);
+    state.wallpaper_scheme = Some(test_wallpaper_scheme(ThemeMode::Light));
+    assert_eq!(active_palette(&state), before);
+    assert_eq!(active_theme(&state).0, state.theme_mode);
+}
+
+/// Following the wallpaper takes DMS's mode over the app's own (and over a
+/// hovered Dark/Light preview), and its colors over both the accent and the
+/// syntax theme's editor background — but not the syntax token colors.
+#[test]
+fn following_the_wallpaper_takes_its_mode_and_chrome_colors() {
+    let mut state = State::default();
+    state.theme_mode = ThemeMode::Dark;
+    state.syntax_theme = SyntaxTheme::SolarizedOsaka;
+    let osaka_light = active_palette(&State { theme_mode: ThemeMode::Light, ..State::default() });
+    let scheme = test_wallpaper_scheme(ThemeMode::Light);
+    state.wallpaper_scheme = Some(scheme);
+    state.follow_wallpaper = true;
+
+    assert_eq!(active_theme(&state).0, ThemeMode::Light);
+    state.theme_preview = Some(ThemePreview {
+        theme_mode: ThemeMode::Dark,
+        accent: state.accent,
+        custom_accent: None,
+        high_contrast: false,
+    });
+    assert_eq!(active_theme(&state).0, ThemeMode::Light, "DMS's mode wins over a hover preview too");
+    state.theme_preview = None;
+
+    let p = active_palette(&state);
+    assert_eq!(p.accent_solid, scheme.light.primary);
+    assert_eq!(p.editor_bg, scheme.light.surface, "wallpaper replaces Osaka's own editor background");
+    assert_eq!(p.tab_active_bg, scheme.light.primary);
+    assert_eq!(p.syntax_keyword, osaka_light.syntax_keyword, "code colors stay the syntax theme's");
+}
+
+#[test]
+fn wallpaper_syntax_colors_need_follow_wallpaper_and_replace_the_syntax_theme() {
+    let mut state = State::default();
+    state.syntax_theme = SyntaxTheme::SolarizedOsaka;
+    let scheme = test_wallpaper_scheme(ThemeMode::Dark);
+    state.wallpaper_scheme = Some(scheme);
+    state.wallpaper_syntax = true;
+    let osaka = active_palette(&State { syntax_theme: SyntaxTheme::SolarizedOsaka, ..State::default() });
+    assert_eq!(active_palette(&state).syntax_string, osaka.syntax_string, "no effect without Follow wallpaper");
+
+    state.follow_wallpaper = true;
+    let p = active_palette(&state);
+    let terminal = scheme.terminal_dark.unwrap();
+    assert_eq!(p.syntax_string, terminal[2]);
+    assert_eq!(p.syntax_type, terminal[3]);
+    assert_eq!(p.syntax_keyword, scheme.dark.tertiary);
+}
+
+/// High contrast must still apply on top of the wallpaper's text/border
+/// colors rather than being overwritten by them.
+#[test]
+fn high_contrast_applies_after_the_wallpaper() {
+    let mut state = State::default();
+    let scheme = test_wallpaper_scheme(ThemeMode::Dark);
+    state.wallpaper_scheme = Some(scheme);
+    state.follow_wallpaper = true;
+    let plain = active_palette(&state);
+    state.high_contrast = true;
+    let contrast = active_palette(&state);
+    assert_eq!(plain.text_muted, scheme.dark.on_surface_variant);
+    assert_ne!(contrast.text_muted, plain.text_muted);
+    assert_eq!(contrast.border_hairline.a, 1.0);
+}
+
+/// A failed re-read (DMS mid-rewrite) keeps the last good scheme; a good
+/// one replaces it. Safe to send through `update`: unlike the toggles, this
+/// message doesn't persist settings.
+#[test]
+fn wallpaper_scheme_changed_keeps_the_last_good_scheme() {
+    let mut state = State::default();
+    let first = test_wallpaper_scheme(ThemeMode::Dark);
+    let _ = update(&mut state, Message::WallpaperSchemeChanged(Some(first)));
+    assert_eq!(state.wallpaper_scheme, Some(first));
+    let _ = update(&mut state, Message::WallpaperSchemeChanged(None));
+    assert_eq!(state.wallpaper_scheme, Some(first));
+    let second = test_wallpaper_scheme(ThemeMode::Light);
+    let _ = update(&mut state, Message::WallpaperSchemeChanged(Some(second)));
+    assert_eq!(state.wallpaper_scheme, Some(second));
+}
+
+#[test]
+fn palette_offers_follow_wallpaper() {
+    let entries = all_palette_entries(&State::default());
+    assert!(entries.iter().any(|e| matches!(e.action, PaletteAction::ToggleFollowWallpaper)));
+}
+
+#[test]
+fn toggle_rust_analyzer_low_memory_restarts_only_an_active_rust_server() {
+    let mut state = State {
+        welcome_open: false,
+        lsp_enabled: true,
+        rust_analyzer_low_memory: false,
+        active_tab: Some(TabKey::File(PathBuf::from("/some/project/notes.py"))),
+        lsp_status: LspStatus::Ready,
+        ..State::default()
+    };
+
+    // Non-Rust file active: the flag flips, but pyright's worker key doesn't
+    // include it, so the status must not claim a restart.
+    let _ = update(&mut state, Message::ToggleRustAnalyzerLowMemory);
+    assert!(state.rust_analyzer_low_memory);
+    assert!(matches!(state.lsp_status, LspStatus::Ready));
+
+    // Rust file active: rust-analyzer gets respawned with the new options.
+    state.active_tab = Some(TabKey::File(PathBuf::from("/some/project/main.rs")));
+    let _ = update(&mut state, Message::ToggleRustAnalyzerLowMemory);
+    assert!(!state.rust_analyzer_low_memory);
+    assert!(matches!(state.lsp_status, LspStatus::Starting));
 }

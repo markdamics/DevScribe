@@ -10,7 +10,7 @@
 //! `Message` arm, so no such change can silently forget to save.
 use crate::density::Density;
 use crate::state::ChatMode;
-use devscribe_core::theme::{Accent, ChromeStyle, SyntaxTheme, ThemeMode};
+use devscribe_core::theme::{Accent, SyntaxTheme, ThemeMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -46,8 +46,15 @@ pub struct Settings {
     /// nvim-highlight-colors-style swatches: `#rrggbb`/`rgb(...)` literals
     /// painted in the color they name.
     pub color_previews: bool,
-    /// Tab bar / status bar / popup look — see `theme::ChromeStyle`.
-    pub chrome_style: ChromeStyle,
+    /// Take the chrome's colors and light/dark mode from DankMaterialShell's
+    /// wallpaper scheme (`~/.cache/dms/dms-colors.json`) instead of
+    /// `theme_mode`/`accent` — see `devscribe_core::wallpaper`. Those two
+    /// stay as the fallback whenever the file is missing or unreadable.
+    pub follow_wallpaper: bool,
+    /// With `follow_wallpaper`, also color code from the scheme's terminal
+    /// palette instead of `syntax_theme` — see
+    /// `wallpaper::apply_wallpaper_syntax`. No effect on its own.
+    pub wallpaper_syntax: bool,
     pub density: Density,
     pub ui_font_scale: f32,
     pub editor_font_size: f32,
@@ -65,6 +72,8 @@ pub struct Settings {
     /// `State::autosave_interval_secs`'s own doc comment.
     pub autosave_interval_secs: u32,
     pub lsp_enabled: bool,
+    /// See `State::rust_analyzer_low_memory`.
+    pub rust_analyzer_low_memory: bool,
     pub copilot_inline_enabled: bool,
     pub chat_mode: ChatMode,
     pub chat_panel_width: f32,
@@ -103,7 +112,8 @@ impl Default for Settings {
             relative_line_numbers: false,
             todo_highlights: true,
             color_previews: true,
-            chrome_style: ChromeStyle::default(),
+            follow_wallpaper: false,
+            wallpaper_syntax: false,
             density: Density::default(),
             ui_font_scale: crate::state::UI_FONT_SCALE_DEFAULT,
             editor_font_size: crate::state::EDITOR_FONT_SIZE_DEFAULT,
@@ -114,6 +124,7 @@ impl Default for Settings {
             save_on_focus_loss: false,
             autosave_interval_secs: 0,
             lsp_enabled: true,
+            rust_analyzer_low_memory: false,
             // Off by default, unlike `lsp_enabled`: inline completions need
             // an external binary plus a signed-in GitHub Copilot account, so
             // this is opt-in rather than assumed — see
@@ -169,7 +180,9 @@ struct SettingsFile {
     #[serde(default = "default_true")]
     color_previews: bool,
     #[serde(default)]
-    chrome_style: String,
+    follow_wallpaper: bool,
+    #[serde(default)]
+    wallpaper_syntax: bool,
     #[serde(default)]
     density: String,
     #[serde(default = "default_ui_font_scale")]
@@ -190,6 +203,8 @@ struct SettingsFile {
     autosave_interval_secs: u32,
     #[serde(default = "default_true")]
     lsp_enabled: bool,
+    #[serde(default)]
+    rust_analyzer_low_memory: bool,
     #[serde(default)]
     copilot_inline_enabled: bool,
     #[serde(default)]
@@ -281,17 +296,6 @@ fn syntax_theme_from_key(key: &str) -> Option<SyntaxTheme> {
     SyntaxTheme::ALL.into_iter().find(|syntax| syntax_theme_key(*syntax) == key)
 }
 
-fn chrome_style_key(style: ChromeStyle) -> &'static str {
-    match style {
-        ChromeStyle::Neovim => "Neovim",
-        ChromeStyle::Maho => "Maho",
-    }
-}
-
-fn chrome_style_from_key(key: &str) -> Option<ChromeStyle> {
-    ChromeStyle::ALL.into_iter().find(|style| chrome_style_key(*style) == key)
-}
-
 fn density_key(density: Density) -> &'static str {
     match density {
         Density::Compact => "Compact",
@@ -346,7 +350,8 @@ fn load_from(path: &Path) -> Option<Settings> {
         relative_line_numbers: file.relative_line_numbers,
         todo_highlights: file.todo_highlights,
         color_previews: file.color_previews,
-        chrome_style: chrome_style_from_key(&file.chrome_style).unwrap_or(defaults.chrome_style),
+        follow_wallpaper: file.follow_wallpaper,
+        wallpaper_syntax: file.wallpaper_syntax,
         density: density_from_key(&file.density).unwrap_or(defaults.density),
         ui_font_scale: file.ui_font_scale,
         editor_font_size: file.editor_font_size,
@@ -357,6 +362,7 @@ fn load_from(path: &Path) -> Option<Settings> {
         save_on_focus_loss: file.save_on_focus_loss,
         autosave_interval_secs: file.autosave_interval_secs,
         lsp_enabled: file.lsp_enabled,
+        rust_analyzer_low_memory: file.rust_analyzer_low_memory,
         copilot_inline_enabled: file.copilot_inline_enabled,
         chat_mode: chat_mode_from_key(&file.chat_mode).unwrap_or(defaults.chat_mode),
         chat_panel_width: file.chat_panel_width,
@@ -373,7 +379,17 @@ fn load_from(path: &Path) -> Option<Settings> {
 /// Best-effort: a write failure (read-only config dir, disk full) is
 /// silently swallowed — settings just won't survive the next restart, not a
 /// reason to interrupt the user with an error.
+///
+/// A no-op in test builds: `persist_settings` runs at the end of every
+/// settings-changing `Message`, and plenty of state tests send those
+/// (chat presentation, autosave, Copilot…), which used to overwrite the
+/// developer's real `~/.config/devscribe/settings.json` on every
+/// `cargo test`. Persistence itself is tested through `save_to`/`load_from`
+/// with a temp path.
 pub fn save(settings: &Settings) {
+    if cfg!(test) {
+        return;
+    }
     if let Some(path) = store_path() {
         save_to(&path, settings);
     }
@@ -397,7 +413,8 @@ fn save_to(path: &Path, settings: &Settings) {
         relative_line_numbers: settings.relative_line_numbers,
         todo_highlights: settings.todo_highlights,
         color_previews: settings.color_previews,
-        chrome_style: chrome_style_key(settings.chrome_style).to_string(),
+        follow_wallpaper: settings.follow_wallpaper,
+        wallpaper_syntax: settings.wallpaper_syntax,
         density: density_key(settings.density).to_string(),
         ui_font_scale: settings.ui_font_scale,
         editor_font_size: settings.editor_font_size,
@@ -408,6 +425,7 @@ fn save_to(path: &Path, settings: &Settings) {
         save_on_focus_loss: settings.save_on_focus_loss,
         autosave_interval_secs: settings.autosave_interval_secs,
         lsp_enabled: settings.lsp_enabled,
+        rust_analyzer_low_memory: settings.rust_analyzer_low_memory,
         copilot_inline_enabled: settings.copilot_inline_enabled,
         chat_mode: chat_mode_key(settings.chat_mode).to_string(),
         chat_panel_width: settings.chat_panel_width,

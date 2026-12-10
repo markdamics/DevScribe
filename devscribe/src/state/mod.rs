@@ -13,7 +13,8 @@ use devscribe_core::lsp::{self, CompletionItem, LspCommand, LspEvent, LspLanguag
 use devscribe_core::outline;
 use devscribe_core::search::{self, SearchHit};
 use devscribe_core::syntax::{self, Span};
-use devscribe_core::theme::{self, Accent, ChromeStyle, SyntaxTheme, ThemeMode};
+use devscribe_core::theme::{self, Accent, SyntaxTheme, ThemeMode};
+use devscribe_core::wallpaper::{self, WallpaperScheme};
 use devscribe_core::watcher::{self, WatchEvent};
 use devscribe_core::{Document, Eol};
 use iced::futures::channel::mpsc;
@@ -180,8 +181,8 @@ pub enum PaletteAction {
     SetThemeMode(ThemeMode),
     SetAccent(Accent),
     SetSyntaxTheme(SyntaxTheme),
-    SetChromeStyle(ChromeStyle),
     ToggleRelativeLineNumbers,
+    ToggleFollowWallpaper,
     /// Any leader-layer action, run from the palette instead of its keys.
     Leader(crate::keymap::LeaderAction),
     FocusSearchTab,
@@ -295,8 +296,17 @@ pub struct State {
     pub todo_highlights: bool,
     /// See `settings::Settings::color_previews`'s own doc comment.
     pub color_previews: bool,
-    /// See `settings::Settings::chrome_style`'s own doc comment.
-    pub chrome_style: ChromeStyle,
+    /// See `settings::Settings::follow_wallpaper`'s own doc comment.
+    pub follow_wallpaper: bool,
+    /// See `settings::Settings::wallpaper_syntax`'s own doc comment.
+    pub wallpaper_syntax: bool,
+    /// The last DMS scheme that parsed — not persisted, re-read from
+    /// `wallpaper::dms_colors_path()` at startup, when `follow_wallpaper`
+    /// turns on, and on every change the `wallpaper_watcher` subscription
+    /// sees. Kept (not cleared) when a later read fails, since that's
+    /// usually DMS caught mid-rewrite; the colors only apply while
+    /// `follow_wallpaper` is on — see `active_wallpaper`.
+    pub wallpaper_scheme: Option<WallpaperScheme>,
     /// The custom accent color picker's own RGB sliders (roadmap item 11)
     /// — live, uncommitted draft values, seeded from `custom_accent` if one
     /// was already set, else a reasonable starting color. Adjusting a
@@ -535,6 +545,12 @@ pub struct State {
     /// Without this, the subscription key `(root, language)` hasn't changed
     /// so iced wouldn't restart the worker automatically.
     lsp_restart_token: u64,
+    /// Starts rust-analyzer with reduced-memory `initializationOptions`
+    /// (no cache priming, no proc-macro expansion, smaller LRU) — see
+    /// `devscribe_core::lsp::initialization_options`. Part of the LSP
+    /// subscription key (Rust only), so toggling it respawns a running
+    /// rust-analyzer with the new options. Off by default.
+    pub rust_analyzer_low_memory: bool,
     pub copilot_completion_status: CopilotCompletionStatus,
     copilot_completion_sender: Option<mpsc::Sender<CopilotCompletionCommand>>,
     /// Off switches the `copilot_completion_worker` subscription off
@@ -946,7 +962,12 @@ impl Default for State {
             relative_line_numbers: settings.relative_line_numbers,
             todo_highlights: settings.todo_highlights,
             color_previews: settings.color_previews,
-            chrome_style: settings.chrome_style,
+            follow_wallpaper: settings.follow_wallpaper,
+            wallpaper_syntax: settings.wallpaper_syntax,
+            // Read synchronously (a ~6KB local file) so the first frame
+            // already has the wallpaper colors instead of flashing the
+            // fallback theme until the watcher's first message lands.
+            wallpaper_scheme: if settings.follow_wallpaper { load_wallpaper_scheme() } else { None },
             custom_accent_draft: settings.custom_accent.unwrap_or((124, 156, 224)),
             theme_preview: None,
             open_tabs: Vec::new(),
@@ -1000,6 +1021,7 @@ impl Default for State {
             lsp_sender: None,
             lsp_enabled: settings.lsp_enabled,
             lsp_restart_token: 0,
+            rust_analyzer_low_memory: settings.rust_analyzer_low_memory,
             copilot_completion_status: CopilotCompletionStatus::default(),
             copilot_completion_sender: None,
             copilot_inline_enabled: settings.copilot_inline_enabled,
@@ -1522,12 +1544,18 @@ pub enum Message {
     CloseSettings,
     SetDensity(Density),
     SetSyntaxTheme(SyntaxTheme),
-    SetChromeStyle(ChromeStyle),
     ToggleSyntaxThemeBackground,
     ToggleItalicSyntax,
     ToggleRelativeLineNumbers,
     ToggleTodoHighlights,
     ToggleColorPreviews,
+    /// Settings "Follow wallpaper" — see `State::follow_wallpaper`.
+    ToggleFollowWallpaper,
+    /// Settings "Wallpaper syntax colors" — see `State::wallpaper_syntax`.
+    ToggleWallpaperSyntax,
+    /// The `wallpaper_watcher` subscription re-read DMS's color file. `None`
+    /// when that read failed, which leaves the current scheme in place.
+    WallpaperSchemeChanged(Option<WallpaperScheme>),
     ToggleProblemLens,
     SetSettingsCategory(SettingsCategory),
     ToggleGitStatusInTree,
@@ -1546,6 +1574,8 @@ pub enum Message {
     /// `kill_on_drop`) and clears every open editor's diagnostics; switching
     /// back on spawns a fresh one for the current project root.
     ToggleLspEnabled,
+    /// Flips `State::rust_analyzer_low_memory`.
+    ToggleRustAnalyzerLowMemory,
     /// Turns the `copilot_completion_worker` subscription on/off — same
     /// shape as `ToggleLspEnabled`, for GitHub Copilot inline suggestions
     /// rather than language servers.
@@ -3297,7 +3327,6 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             persist_settings(state);
         }
         Message::SetSyntaxTheme(syntax) => set_syntax_theme(state, syntax),
-        Message::SetChromeStyle(style) => set_chrome_style(state, style),
         Message::ToggleSyntaxThemeBackground => {
             state.syntax_theme_background = !state.syntax_theme_background;
             persist_settings(state);
@@ -3317,6 +3346,22 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::ToggleColorPreviews => {
             state.color_previews = !state.color_previews;
             persist_settings(state);
+        }
+        Message::ToggleFollowWallpaper => {
+            state.follow_wallpaper = !state.follow_wallpaper;
+            if state.follow_wallpaper {
+                state.wallpaper_scheme = load_wallpaper_scheme();
+            }
+            persist_settings(state);
+        }
+        Message::ToggleWallpaperSyntax => {
+            state.wallpaper_syntax = !state.wallpaper_syntax;
+            persist_settings(state);
+        }
+        Message::WallpaperSchemeChanged(scheme) => {
+            if scheme.is_some() {
+                state.wallpaper_scheme = scheme;
+            }
         }
         Message::ToggleProblemLens => {
             state.problem_lens_enabled = !state.problem_lens_enabled;
@@ -3365,6 +3410,19 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                         editor.diagnostics = Rc::new(Vec::new());
                     }
                 }
+            }
+        }
+        Message::ToggleRustAnalyzerLowMemory => {
+            state.rust_analyzer_low_memory = !state.rust_analyzer_low_memory;
+            persist_settings(state);
+            // The flag is part of the LSP subscription key for Rust only, so
+            // iced tears down the running rust-analyzer and spawns a new one
+            // with the new options. Mirror `ToggleLspEnabled`'s "on" branch
+            // so nothing is sent to the dying worker in between.
+            if state.lsp_enabled && !state.welcome_open && active_lsp_language(state) == Some(LspLanguage::Rust) {
+                state.lsp_sender = None;
+                state.lsp_status = LspStatus::Starting;
+                state.lsp_progress.clear();
             }
         }
         Message::ToggleCopilotInline => {
@@ -4142,9 +4200,9 @@ fn run_palette_action(state: &mut State, action: PaletteAction) -> iced::Task<Me
         PaletteAction::SetThemeMode(mode) => set_theme_mode(state, mode),
         PaletteAction::SetAccent(accent) => set_accent(state, accent),
         PaletteAction::SetSyntaxTheme(syntax) => set_syntax_theme(state, syntax),
-        PaletteAction::SetChromeStyle(style) => set_chrome_style(state, style),
         PaletteAction::Leader(action) => return run_leader_action(state, action),
         PaletteAction::ToggleRelativeLineNumbers => return update(state, Message::ToggleRelativeLineNumbers),
+        PaletteAction::ToggleFollowWallpaper => return update(state, Message::ToggleFollowWallpaper),
         PaletteAction::FocusSearchTab => focus_search(state),
         PaletteAction::ViewDiffOfActiveFile => {
             if let Some(path) = active_file_path(state) {
@@ -4241,7 +4299,8 @@ fn persist_settings(state: &State) {
         relative_line_numbers: state.relative_line_numbers,
         todo_highlights: state.todo_highlights,
         color_previews: state.color_previews,
-        chrome_style: state.chrome_style,
+        follow_wallpaper: state.follow_wallpaper,
+        wallpaper_syntax: state.wallpaper_syntax,
         density: state.density,
         ui_font_scale: state.ui_font_scale,
         editor_font_size: state.editor_font_size,
@@ -4252,6 +4311,7 @@ fn persist_settings(state: &State) {
         save_on_focus_loss: state.save_on_focus_loss,
         autosave_interval_secs: state.autosave_interval_secs,
         lsp_enabled: state.lsp_enabled,
+        rust_analyzer_low_memory: state.rust_analyzer_low_memory,
         copilot_inline_enabled: state.copilot_inline_enabled,
         chat_mode: state.chat_mode,
         chat_panel_width: state.chat_panel_width,
@@ -4416,11 +4476,6 @@ fn set_syntax_theme(state: &mut State, syntax: SyntaxTheme) {
     persist_settings(state);
 }
 
-fn set_chrome_style(state: &mut State, style: ChromeStyle) {
-    state.chrome_style = style;
-    persist_settings(state);
-}
-
 /// Closes every status-bar popover (Background Tasks, EOL, Language,
 /// Encoding) — all four anchor to roughly the same corner (see
 /// `status_bar.rs`'s own doc comments on why exact per-segment positioning
@@ -4533,15 +4588,13 @@ fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
             action: PaletteAction::SetSyntaxTheme(syntax),
         });
     }
-    for style in ChromeStyle::ALL {
-        entries.push(PaletteEntry {
-            label: format!("UI Style: {}", style.label()),
-            action: PaletteAction::SetChromeStyle(style),
-        });
-    }
     entries.push(PaletteEntry {
         label: "Toggle Relative Line Numbers".to_string(),
         action: PaletteAction::ToggleRelativeLineNumbers,
+    });
+    entries.push(PaletteEntry {
+        label: "Toggle Follow Wallpaper".to_string(),
+        action: PaletteAction::ToggleFollowWallpaper,
     });
     // The leader layer's review/copy actions — the ones worth reaching by
     // name, not the navigation ones (tab cycling, pane focus) that only
@@ -4767,6 +4820,32 @@ pub fn filtered_quick_open_entries(state: &State) -> Vec<PathBuf> {
 
 /// Keyed on `root` alone, mirroring `lsp_worker`'s keying — switching
 /// projects tears down and respawns the watcher on the new root.
+/// DMS's current scheme, if its color file exists and parses.
+fn load_wallpaper_scheme() -> Option<WallpaperScheme> {
+    wallpaper::load(&wallpaper::dms_colors_path()?)
+}
+
+/// Re-reads DMS's color file every time it changes (see
+/// `watcher::watch_file`), plus once on start to close the gap between the
+/// synchronous read that turned the feature on and the watch being set up.
+/// Keyed on the path, so it lives exactly as long as `follow_wallpaper`.
+fn wallpaper_watcher(path: &PathBuf) -> impl iced::futures::Stream<Item = Option<WallpaperScheme>> + use<> {
+    use iced::futures::{SinkExt, StreamExt};
+    let path = path.clone();
+    iced::stream::channel(4, async move |mut output| {
+        let _ = output.send(wallpaper::load(&path)).await;
+        let (tx, rx) = mpsc::channel::<()>(4);
+        let forward = rx.for_each(|()| {
+            let mut output = output.clone();
+            let path = path.clone();
+            async move {
+                let _ = output.send(wallpaper::load(&path)).await;
+            }
+        });
+        iced::futures::future::join(watcher::watch_file(path.clone(), tx), forward).await;
+    })
+}
+
 fn file_watcher(root: &PathBuf) -> impl iced::futures::Stream<Item = Vec<WatchEvent>> + use<> {
     let root = root.clone();
     iced::stream::channel(32, async move |output| {
@@ -4977,7 +5056,11 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     // auto-install) forces iced to respawn the worker — see `lsp_worker`.
     if !state.welcome_open && state.lsp_enabled {
         if let Some(lang) = active_lsp_language(state) {
-            let key = (state.root.clone(), lang, state.lsp_restart_token);
+            // Only Rust reads the low-memory flag; keeping it `false` for
+            // other languages means toggling it doesn't needlessly restart
+            // pyright/clangd/etc.
+            let low_memory = lang == LspLanguage::Rust && state.rust_analyzer_low_memory;
+            let key = (state.root.clone(), lang, state.lsp_restart_token, low_memory);
             subs.push(iced::Subscription::run_with(key, lsp_worker).map(Message::Lsp));
         }
     }
@@ -4986,6 +5069,13 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     if !state.welcome_open && state.copilot_inline_enabled {
         let key = (state.root.clone(), state.copilot_completion_restart_token);
         subs.push(iced::Subscription::run_with(key, copilot_completion_worker).map(Message::CopilotCompletion));
+    }
+    // Only while following the wallpaper — not gated on a project being
+    // open, since the welcome screen should follow it too.
+    if state.follow_wallpaper
+        && let Some(path) = wallpaper::dms_colors_path()
+    {
+        subs.push(iced::Subscription::run_with(path, wallpaper_watcher).map(Message::WallpaperSchemeChanged));
     }
     // No file watcher with no project open — keyed on `root` so switching
     // projects tears down and respawns it on the new one (see `file_watcher`).
