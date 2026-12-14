@@ -5281,3 +5281,58 @@ fn toggle_rust_analyzer_low_memory_restarts_only_an_active_rust_server() {
     assert!(!state.rust_analyzer_low_memory);
     assert!(matches!(state.lsp_status, LspStatus::Starting));
 }
+
+#[test]
+fn fill_reparse_text_copies_the_rope_and_reuses_its_allocation() {
+    let mut buf = String::new();
+    let doc = Document::from_str("fn main() {}\nlet x = 1;\n");
+    editor::fill_reparse_text(&mut buf, &doc);
+    assert_eq!(buf, "fn main() {}\nlet x = 1;\n");
+
+    // Refilled with something shorter: same contents as a fresh copy, and
+    // no reallocation since the old capacity already fits.
+    let ptr = buf.as_ptr();
+    let doc = Document::from_str("ab");
+    editor::fill_reparse_text(&mut buf, &doc);
+    assert_eq!(buf, "ab");
+    assert_eq!(buf.as_ptr(), ptr);
+}
+
+#[test]
+fn fill_reparse_text_shrinks_a_buffer_left_far_oversized() {
+    let mut buf = String::with_capacity(4 * 1024 * 1024);
+    editor::fill_reparse_text(&mut buf, &Document::from_str("tiny"));
+    assert_eq!(buf, "tiny");
+    assert!(buf.capacity() < 4 * 1024 * 1024);
+}
+
+#[test]
+fn reparse_now_reuses_its_buffer_across_settles() {
+    let mut editor = EditorState::new(Document::from_str("fn a() {}\n"), PathBuf::from("a.rs"));
+    editor.insert_text("fn b() {}\n");
+    editor.reparse_now();
+    assert!(!editor.highlights.is_empty());
+    editor.insert_text("x");
+    editor.reparse_now();
+    assert!(editor.highlights.iter().any(|s| s.kind == syntax::HighlightKind::Keyword));
+}
+
+#[test]
+fn window_unfocus_parks_the_caret_visible_and_focus_resumes_blinking() {
+    let mut state = State::default();
+    assert!(state.window_focused);
+    state.caret_visible = false;
+    let _ = update(&mut state, Message::WindowUnfocused);
+    assert!(!state.window_focused);
+    assert!(state.caret_visible, "caret must not freeze hidden while the blink timer is stopped");
+    let _ = update(&mut state, Message::WindowFocused);
+    assert!(state.window_focused);
+}
+
+#[test]
+fn moving_focus_between_two_windows_leaves_the_app_focused() {
+    let mut state = State::default();
+    let _ = update(&mut state, Message::WindowUnfocused);
+    let _ = update(&mut state, Message::WindowFocused);
+    assert!(state.window_focused);
+}

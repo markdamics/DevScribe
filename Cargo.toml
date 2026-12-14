@@ -3,8 +3,21 @@ resolver = "2"
 members = ["devscribe", "devscribe-core"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 
 [workspace.dependencies]
 ropey = "1"
+
+# The default release profile ships thin LTO, 16 codegen units and full
+# symbols (68 MB on 2026-12-10). Fat LTO + one codegen unit lets the rope/tree-sitter hot
+# paths inline across crates; stripping drops the debug symbols.
+#
+# Deliberately *not* `panic = "abort"`: project search, chat session loading
+# and the editor wrap risky work in `catch_unwind` so a bug there shows an
+# error instead of killing the window with unsaved buffers. Abort would
+# silently turn every one of those into a crash.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
