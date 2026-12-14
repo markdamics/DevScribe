@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.2.10-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.2.11-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -18,7 +18,8 @@
 
 [Features](#features) ·
 [Screenshots](#screenshots) ·
-[Getting started](#getting-started) ·
+[Install](#install) ·
+[Building from source](#building-from-source) ·
 [Architecture](#architecture) ·
 [Contributing](#contributing)
 
@@ -144,7 +145,24 @@ All of these have syntax highlighting.
 </tr>
 </table>
 
-## Getting started
+## Install
+
+Download the archive for your platform from the [latest release](https://github.com/markdamics/DevScribe/releases/latest):
+
+| Platform | File |
+| --- | --- |
+| Linux (x86_64) | `devscribe-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS (Apple silicon) | `devscribe-<version>-aarch64-apple-darwin.tar.gz` |
+| macOS (Intel) | `devscribe-<version>-x86_64-apple-darwin.tar.gz` |
+| Windows (x64) | `devscribe-<version>-x86_64-pc-windows-msvc.zip` |
+
+- **Linux:** unpack it and run `./install.sh`. That puts `devscribe` in `~/.local/bin` and adds it to your app menu; `./install.sh --uninstall` removes it.
+- **macOS:** unpack it and run `devscribe`. The binary isn't signed, so the first time run `xattr -d com.apple.quarantine devscribe`, or allow it under System Settings → Privacy & Security.
+- **Windows:** unzip it and run `devscribe.exe`. SmartScreen may warn because the binary isn't signed: choose "More info" → "Run anyway".
+
+Each release lists SHA-256 checksums in `SHA256SUMS.txt`.
+
+## Building from source
 
 **Requirements:** Rust **1.96** or newer.
 

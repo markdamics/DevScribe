@@ -1,3 +1,8 @@
+// Release builds on Windows are GUI apps: no console window opening
+// alongside the editor. (Piped stdout, which `--claude-permission-hook`
+// answers on, still works.)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod claude_permission_hook;
 mod color;
 mod density;
