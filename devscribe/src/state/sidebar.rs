@@ -410,9 +410,7 @@ pub fn rename_open_tab(state: &mut State, old_path: &Path, new_path: &Path) {
     if find_editor(state, old_path).is_none() {
         return;
     }
-    if let Some(sender) = state.lsp_sender.as_mut() {
-        send_did_close(sender, old_path);
-    }
+    lsp_close_document(state, old_path);
     if let Some(sender) = state.copilot_completion_sender.as_mut() {
         send_copilot_did_close(sender, old_path);
     }
@@ -824,14 +822,11 @@ pub fn reset_project_scoped_state(state: &mut State) {
     state.toasts.clear();
     state.flash = None;
     state.projects_open = false;
-    // The LSP subscription is keyed on `state.root` (`run_with` in
-    // `subscription`), so changing it below tears down the old worker and
-    // spawns a fresh one automatically — these just clear the stale handle/
-    // status in the meantime. Unless the user has switched the server off
-    // entirely, in which case it stays `Disabled` rather than flashing back
-    // to `Starting` for a worker that `subscription` won't actually spawn.
-    state.lsp_sender = None;
-    state.lsp_status = if state.lsp_enabled { LspStatus::default() } else { LspStatus::Disabled };
+    // The open tabs are going away: close their documents on every language
+    // server. The servers keep running (keyed by project root, see
+    // `lsp_pool`), so coming back to this project before they idle out
+    // skips the re-index; the new project's servers start on demand.
+    lsp_close_all_documents(state);
     // Same idea, for `copilot_completion_worker` — also keyed on `state.root`.
     state.copilot_completion_sender = None;
     state.copilot_completion_status =

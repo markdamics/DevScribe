@@ -115,20 +115,19 @@ pub fn is_lsp_language(path: &Path) -> bool {
         .is_some()
 }
 
+/// `didOpen` for `path` on the server that handles its language, once per
+/// server (see `lsp_open_document`). A no-op until that server is ready; its
+/// `Ready` handler opens every matching tab then.
 pub fn send_did_open_for(state: &mut State, path: &Path) {
-    if !is_lsp_language(path) {
+    if !is_lsp_language(path) || lsp_document_open(state, path) {
         return;
     }
-    let Some(uri) = lsp_uri(path) else {
-        return;
-    };
     let Some(text) = find_editor(state, path).map(|e| e.document.text().to_string()) else {
         return;
     };
-    if let Some(sender) = state.lsp_sender.as_mut() {
-        let _ = sender.try_send(LspCommand::DidOpen { uri, text });
+    if lsp_open_document(state, path, text) {
+        request_inlay_hints_for(state, path);
     }
-    request_inlay_hints_for(state, path);
 }
 
 /// `copilot_completion`'s own document sync — deliberately not gated by
@@ -212,7 +211,7 @@ pub fn is_word_text(text: &str) -> bool {
 /// char, so `EditorTypeChar` still passes them straight through to a plain
 /// insert), and the trigger condition needs to stay identical on both paths.
 pub fn maybe_trigger_completion(state: &mut State, path: &Path, text: &str) {
-    if !matches!(state.lsp_status, LspStatus::Ready) || (text != "." && text != ":") {
+    if !lsp_ready_for(state, path) || (text != "." && text != ":") {
         return;
     }
     let trigger_info = find_editor(state, path).and_then(|editor| {
@@ -243,7 +242,7 @@ pub fn maybe_trigger_completion(state: &mut State, path: &Path, text: &str) {
     let Some(uri) = lsp_uri(path) else {
         return;
     };
-    if let Some(sender) = state.lsp_sender.as_mut() {
+    if let Some(sender) = lsp_sender_for(state, path) {
         let _ = sender.try_send(LspCommand::Completion {
             uri,
             line: cursor.line as u32,
@@ -290,7 +289,7 @@ pub fn maybe_trigger_signature_help(state: &mut State, path: &Path, text: &str) 
 /// Sends a signature-help request for `path`'s cursor — the typing
 /// trigger above, and the leader layer's `g K`.
 pub fn request_signature_help(state: &mut State, path: &Path) {
-    if !matches!(state.lsp_status, LspStatus::Ready) {
+    if !lsp_ready_for(state, path) {
         return;
     }
     let Some(editor) = find_editor(state, path) else {
@@ -305,7 +304,7 @@ pub fn request_signature_help(state: &mut State, path: &Path) {
     // Same reasoning as `maybe_trigger_completion`: flush the pending
     // `didChange` for this keystroke first so the server sees it.
     send_did_change_for(state, path);
-    if let Some(sender) = state.lsp_sender.as_mut() {
+    if let Some(sender) = lsp_sender_for(state, path) {
         let _ = sender.try_send(LspCommand::SignatureHelp {
             uri,
             line: cursor.line as u32,
@@ -321,13 +320,19 @@ pub fn send_did_change_for(state: &mut State, path: &Path) {
     if !is_lsp_language(path) {
         return;
     }
+    // A server that hasn't been sent this file yet gets the whole thing as
+    // a `didOpen` instead; a `didChange` for an unknown document is an error.
+    if !lsp_document_open(state, path) {
+        send_did_open_for(state, path);
+        return;
+    }
     let Some(uri) = lsp_uri(path) else {
         return;
     };
     let Some(text) = find_editor(state, path).map(|e| e.document.text().to_string()) else {
         return;
     };
-    if let Some(sender) = state.lsp_sender.as_mut() {
+    if let Some(sender) = lsp_sender_for(state, path) {
         let _ = sender.try_send(LspCommand::DidChange { uri, text });
     }
 }
@@ -377,7 +382,7 @@ pub fn request_inlay_hints_for(state: &mut State, path: &Path) {
     let last_line = editor.document.line_count().saturating_sub(1);
     let last_line_text = editor.document.line_text(last_line);
     let end_character = char_col_to_utf16_col(&last_line_text, last_line_text.chars().count());
-    if let Some(sender) = state.lsp_sender.as_mut() {
+    if let Some(sender) = lsp_sender_for(state, path) {
         let _ = sender.try_send(LspCommand::InlayHint {
             uri,
             start_line: 0,
@@ -544,7 +549,7 @@ pub fn start_server_install(language: LspLanguage) -> iced::Task<Message> {
         .unwrap_or_else(|_| Err("install panicked unexpectedly".into()));
         let _ = sender.try_send(result);
     })
-    .map(Message::ServerInstallComplete)
+    .map(move |result| Message::ServerInstallComplete(language, result))
 }
 
 pub fn utf16_col_to_char_col(line: &str, utf16_col: usize) -> usize {

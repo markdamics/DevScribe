@@ -223,7 +223,7 @@ fn hover_at_cursor(state: &mut State) {
     let Some(path) = active_file_path(state) else {
         return;
     };
-    if !matches!(state.lsp_status, LspStatus::Ready) {
+    if !lsp_ready_for(state, &path) {
         push_flash(state, "LANGUAGE SERVER NOT READY");
         return;
     }
@@ -237,7 +237,7 @@ fn hover_at_cursor(state: &mut State) {
     editor.clear_hover();
     editor.mark_hover_requested(pos);
     let character = char_col_to_utf16_col(&editor.document.line_text(pos.line), pos.col);
-    if let Some(sender) = state.lsp_sender.as_mut() {
+    if let Some(sender) = lsp_sender_for(state, &path) {
         let _ = sender.try_send(LspCommand::Hover { uri, line: pos.line as u32, character });
     }
 }

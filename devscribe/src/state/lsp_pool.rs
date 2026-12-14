@@ -1,0 +1,379 @@
+//! The pool of running language servers: one per `(project root, language)`.
+//!
+//! Each server used to live only as long as its language was the *active*
+//! tab's, so flipping from a `.rs` tab to a `.py` tab killed rust-analyzer and
+//! flipping back started it again with a full re-index. Now every server that
+//! has been active in the last `LSP_IDLE_TIMEOUT` keeps running (see
+//! `lsp_subscriptions`), and requests are routed to the server for the file
+//! they are about rather than to "whichever one is running".
+
+use super::*;
+
+/// How long a server that is no longer the active tab's stays alive.
+pub const LSP_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How often idle servers are checked for expiry. Only subscribed while
+/// there is a background server to expire.
+const LSP_IDLE_CHECK: Duration = Duration::from_secs(60);
+
+/// A server's identity: the project root it was started in and its language.
+pub type LspKey = (PathBuf, LspLanguage);
+
+/// One pooled language server's state as the UI sees it.
+#[derive(Debug)]
+pub struct LspServer {
+    pub status: LspStatus,
+    /// In-flight `$/progress` operations this server has reported
+    /// (rust-analyzer's "Indexing", ...), keyed by the server's own token so
+    /// an `End` for one token clears only that entry. Cleared at every status
+    /// transition: a respawn or install invalidates the old token space.
+    pub progress: std::collections::BTreeMap<String, LspProgressEntry>,
+    /// `Some` once the server sent `Ready`.
+    sender: Option<mpsc::Sender<LspCommand>>,
+    /// Part of the worker's subscription key: bumped after a successful
+    /// auto-install so iced respawns the worker and it finds the new binary.
+    restart_token: u64,
+    /// Last time this server's language was the active tab's.
+    last_active: Instant,
+    /// Documents this server has been sent `didOpen` for (and not yet
+    /// `didClose`), so each file is opened once per server and every
+    /// `didChange`/`didClose` goes to a server that knows the file.
+    opened: HashSet<PathBuf>,
+}
+
+impl LspServer {
+    fn new() -> Self {
+        Self {
+            status: LspStatus::Starting,
+            progress: std::collections::BTreeMap::new(),
+            sender: None,
+            restart_token: 0,
+            last_active: Instant::now(),
+            opened: HashSet::new(),
+        }
+    }
+
+    /// Forgets the connection: the worker is about to be respawned.
+    fn reset(&mut self, status: LspStatus) {
+        self.status = status;
+        self.progress.clear();
+        self.sender = None;
+        self.opened.clear();
+    }
+}
+
+/// The language server language for `path`, from its extension.
+pub fn file_lsp_language(path: &Path) -> Option<LspLanguage> {
+    path.extension().and_then(|ext| ext.to_str()).and_then(LspLanguage::from_extension)
+}
+
+/// The server that handles `path` in the current project.
+pub fn lsp_key_for(state: &State, path: &Path) -> Option<LspKey> {
+    file_lsp_language(path).map(|lang| (state.root.clone(), lang))
+}
+
+/// The server for the active tab's file.
+pub fn active_lsp_key(state: &State) -> Option<LspKey> {
+    active_lsp_language(state).map(|lang| (state.root.clone(), lang))
+}
+
+/// The active tab's language server status, for the status bar and settings.
+/// `Disabled` while language servers are switched off; `Starting` before the
+/// active file's server exists.
+pub fn active_lsp_status(state: &State) -> LspStatus {
+    if !state.lsp_enabled {
+        return LspStatus::Disabled;
+    }
+    active_lsp_key(state)
+        .and_then(|key| state.lsp_servers.get(&key))
+        .map(|server| server.status.clone())
+        .unwrap_or_default()
+}
+
+/// Live status of `language`'s server in the current project, if one is
+/// running (or starting) in the pool.
+pub fn lsp_status_for_language(state: &State, language: LspLanguage) -> Option<LspStatus> {
+    if !state.lsp_enabled {
+        return None;
+    }
+    state.lsp_servers.get(&(state.root.clone(), language)).map(|server| server.status.clone())
+}
+
+/// The active server's in-flight `$/progress` operations.
+pub fn active_lsp_progress(state: &State) -> impl Iterator<Item = &LspProgressEntry> {
+    active_lsp_key(state)
+        .and_then(|key| state.lsp_servers.get(&key))
+        .into_iter()
+        .flat_map(|server| server.progress.values())
+}
+
+/// Whether the server for `path` is up and accepting requests.
+pub fn lsp_ready_for(state: &State, path: &Path) -> bool {
+    lsp_key_for(state, path)
+        .and_then(|key| state.lsp_servers.get(&key))
+        .is_some_and(|server| matches!(server.status, LspStatus::Ready))
+}
+
+/// Whether the active tab's server is up and accepting requests.
+pub fn active_lsp_ready(state: &State) -> bool {
+    active_file_path(state).is_some_and(|path| lsp_ready_for(state, &path))
+}
+
+/// The connection to the server that handles `path`, once it is ready.
+pub(super) fn lsp_sender_for<'a>(state: &'a mut State, path: &Path) -> Option<&'a mut mpsc::Sender<LspCommand>> {
+    let key = lsp_key_for(state, path)?;
+    state.lsp_servers.get_mut(&key)?.sender.as_mut()
+}
+
+/// The connection to the active tab's server, for project-wide requests
+/// (workspace symbols).
+pub(super) fn active_lsp_sender(state: &mut State) -> Option<&mut mpsc::Sender<LspCommand>> {
+    let key = active_lsp_key(state)?;
+    state.lsp_servers.get_mut(&key)?.sender.as_mut()
+}
+
+/// Sends `didOpen` for `path` to its server unless that server already has
+/// it open. `false` if there was nothing to send to (no ready server).
+pub(super) fn lsp_open_document(state: &mut State, path: &Path, text: String) -> bool {
+    let Some(uri) = lsp_uri(path) else {
+        return false;
+    };
+    let Some(key) = lsp_key_for(state, path) else {
+        return false;
+    };
+    let Some(server) = state.lsp_servers.get_mut(&key) else {
+        return false;
+    };
+    let Some(sender) = server.sender.as_mut() else {
+        return false;
+    };
+    if server.opened.insert(path.to_path_buf()) {
+        let _ = sender.try_send(LspCommand::DidOpen { uri, text });
+    }
+    true
+}
+
+/// Whether `path`'s server has been sent `didOpen` for it.
+pub(super) fn lsp_document_open(state: &State, path: &Path) -> bool {
+    lsp_key_for(state, path)
+        .and_then(|key| state.lsp_servers.get(&key))
+        .is_some_and(|server| server.opened.contains(path))
+}
+
+/// Sends `didClose` for `path` to its server, if that server has it open.
+pub(super) fn lsp_close_document(state: &mut State, path: &Path) {
+    let Some(key) = lsp_key_for(state, path) else {
+        return;
+    };
+    let Some(server) = state.lsp_servers.get_mut(&key) else {
+        return;
+    };
+    if server.opened.remove(path)
+        && let Some(sender) = server.sender.as_mut()
+    {
+        send_did_close(sender, path);
+    }
+}
+
+/// `didClose` for every document on every server — the open tabs are about
+/// to be replaced (project switch/close). The servers themselves keep
+/// running so switching back to the project within the idle timeout skips
+/// the re-index.
+pub(super) fn lsp_close_all_documents(state: &mut State) {
+    for server in state.lsp_servers.values_mut() {
+        let opened = std::mem::take(&mut server.opened);
+        if let Some(sender) = server.sender.as_mut() {
+            for path in &opened {
+                send_did_close(sender, path);
+            }
+        }
+    }
+}
+
+/// Marks the active tab's server as in use, creating its pool entry (and so,
+/// via `lsp_subscriptions`, starting it) the first time. Run after every
+/// `update`.
+pub(super) fn touch_active_lsp(state: &mut State) {
+    if !state.lsp_enabled || state.welcome_open {
+        return;
+    }
+    if let Some(key) = active_lsp_key(state) {
+        state.lsp_servers.entry(key).or_insert_with(LspServer::new).last_active = Instant::now();
+    }
+}
+
+/// Drops servers that haven't been the active tab's for `LSP_IDLE_TIMEOUT`.
+/// Removing the entry removes its subscription, which drops the worker and
+/// kills the server process (`kill_on_drop`).
+pub(super) fn prune_idle_lsp_servers(state: &mut State) {
+    let active = active_lsp_key(state);
+    state
+        .lsp_servers
+        .retain(|key, server| Some(key) == active.as_ref() || server.last_active.elapsed() < LSP_IDLE_TIMEOUT);
+}
+
+/// Stops every server (language servers switched off).
+pub(super) fn stop_all_lsp_servers(state: &mut State) {
+    state.lsp_servers.clear();
+}
+
+/// Marks every running server of `language` as restarting — its subscription
+/// key is about to change (e.g. rust-analyzer's low-memory flag), so iced
+/// will respawn it. `true` if there was one.
+pub(super) fn restart_lsp_servers_for(state: &mut State, language: LspLanguage) -> bool {
+    let mut any = false;
+    for (_, server) in state.lsp_servers.iter_mut().filter(|((_, lang), _)| *lang == language) {
+        server.reset(LspStatus::Starting);
+        any = true;
+    }
+    any
+}
+
+/// After an auto-install of `language`'s server: respawn its workers so
+/// they find the new binary, or mark them unavailable if it failed.
+pub(super) fn finish_lsp_install(state: &mut State, language: LspLanguage, result: &Result<(), String>) {
+    for (_, server) in state.lsp_servers.iter_mut().filter(|((_, lang), _)| *lang == language) {
+        match result {
+            Ok(()) => {
+                server.restart_token += 1;
+                server.reset(LspStatus::Starting);
+            }
+            Err(reason) => server.reset(LspStatus::Unavailable(reason.clone())),
+        }
+    }
+}
+
+/// Handles the lifecycle events (`Ready`, `Progress`, `NeedsInstall`,
+/// `Unavailable`) for the server `key`. Every other event is about a
+/// document (by URI) and is handled the same whichever server sent it, so
+/// it is handed back as `Err` for the caller to handle.
+pub(super) fn handle_lsp_lifecycle(state: &mut State, key: &LspKey, event: LspEvent) -> Result<iced::Task<Message>, LspEvent> {
+    let name = key.1.command();
+    match event {
+        LspEvent::Ready(sender) => {
+            // An entry pruned or reset while this worker was starting: its
+            // subscription is gone or about to be, so ignore it.
+            let Some(server) = state.lsp_servers.get_mut(key) else {
+                return Ok(iced::Task::none());
+            };
+            let was_starting = matches!(server.status, LspStatus::Starting);
+            server.status = LspStatus::Ready;
+            server.progress.clear();
+            server.sender = Some(sender);
+            server.opened.clear();
+            // Only the open files this server handles.
+            for path in open_file_paths(state) {
+                if lsp_key_for(state, &path).as_ref() == Some(key) {
+                    send_did_open_for(state, &path);
+                }
+            }
+            if was_starting {
+                push_toast(state, ToastKind::Success, format!("{name} ready"));
+            }
+        }
+        LspEvent::Progress { token, title, message, percentage, done } => {
+            let Some(server) = state.lsp_servers.get_mut(key) else {
+                return Ok(iced::Task::none());
+            };
+            if done {
+                server.progress.remove(&token);
+            } else {
+                let entry = server.progress.entry(token).or_insert_with(|| LspProgressEntry {
+                    title: title.clone().unwrap_or_default(),
+                    message: None,
+                    percentage: None,
+                });
+                if let Some(title) = title {
+                    entry.title = title;
+                }
+                if message.is_some() {
+                    entry.message = message;
+                }
+                if percentage.is_some() {
+                    entry.percentage = percentage;
+                }
+            }
+        }
+        LspEvent::NeedsInstall => {
+            // Binary not on PATH and not in the managed dir: install it in
+            // the background. One install per language, even if servers for
+            // several projects asked.
+            let installing = state
+                .lsp_servers
+                .iter()
+                .any(|((_, lang), server)| *lang == key.1 && matches!(server.status, LspStatus::Installing));
+            let Some(server) = state.lsp_servers.get_mut(key) else {
+                return Ok(iced::Task::none());
+            };
+            server.reset(LspStatus::Installing);
+            if !installing {
+                return Ok(start_server_install(key.1));
+            }
+        }
+        LspEvent::Unavailable(reason) => {
+            let Some(server) = state.lsp_servers.get_mut(key) else {
+                return Ok(iced::Task::none());
+            };
+            server.reset(LspStatus::Unavailable(reason.clone()));
+            push_toast(state, ToastKind::Warning, format!("{name} unavailable: {reason}"));
+        }
+        other => return Err(other),
+    }
+    Ok(iced::Task::none())
+}
+
+/// One worker subscription per pooled server, plus the active tab's server
+/// if `touch_active_lsp` hasn't created its entry yet (the very first frame),
+/// and a slow tick to expire idle ones.
+pub(super) fn lsp_subscriptions(state: &State) -> Vec<iced::Subscription<Message>> {
+    if state.welcome_open || !state.lsp_enabled {
+        return Vec::new();
+    }
+    let mut keys: Vec<(LspKey, u64)> =
+        state.lsp_servers.iter().map(|(key, server)| (key.clone(), server.restart_token)).collect();
+    if let Some(active) = active_lsp_key(state)
+        && !state.lsp_servers.contains_key(&active)
+    {
+        keys.push((active, 0));
+    }
+    let background = keys.len() > 1;
+    let mut subs: Vec<iced::Subscription<Message>> = keys
+        .into_iter()
+        .map(|((root, lang), token)| {
+            // Only Rust reads the low-memory flag; keeping it `false` for
+            // other languages means toggling it doesn't restart them.
+            let low_memory = lang == LspLanguage::Rust && state.rust_analyzer_low_memory;
+            iced::Subscription::run_with((root.clone(), lang, token, low_memory), lsp_worker)
+                .with((root, lang))
+                .map(|(key, event)| Message::Lsp(key, event))
+        })
+        .collect();
+    if background {
+        subs.push(iced::time::every(LSP_IDLE_CHECK).map(|_| Message::LspIdleTick));
+    }
+    subs
+}
+
+#[cfg(test)]
+impl LspServer {
+    /// A server already past its handshake, for tests.
+    pub(super) fn ready_for_test() -> Self {
+        let mut server = Self::new();
+        server.status = LspStatus::Ready;
+        server
+    }
+
+    pub(super) fn idle_since_for_test(mut self, ago: Duration) -> Self {
+        self.last_active = Instant::now() - ago;
+        self
+    }
+
+    pub(super) fn with_sender_for_test(mut self, sender: mpsc::Sender<LspCommand>) -> Self {
+        self.sender = Some(sender);
+        self
+    }
+
+    pub(super) fn opened_for_test(&self) -> &HashSet<PathBuf> {
+        &self.opened
+    }
+}

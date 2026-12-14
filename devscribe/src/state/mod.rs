@@ -31,6 +31,7 @@ use crate::ui::editor_canvas;
 mod chat;
 mod editor;
 mod leader;
+mod lsp_pool;
 mod sidebar;
 mod message;
 mod palette;
@@ -39,6 +40,7 @@ mod subscriptions;
 pub use chat::*;
 pub use editor::*;
 pub use leader::*;
+pub use lsp_pool::*;
 pub use sidebar::*;
 pub use message::*;
 pub use palette::*;
@@ -449,26 +451,13 @@ pub struct State {
     /// leaves this `true`; if a platform ever sends them the other way round
     /// the only effect is a steady caret until the next focus change.
     pub window_focused: bool,
-    pub lsp_status: LspStatus,
-    /// In-flight `$/progress` operations the active language server has
-    /// reported (rust-analyzer's own "Indexing", "Fetching metadata", ...)
-    /// — keyed by the server's own token so a `WorkDoneProgress::End` for
-    /// one token clears only that entry, not every operation currently
-    /// running. Drives the status bar's progress indicator (visual-feedback
-    /// pass, item 8). Cleared outright at every `lsp_status` transition —
-    /// a respawn, install, or disable all invalidate whatever token space
-    /// a prior connection was tracking.
-    pub lsp_progress: std::collections::BTreeMap<String, LspProgressEntry>,
-    lsp_sender: Option<mpsc::Sender<LspCommand>>,
+    /// Every running language server, by `(project root, language)` — see
+    /// `lsp_pool`. Read through `active_lsp_status`/`lsp_ready_for`/...
+    lsp_servers: std::collections::HashMap<LspKey, LspServer>,
     /// Off switches the LSP subscription off entirely (see `subscription`)
     /// rather than just ignoring its output — no language server process
     /// gets spawned at all while this is `false`. On by default.
     pub lsp_enabled: bool,
-    /// Incremented after a successful auto-install to force the subscription
-    /// to tear down and respawn `lsp_worker` with the newly installed binary.
-    /// Without this, the subscription key `(root, language)` hasn't changed
-    /// so iced wouldn't restart the worker automatically.
-    lsp_restart_token: u64,
     /// Starts rust-analyzer with reduced-memory `initializationOptions`
     /// (no cache priming, no proc-macro expansion, smaller LRU) — see
     /// `devscribe_core::lsp::initialization_options`. Part of the LSP
@@ -941,11 +930,8 @@ impl Default for State {
             collapsed_dirs: snapshot.collapsed_dirs,
             caret_visible: true,
             window_focused: true,
-            lsp_status: LspStatus::default(),
-            lsp_progress: std::collections::BTreeMap::new(),
-            lsp_sender: None,
+            lsp_servers: std::collections::HashMap::new(),
             lsp_enabled: settings.lsp_enabled,
-            lsp_restart_token: 0,
             rust_analyzer_low_memory: settings.rust_analyzer_low_memory,
             copilot_completion_status: CopilotCompletionStatus::default(),
             copilot_completion_sender: None,
@@ -1064,6 +1050,7 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     };
     let chat_was_visible = chat_thread_visible(state);
     let mut task = update_impl(state, message);
+    touch_active_lsp(state);
     // Coming back to the chat (switching to its tab from any route — tab
     // bar, MRU switcher, leader keys, session restore — or re-docking it)
     // always lands on the latest message. The scrollable isn't in the
@@ -2060,144 +2047,98 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 maybe_trigger_ghost_completion(state);
             }
         }
-        Message::Lsp(event) => match event {
-            LspEvent::Ready(sender) => {
-                let was_starting = matches!(state.lsp_status, LspStatus::Starting);
-                state.lsp_status = LspStatus::Ready;
-                state.lsp_progress.clear();
-                state.lsp_sender = Some(sender);
-                for path in open_file_paths(state) {
-                    send_did_open_for(state, &path);
-                }
-                if was_starting {
-                    let name = active_server_name(state);
-                    push_toast(state, ToastKind::Success, format!("{name} ready"));
-                }
-            }
-            LspEvent::Diagnostics { uri, diagnostics } => {
-                if let Some(path) = uri.to_file_path().ok()
-                    && let Some(editor) = find_editor_mut(state, &path)
-                {
-                    editor.diagnostics =
-                        Rc::new(convert_diagnostics(&editor.document, diagnostics));
-                }
-            }
-            LspEvent::InlayHints { uri, hints } => {
-                if let Some(path) = uri.to_file_path().ok()
-                    && let Some(editor) = find_editor_mut(state, &path)
-                {
-                    editor.inlay_hints = Rc::new(convert_inlay_hints(&editor.document, hints));
-                }
-            }
-            LspEvent::Completions { uri, line, character, items } => {
-                if let Some(path) = uri.to_file_path().ok()
-                    && let Some(editor) = find_editor_mut(state, &path)
-                {
-                    // Discard stale results: only apply if the anchor the
-                    // request was sent for is still the one in effect.
-                    let anchor = editor.completion_anchor;
-                    if anchor.line == line as usize {
-                        let line_text = editor.document.line_text(anchor.line);
-                        let anchor_utf16 = char_col_to_utf16_col(&line_text, anchor.col);
-                        if anchor_utf16 == character {
-                            // `set_completions` re-filters against whatever's
-                            // been typed since (`editor.cursor`, live) rather
-                            // than showing the raw response — the user may
-                            // have kept typing past the trigger while this
-                            // was in flight.
-                            editor.set_completions(items);
-                        }
-                    }
-                }
-            }
-            LspEvent::Hover { uri, line, character, text } => {
-                if let Some(path) = uri.to_file_path().ok()
-                    && let Some(editor) = find_editor_mut(state, &path)
-                {
-                    editor.apply_hover_response(line, character, text);
-                }
-            }
-            LspEvent::SignatureHelp { uri, line, character, signatures, active_signature, active_parameter } => {
-                if let Some(path) = uri.to_file_path().ok()
-                    && let Some(editor) = find_editor_mut(state, &path)
-                {
-                    editor.apply_signature_help_response(line, character, signatures, active_signature, active_parameter);
-                }
-            }
-            LspEvent::Progress { token, title, message, percentage, done } => {
-                if done {
-                    state.lsp_progress.remove(&token);
-                } else {
-                    let entry = state.lsp_progress.entry(token).or_insert_with(|| LspProgressEntry {
-                        title: title.clone().unwrap_or_default(),
-                        message: None,
-                        percentage: None,
-                    });
-                    if let Some(title) = title {
-                        entry.title = title;
-                    }
-                    if message.is_some() {
-                        entry.message = message;
-                    }
-                    if percentage.is_some() {
-                        entry.percentage = percentage;
-                    }
-                }
-            }
-            LspEvent::Definition { uri, line, character, locations } => {
-                // A reply riding this exact shape can be either an explicit
-                // F12/"Go to Definition" or the passive hover-driven "quick
-                // peek" (roadmap item 12) — see `HoverDebounceTick`'s and
-                // `Message::GoToDefinition`'s own comments on why they
-                // share it. `peek_requested_at` tells the two apart by
-                // position; only a genuine peek reply is routed to
-                // `apply_peek_response` instead of navigated to.
-                let is_peek = uri
-                    .to_file_path()
-                    .ok()
-                    .and_then(|path| find_editor(state, &path))
-                    .is_some_and(|editor| editor.peek_requested_at(line, character));
-                if is_peek {
-                    let preview = locations.first().and_then(|loc| build_peek_preview(state, loc));
+        Message::Lsp(key, event) => match handle_lsp_lifecycle(state, &key, event) {
+            Ok(task) => return task,
+            Err(event) => match event {
+                LspEvent::Diagnostics { uri, diagnostics } => {
                     if let Some(path) = uri.to_file_path().ok()
                         && let Some(editor) = find_editor_mut(state, &path)
                     {
-                        editor.apply_peek_response(line, character, preview);
-                    }
-                    return iced::Task::none();
-                }
-                return apply_locations(state, locations, "Definition");
-            }
-            LspEvent::References { locations, .. } => {
-                return apply_locations(state, locations, "References");
-            }
-            LspEvent::RenameResult { edits, .. } => apply_rename(state, edits),
-            LspEvent::WorkspaceSymbols { query, symbols } => {
-                // Drops a response for a query the user has since typed past
-                // — same staleness guard `SearchCompleted` uses for the
-                // sidebar's own search-as-you-type.
-                if query == state.workspace_symbol_query {
-                    state.workspace_symbol_results = symbols;
-                }
-            }
-            LspEvent::NeedsInstall => {
-                // Binary not on PATH and not in the managed dir — kick off
-                // a background install and show progress in the status bar.
-                if !matches!(state.lsp_status, LspStatus::Installing) {
-                    if let Some(lang) = active_lsp_language(state) {
-                        state.lsp_status = LspStatus::Installing;
-                        state.lsp_progress.clear();
-                        return start_server_install(lang);
+                        editor.diagnostics =
+                            Rc::new(convert_diagnostics(&editor.document, diagnostics));
                     }
                 }
-            }
-            LspEvent::Unavailable(reason) => {
-                state.lsp_status = LspStatus::Unavailable(reason.clone());
-                state.lsp_progress.clear();
-                state.lsp_sender = None;
-                let name = active_server_name(state);
-                push_toast(state, ToastKind::Warning, format!("{name} unavailable: {reason}"));
-            }
+                LspEvent::InlayHints { uri, hints } => {
+                    if let Some(path) = uri.to_file_path().ok()
+                        && let Some(editor) = find_editor_mut(state, &path)
+                    {
+                        editor.inlay_hints = Rc::new(convert_inlay_hints(&editor.document, hints));
+                    }
+                }
+                LspEvent::Completions { uri, line, character, items } => {
+                    if let Some(path) = uri.to_file_path().ok()
+                        && let Some(editor) = find_editor_mut(state, &path)
+                    {
+                        // Discard stale results: only apply if the anchor the
+                        // request was sent for is still the one in effect.
+                        let anchor = editor.completion_anchor;
+                        if anchor.line == line as usize {
+                            let line_text = editor.document.line_text(anchor.line);
+                            let anchor_utf16 = char_col_to_utf16_col(&line_text, anchor.col);
+                            if anchor_utf16 == character {
+                                // `set_completions` re-filters against whatever's
+                                // been typed since (`editor.cursor`, live) rather
+                                // than showing the raw response — the user may
+                                // have kept typing past the trigger while this
+                                // was in flight.
+                                editor.set_completions(items);
+                            }
+                        }
+                    }
+                }
+                LspEvent::Hover { uri, line, character, text } => {
+                    if let Some(path) = uri.to_file_path().ok()
+                        && let Some(editor) = find_editor_mut(state, &path)
+                    {
+                        editor.apply_hover_response(line, character, text);
+                    }
+                }
+                LspEvent::SignatureHelp { uri, line, character, signatures, active_signature, active_parameter } => {
+                    if let Some(path) = uri.to_file_path().ok()
+                        && let Some(editor) = find_editor_mut(state, &path)
+                    {
+                        editor.apply_signature_help_response(line, character, signatures, active_signature, active_parameter);
+                    }
+                }
+                LspEvent::Definition { uri, line, character, locations } => {
+                    // A reply riding this exact shape can be either an explicit
+                    // F12/"Go to Definition" or the passive hover-driven "quick
+                    // peek" (roadmap item 12) — see `HoverDebounceTick`'s and
+                    // `Message::GoToDefinition`'s own comments on why they
+                    // share it. `peek_requested_at` tells the two apart by
+                    // position; only a genuine peek reply is routed to
+                    // `apply_peek_response` instead of navigated to.
+                    let is_peek = uri
+                        .to_file_path()
+                        .ok()
+                        .and_then(|path| find_editor(state, &path))
+                        .is_some_and(|editor| editor.peek_requested_at(line, character));
+                    if is_peek {
+                        let preview = locations.first().and_then(|loc| build_peek_preview(state, loc));
+                        if let Some(path) = uri.to_file_path().ok()
+                            && let Some(editor) = find_editor_mut(state, &path)
+                        {
+                            editor.apply_peek_response(line, character, preview);
+                        }
+                        return iced::Task::none();
+                    }
+                    return apply_locations(state, locations, "Definition");
+                }
+                LspEvent::References { locations, .. } => {
+                    return apply_locations(state, locations, "References");
+                }
+                LspEvent::RenameResult { edits, .. } => apply_rename(state, edits),
+                LspEvent::WorkspaceSymbols { query, symbols } => {
+                    // Drops a response for a query the user has since typed past
+                    // — same staleness guard `SearchCompleted` uses for the
+                    // sidebar's own search-as-you-type.
+                    if query == state.workspace_symbol_query {
+                        state.workspace_symbol_results = symbols;
+                    }
+                }
+                // Lifecycle events were all handled by `handle_lsp_lifecycle`.
+                LspEvent::Ready(_) | LspEvent::Progress { .. } | LspEvent::NeedsInstall | LspEvent::Unavailable(_) => {}
+            },
         },
         Message::CopilotCompletion(event) => match event {
             CopilotCompletionEvent::Ready(sender) => {
@@ -2415,12 +2356,11 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             // text (e.g. typing then backspacing back to it) doesn't
             // re-request. `filtered_palette_entries` renders whatever's in
             // `workspace_symbol_results` for as long as it's showing.
-            if let Some(rest) = state.palette_query.strip_prefix('#') {
-                let rest = rest.trim();
-                if !rest.is_empty() && rest != state.workspace_symbol_query && matches!(state.lsp_status, LspStatus::Ready) {
-                    state.workspace_symbol_query = rest.to_string();
-                    if let Some(sender) = state.lsp_sender.as_mut() {
-                        let _ = sender.try_send(LspCommand::WorkspaceSymbol { query: rest.to_string() });
+            if let Some(rest) = state.palette_query.strip_prefix('#').map(|rest| rest.trim().to_string()) {
+                if !rest.is_empty() && rest != state.workspace_symbol_query && active_lsp_ready(state) {
+                    state.workspace_symbol_query = rest.clone();
+                    if let Some(sender) = active_lsp_sender(state) {
+                        let _ = sender.try_send(LspCommand::WorkspaceSymbol { query: rest });
                     }
                 }
             }
@@ -2538,20 +2478,15 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::ToggleLspEnabled => {
             state.lsp_enabled = !state.lsp_enabled;
             persist_settings(state);
-            if state.lsp_enabled {
-                // The subscription (gated on `lsp_enabled`, see
-                // `subscription`) picks this up and spawns a fresh worker;
-                // `Starting` holds until its `Ready`/`Unavailable` lands.
-                state.lsp_status = LspStatus::Starting;
-                state.lsp_progress.clear();
-            } else {
-                // Dropping the subscription tears down the running worker
-                // (`kill_on_drop` kills its `rust-analyzer` child); clear
-                // the stale sender and every open editor's diagnostics so
-                // nothing lingers from before the server went away.
-                state.lsp_sender = None;
-                state.lsp_status = LspStatus::Disabled;
-                state.lsp_progress.clear();
+            // Turning on needs nothing here: `touch_active_lsp` (after every
+            // update) adds the active file's server to the pool, and its
+            // subscription starts it.
+            if !state.lsp_enabled {
+                // Dropping the subscriptions tears down every running worker
+                // (`kill_on_drop` kills the server processes); clear every
+                // open editor's diagnostics so nothing lingers from before
+                // the servers went away.
+                stop_all_lsp_servers(state);
                 for tab in &mut state.open_tabs {
                     if let OpenTab::File(editor) = tab {
                         editor.diagnostics = Rc::new(Vec::new());
@@ -2563,13 +2498,11 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.rust_analyzer_low_memory = !state.rust_analyzer_low_memory;
             persist_settings(state);
             // The flag is part of the LSP subscription key for Rust only, so
-            // iced tears down the running rust-analyzer and spawns a new one
-            // with the new options. Mirror `ToggleLspEnabled`'s "on" branch
-            // so nothing is sent to the dying worker in between.
-            if state.lsp_enabled && !state.welcome_open && active_lsp_language(state) == Some(LspLanguage::Rust) {
-                state.lsp_sender = None;
-                state.lsp_status = LspStatus::Starting;
-                state.lsp_progress.clear();
+            // iced tears down every running rust-analyzer and spawns new ones
+            // with the new options. Forget their connections so nothing is
+            // sent to the dying workers in between.
+            if state.lsp_enabled {
+                restart_lsp_servers_for(state, LspLanguage::Rust);
             }
         }
         Message::ToggleCopilotInline => {
@@ -3115,26 +3048,18 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 state.settings_open = false;
             }
         }
-        Message::ServerInstallComplete(result) => {
+        Message::ServerInstallComplete(language, result) => {
+            // On success each of this language's workers gets a new restart
+            // token, so its subscription key changes and iced respawns it to
+            // find the installed binary.
+            finish_lsp_install(state, language, &result);
+            let name = language.command();
             match result {
-                Ok(()) => {
-                    // Bump the restart token so the subscription key changes
-                    // and iced tears down the idle worker, spawning a fresh
-                    // one that will now find the installed binary.
-                    state.lsp_restart_token += 1;
-                    state.lsp_status = LspStatus::Starting;
-                    state.lsp_progress.clear();
-                    let name = active_server_name(state);
-                    push_toast(state, ToastKind::Success, format!("{name} installed"));
-                }
-                Err(reason) => {
-                    state.lsp_status = LspStatus::Unavailable(reason.clone());
-                    state.lsp_progress.clear();
-                    let name = active_server_name(state);
-                    push_toast(state, ToastKind::Error, format!("{name} install failed: {reason}"));
-                }
+                Ok(()) => push_toast(state, ToastKind::Success, format!("{name} installed")),
+                Err(reason) => push_toast(state, ToastKind::Error, format!("{name} install failed: {reason}")),
             }
         }
+        Message::LspIdleTick => prune_idle_lsp_servers(state),
         Message::CompletionSelect => {
             if let Some(path) = active_file_path(state) {
                 let selected = find_editor(state, &path).and_then(|editor| {
@@ -3204,7 +3129,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::HoverDebounceTick => {
             if let Some(path) = active_file_path(state)
-                && matches!(state.lsp_status, LspStatus::Ready)
+                && lsp_ready_for(state, &path)
                 && let Some(pos) = find_editor(state, &path).and_then(|e| e.due_hover_request())
                 && let Some(uri) = lsp_uri(&path)
             {
@@ -3212,7 +3137,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     .map(|e| e.document.line_text(pos.line))
                     .unwrap_or_default();
                 let utf16_char = char_col_to_utf16_col(&line_text, pos.col);
-                if let Some(sender) = state.lsp_sender.as_mut() {
+                if let Some(sender) = lsp_sender_for(state, &path) {
                     let _ = sender.try_send(LspCommand::Hover {
                         uri: uri.clone(),
                         line: pos.line as u32,
@@ -3236,7 +3161,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::GoToDefinition { line, col } => {
             if let Some(path) = active_file_path(state)
-                && matches!(state.lsp_status, LspStatus::Ready)
+                && lsp_ready_for(state, &path)
                 && let Some(uri) = lsp_uri(&path)
             {
                 let line_text = find_editor(state, &path).map(|e| e.document.line_text(line)).unwrap_or_default();
@@ -3249,19 +3174,19 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 if let Some(editor) = find_editor_mut(state, &path) {
                     editor.clear_peek();
                 }
-                if let Some(sender) = state.lsp_sender.as_mut() {
+                if let Some(sender) = lsp_sender_for(state, &path) {
                     let _ = sender.try_send(LspCommand::GotoDefinition { uri, line: line as u32, character });
                 }
             }
         }
         Message::FindReferences { line, col } => {
             if let Some(path) = active_file_path(state)
-                && matches!(state.lsp_status, LspStatus::Ready)
+                && lsp_ready_for(state, &path)
                 && let Some(uri) = lsp_uri(&path)
             {
                 let line_text = find_editor(state, &path).map(|e| e.document.line_text(line)).unwrap_or_default();
                 let character = char_col_to_utf16_col(&line_text, col);
-                if let Some(sender) = state.lsp_sender.as_mut() {
+                if let Some(sender) = lsp_sender_for(state, &path) {
                     let _ = sender.try_send(LspCommand::References { uri, line: line as u32, character });
                 }
             }
@@ -3320,12 +3245,12 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 return iced::Task::none();
             }
             if let Some(path) = active_file_path(state)
-                && matches!(state.lsp_status, LspStatus::Ready)
+                && lsp_ready_for(state, &path)
                 && let Some(uri) = lsp_uri(&path)
             {
                 let line_text = find_editor(state, &path).map(|e| e.document.line_text(prompt.line)).unwrap_or_default();
                 let character = char_col_to_utf16_col(&line_text, prompt.col);
-                if let Some(sender) = state.lsp_sender.as_mut() {
+                if let Some(sender) = lsp_sender_for(state, &path) {
                     let _ = sender.try_send(LspCommand::Rename { uri, line: prompt.line as u32, character, new_name });
                 }
             }

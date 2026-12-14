@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::color::color;
 use crate::fonts;
-use crate::state::{self, active_lsp_language, DraftKind, LspStatus, Message, State};
+use crate::state::{self, DraftKind, Message, State};
 use crate::widgets;
 
 fn menu_row(label: &'static str, shortcut: &'static str, message: Message, p: Palette) -> Element<'static, Message> {
@@ -205,7 +205,7 @@ const EDITOR_MENU_WIDTH: f32 = 230.0;
 /// that would silently do nothing.
 pub fn editor_menu_view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     let menu = state.editor_ctx_menu.as_ref()?;
-    let lsp_ready = matches!(state.lsp_status, LspStatus::Ready) && active_lsp_language(state).is_some();
+    let lsp_ready = state::active_lsp_ready(state);
 
     let mut rows: Vec<Element<'static, Message>> = Vec::new();
     if lsp_ready {

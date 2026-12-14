@@ -243,19 +243,9 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     if state.autosave_interval_secs > 0 {
         subs.push(iced::time::every(Duration::from_secs(state.autosave_interval_secs as u64)).map(|_| Message::AutosaveTick));
     }
-    // No LSP worker while no project is open or LSP is disabled. The key
-    // includes `lsp_restart_token` so incrementing it (after a successful
-    // auto-install) forces iced to respawn the worker — see `lsp_worker`.
-    if !state.welcome_open && state.lsp_enabled {
-        if let Some(lang) = active_lsp_language(state) {
-            // Only Rust reads the low-memory flag; keeping it `false` for
-            // other languages means toggling it doesn't needlessly restart
-            // pyright/clangd/etc.
-            let low_memory = lang == LspLanguage::Rust && state.rust_analyzer_low_memory;
-            let key = (state.root.clone(), lang, state.lsp_restart_token, low_memory);
-            subs.push(iced::Subscription::run_with(key, lsp_worker).map(Message::Lsp));
-        }
-    }
+    // One worker per pooled language server (none while no project is open
+    // or language servers are off) — see `lsp_pool`.
+    subs.extend(lsp_subscriptions(state));
     // No inline-completion worker with no project open, or while the
     // settings toggle is off — see `copilot_completion_worker`.
     if !state.welcome_open && state.copilot_inline_enabled {

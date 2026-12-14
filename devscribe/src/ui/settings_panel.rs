@@ -934,7 +934,10 @@ fn toolchains_content(state: &State, p: Palette) -> Element<'static, Message> {
         .map(|(lang, display, _ext)| {
             let (dot_color, label) = if active_lang == Some(*lang) {
                 // Use the live status for the currently active language.
-                state.lsp_status.describe(display, p)
+                state::active_lsp_status(state).describe(display, p)
+            } else if let Some(status) = state::lsp_status_for_language(state, *lang) {
+                // Still running in the background (see `lsp_pool`).
+                status.describe(display, p)
             } else {
                 // For inactive languages, show whether the binary is available.
                 let spec = server_install::spec_for(*lang);
@@ -1257,7 +1260,7 @@ fn leader_rows(p: Palette) -> Element<'static, Message> {
 /// field in `Cargo.toml`), and inventing values for either would be exactly
 /// the kind of fabricated content this doc keeps calling out.
 fn about_content(state: &State, p: Palette) -> Element<'static, Message> {
-    let (status_color, status_label) = state.lsp_status.describe(state::active_server_name(state), p);
+    let (status_color, status_label) = state::active_lsp_status(state).describe(state::active_server_name(state), p);
     let banner = column![
         text("DEVSCRIBE")
             .font(fonts::display(Weight::ExtraBold))

@@ -366,7 +366,12 @@ pub enum Message {
     /// Fires only while an edit is pending; runs the deferred per-edit work
     /// once the buffer has been still for `EDIT_SETTLE`.
     EditSettleTick,
-    Lsp(LspEvent),
+    /// An event from the language server `LspKey` (project root, language)
+    /// — see `lsp_pool`.
+    Lsp(LspKey, LspEvent),
+    /// Every `LSP_IDLE_CHECK` while a background server is running: stops
+    /// servers idle for `LSP_IDLE_TIMEOUT`. See `prune_idle_lsp_servers`.
+    LspIdleTick,
     CopilotCompletion(CopilotCompletionEvent),
     /// `Tab` while a ghost-text suggestion is showing — checked before both
     /// the LSP completion-popup intercept and a real indent, in
@@ -710,7 +715,7 @@ pub enum Message {
     SaveAsResult(PathBuf, Option<PathBuf>),
     /// A background server install (`start_server_install`) finished.
     /// `Ok(())` = installed successfully; `Err(msg)` = failed with reason.
-    ServerInstallComplete(Result<(), String>),
+    ServerInstallComplete(LspLanguage, Result<(), String>),
     /// Tab/Enter while the completion popup is open — inserts the selected item.
     CompletionSelect,
     /// The mouse (not dragging) moved onto a new `(line, col)` cell of the

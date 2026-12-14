@@ -1080,7 +1080,6 @@ fn reset_project_scoped_state_clears_everything_tied_to_the_previous_project() {
         search_elapsed: Duration::from_millis(5),
         toasts: vec![Toast { id: 0, kind: ToastKind::Success, message: "old".into(), created_at: Instant::now() }],
         flash: Some(Flash { text: "old".into(), created_at: Instant::now() }),
-        lsp_status: LspStatus::Ready,
         ..State::default()
     };
 
@@ -1099,7 +1098,7 @@ fn reset_project_scoped_state_clears_everything_tied_to_the_previous_project() {
     assert_eq!(state.search_elapsed, Duration::ZERO);
     assert!(state.toasts.is_empty());
     assert!(state.flash.is_none());
-    assert!(matches!(state.lsp_status, LspStatus::Starting));
+    assert!(matches!(active_lsp_status(&state), LspStatus::Starting));
 }
 
 #[test]
@@ -4570,7 +4569,7 @@ fn definition_event_routes_to_a_peek_when_one_is_pending_for_that_position() {
 
     let _ = update(
         &mut state,
-        Message::Lsp(LspEvent::Definition { uri, line: 0, character: 0, locations: vec![location_at(&files.b, 0, 3)] }),
+        Message::Lsp(test_lsp_key(), LspEvent::Definition { uri, line: 0, character: 0, locations: vec![location_at(&files.b, 0, 3)] }),
     );
 
     assert_eq!(state.active_tab, Some(TabKey::File(files.a.clone())), "a peek reply must not navigate anywhere");
@@ -4597,7 +4596,7 @@ fn definition_event_still_routes_to_a_peek_after_the_mouse_has_since_left() {
         editor.clear_hover();
     }
 
-    let _ = update(&mut state, Message::Lsp(LspEvent::Definition { uri, line: 0, character: 0, locations: vec![] }));
+    let _ = update(&mut state, Message::Lsp(test_lsp_key(), LspEvent::Definition { uri, line: 0, character: 0, locations: vec![] }));
 
     assert!(state.toasts.is_empty(), "a stale peek reply must never surface a toast, got: {:?}", state.toasts);
 }
@@ -4612,7 +4611,7 @@ fn definition_event_jumps_normally_when_no_peek_is_pending() {
 
     let _ = update(
         &mut state,
-        Message::Lsp(LspEvent::Definition { uri, line: 0, character: 0, locations: vec![location_at(&files.b, 0, 3)] }),
+        Message::Lsp(test_lsp_key(), LspEvent::Definition { uri, line: 0, character: 0, locations: vec![location_at(&files.b, 0, 3)] }),
     );
 
     assert_eq!(state.active_tab, Some(TabKey::File(files.b.clone())), "with nothing peek-pending, this must be a normal jump");
@@ -4621,17 +4620,19 @@ fn definition_event_jumps_normally_when_no_peek_is_pending() {
 #[test]
 fn go_to_definition_clears_any_pending_peek_so_its_own_reply_is_not_swallowed() {
     let files = TempFiles::new("go-to-definition-clears-peek");
+    let rs = files.dir.join("main.rs");
+    std::fs::write(&rs, "fn main() {}\n").unwrap();
     let mut state = State::default();
-    open_or_focus_file(&mut state, files.a.clone());
-    state.lsp_status = LspStatus::Ready;
+    open_or_focus_file(&mut state, rs.clone());
+    state.lsp_servers.insert((state.root.clone(), LspLanguage::Rust), LspServer::ready_for_test());
     {
-        let editor = find_editor_mut(&mut state, &files.a).unwrap();
+        let editor = find_editor_mut(&mut state, &rs).unwrap();
         editor.mark_peek_requested(CursorPos { line: 0, col: 0 });
     }
 
     let _ = update(&mut state, Message::GoToDefinition { line: 0, col: 0 });
 
-    let editor = find_editor(&state, &files.a).unwrap();
+    let editor = find_editor(&state, &rs).unwrap();
     assert!(!editor.peek_requested_at(0, 0), "an explicit Go to Definition must win the race against a passive peek");
 }
 
@@ -5259,27 +5260,25 @@ fn palette_offers_follow_wallpaper() {
 }
 
 #[test]
-fn toggle_rust_analyzer_low_memory_restarts_only_an_active_rust_server() {
+fn toggle_rust_analyzer_low_memory_restarts_only_rust_servers() {
+    let root = PathBuf::from("/some/project");
     let mut state = State {
         welcome_open: false,
         lsp_enabled: true,
         rust_analyzer_low_memory: false,
-        active_tab: Some(TabKey::File(PathBuf::from("/some/project/notes.py"))),
-        lsp_status: LspStatus::Ready,
+        root: root.clone(),
+        active_tab: Some(TabKey::File(root.join("notes.py"))),
         ..State::default()
     };
+    state.lsp_servers.insert((root.clone(), LspLanguage::Python), LspServer::ready_for_test());
+    state.lsp_servers.insert((root.clone(), LspLanguage::Rust), LspServer::ready_for_test());
 
-    // Non-Rust file active: the flag flips, but pyright's worker key doesn't
-    // include it, so the status must not claim a restart.
+    // pyright's worker key doesn't include the flag, so it keeps running;
+    // the background rust-analyzer is respawned even though it isn't active.
     let _ = update(&mut state, Message::ToggleRustAnalyzerLowMemory);
     assert!(state.rust_analyzer_low_memory);
-    assert!(matches!(state.lsp_status, LspStatus::Ready));
-
-    // Rust file active: rust-analyzer gets respawned with the new options.
-    state.active_tab = Some(TabKey::File(PathBuf::from("/some/project/main.rs")));
-    let _ = update(&mut state, Message::ToggleRustAnalyzerLowMemory);
-    assert!(!state.rust_analyzer_low_memory);
-    assert!(matches!(state.lsp_status, LspStatus::Starting));
+    assert!(matches!(active_lsp_status(&state), LspStatus::Ready));
+    assert!(matches!(lsp_status_for_language(&state, LspLanguage::Rust), Some(LspStatus::Starting)));
 }
 
 #[test]
@@ -5335,4 +5334,142 @@ fn moving_focus_between_two_windows_leaves_the_app_focused() {
     let _ = update(&mut state, Message::WindowUnfocused);
     let _ = update(&mut state, Message::WindowFocused);
     assert!(state.window_focused);
+}
+
+fn test_lsp_key() -> LspKey {
+    (PathBuf::new(), LspLanguage::Rust)
+}
+
+/// A project dir with one Rust and one Python file, open in `State` with
+/// language servers on.
+fn two_language_project(tag: &str) -> (TempFiles, State, PathBuf, PathBuf) {
+    let files = TempFiles::new(tag);
+    let rs = files.dir.join("main.rs");
+    let py = files.dir.join("tool.py");
+    std::fs::write(&rs, "fn main() {}\n").unwrap();
+    std::fs::write(&py, "print(1)\n").unwrap();
+    let state = State { welcome_open: false, lsp_enabled: true, root: files.dir.clone(), ..State::default() };
+    (files, state, rs, py)
+}
+
+#[test]
+fn switching_tabs_between_languages_keeps_both_servers_running() {
+    let (_files, mut state, rs, py) = two_language_project("lsp-pool-switch");
+    open_or_focus_file(&mut state, rs.clone());
+    let _ = update(&mut state, Message::Noop);
+    open_or_focus_file(&mut state, py.clone());
+    let _ = update(&mut state, Message::Noop);
+
+    assert!(state.lsp_servers.contains_key(&(state.root.clone(), LspLanguage::Rust)));
+    assert!(state.lsp_servers.contains_key(&(state.root.clone(), LspLanguage::Python)));
+    // Two workers plus the idle-expiry tick.
+    assert_eq!(lsp_subscriptions(&state).len(), 3);
+}
+
+#[test]
+fn no_language_server_runs_while_they_are_switched_off() {
+    let (_files, mut state, rs, _py) = two_language_project("lsp-pool-off");
+    open_or_focus_file(&mut state, rs);
+    let _ = update(&mut state, Message::Noop);
+    let _ = update(&mut state, Message::ToggleLspEnabled);
+    assert!(!state.lsp_enabled);
+    assert!(state.lsp_servers.is_empty());
+    assert!(lsp_subscriptions(&state).is_empty());
+    assert!(matches!(active_lsp_status(&state), LspStatus::Disabled));
+}
+
+#[test]
+fn idle_tick_stops_only_background_servers_past_the_timeout() {
+    let (_files, mut state, rs, py) = two_language_project("lsp-pool-idle");
+    open_or_focus_file(&mut state, py.clone());
+    let root = state.root.clone();
+    let long_ago = LSP_IDLE_TIMEOUT + Duration::from_secs(1);
+    state.lsp_servers.insert((root.clone(), LspLanguage::Rust), LspServer::ready_for_test().idle_since_for_test(long_ago));
+    // The active server is never stopped, however long ago it was touched.
+    state.lsp_servers.insert((root.clone(), LspLanguage::Python), LspServer::ready_for_test().idle_since_for_test(long_ago));
+    state.lsp_servers.insert((PathBuf::from("/other"), LspLanguage::Cpp), LspServer::ready_for_test());
+
+    let _ = update_impl(&mut state, Message::LspIdleTick);
+
+    assert!(!state.lsp_servers.contains_key(&(root.clone(), LspLanguage::Rust)));
+    assert!(state.lsp_servers.contains_key(&(root, LspLanguage::Python)));
+    assert!(state.lsp_servers.contains_key(&(PathBuf::from("/other"), LspLanguage::Cpp)), "recently used: kept");
+    let _ = rs;
+}
+
+#[test]
+fn documents_are_opened_on_their_own_languages_server_once() {
+    let (_files, mut state, rs, py) = two_language_project("lsp-pool-routing");
+    let root = state.root.clone();
+    let (rust_tx, mut rust_rx) = mpsc::channel(16);
+    let (py_tx, mut py_rx) = mpsc::channel(16);
+    state.lsp_servers.insert((root.clone(), LspLanguage::Rust), LspServer::ready_for_test().with_sender_for_test(rust_tx));
+    state.lsp_servers.insert((root.clone(), LspLanguage::Python), LspServer::ready_for_test().with_sender_for_test(py_tx));
+
+    open_or_focus_file(&mut state, rs.clone());
+    open_or_focus_file(&mut state, py.clone());
+    send_did_open_for(&mut state, &rs); // already open there: not sent again
+
+    let rust_uri = lsp_uri(&rs).unwrap();
+    let py_uri = lsp_uri(&py).unwrap();
+    let mut rust_opens = Vec::new();
+    while let Ok(cmd) = rust_rx.try_recv() {
+        if let LspCommand::DidOpen { uri, .. } = cmd {
+            rust_opens.push(uri);
+        }
+    }
+    let mut py_opens = Vec::new();
+    while let Ok(cmd) = py_rx.try_recv() {
+        if let LspCommand::DidOpen { uri, .. } = cmd {
+            py_opens.push(uri);
+        }
+    }
+    assert_eq!(rust_opens, vec![rust_uri]);
+    assert_eq!(py_opens, vec![py_uri]);
+}
+
+#[test]
+fn ready_from_a_server_no_longer_in_the_pool_is_ignored() {
+    let (_files, mut state, _rs, _py) = two_language_project("lsp-pool-stale-ready");
+    let (tx, _rx) = mpsc::channel(16);
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let _ = update_impl(&mut state, Message::Lsp(key.clone(), LspEvent::Ready(tx)));
+    assert!(!state.lsp_servers.contains_key(&key));
+}
+
+#[test]
+fn ready_opens_only_the_tabs_that_server_handles() {
+    let (_files, mut state, rs, py) = two_language_project("lsp-pool-ready");
+    open_or_focus_file(&mut state, rs.clone());
+    open_or_focus_file(&mut state, py.clone());
+    let key = (state.root.clone(), LspLanguage::Python);
+    state.lsp_servers.insert(key.clone(), LspServer::ready_for_test().idle_since_for_test(Duration::ZERO));
+    // Back to `Starting` as a freshly spawned worker would be.
+    restart_lsp_servers_for(&mut state, LspLanguage::Python);
+    let (tx, _rx) = mpsc::channel(16);
+
+    let _ = update_impl(&mut state, Message::Lsp(key.clone(), LspEvent::Ready(tx)));
+
+    let server = &state.lsp_servers[&key];
+    assert!(matches!(server.status, LspStatus::Ready));
+    assert_eq!(server.opened_for_test().iter().cloned().collect::<Vec<_>>(), vec![py]);
+}
+
+#[test]
+fn leaving_a_project_closes_its_documents_but_keeps_the_servers() {
+    let (_files, mut state, rs, _py) = two_language_project("lsp-pool-leave");
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let (tx, mut rx) = mpsc::channel(16);
+    state.lsp_servers.insert(key.clone(), LspServer::ready_for_test().with_sender_for_test(tx));
+    open_or_focus_file(&mut state, rs.clone());
+
+    reset_project_scoped_state(&mut state);
+
+    assert!(state.lsp_servers.contains_key(&key));
+    assert!(state.lsp_servers[&key].opened_for_test().is_empty());
+    let mut closed = false;
+    while let Ok(cmd) = rx.try_recv() {
+        closed |= matches!(cmd, LspCommand::DidClose { .. });
+    }
+    assert!(closed);
 }

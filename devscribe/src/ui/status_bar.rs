@@ -198,9 +198,9 @@ fn mini_progress_bar(percentage: Option<u32>, p: Palette) -> Element<'static, Me
 /// opens. Clicking it either way opens the "Background Tasks" popover
 /// (visual-feedback pass, item 8).
 fn lsp_indicator(state: &State, p: Palette) -> Element<'static, Message> {
-    let (lsp_color, lsp_label) = state.lsp_status.describe(state::active_server_name(state), p);
+    let (lsp_color, lsp_label) = state::active_lsp_status(state).describe(state::active_server_name(state), p);
     let mut content = row![widgets::dot(color(lsp_color), 6.0)].spacing(8.0).align_y(Alignment::Center);
-    if let Some(entry) = state.lsp_progress.values().next() {
+    if let Some(entry) = state::active_lsp_progress(state).next() {
         content = content.push(
             text(progress_label(entry))
                 .font(fonts::mono(Weight::Medium))
@@ -407,9 +407,9 @@ pub fn background_tasks_panel(state: &State, p: Palette) -> Option<Element<'stat
         return None;
     }
 
-    let (lsp_color, lsp_label) = state.lsp_status.describe(state::active_server_name(state), p);
+    let (lsp_color, lsp_label) = state::active_lsp_status(state).describe(state::active_server_name(state), p);
     let mut rows: Vec<Element<'static, Message>> = vec![task_row(lsp_color, lsp_label, None, p)];
-    for entry in state.lsp_progress.values() {
+    for entry in state::active_lsp_progress(state) {
         rows.push(task_row(p.accent_solid, entry.title.clone(), entry.message.clone(), p));
     }
 

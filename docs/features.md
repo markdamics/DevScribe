@@ -34,6 +34,7 @@
 - Dot-completion popup
 - Code outline
 - Language server auto-install
+- Language servers stay running per project and language while you switch tabs; one unused for 10 minutes is stopped
 - Rename Symbol (editor right-click menu)
 - Search Symbol in Project (editor right-click menu, or `#query` in the command palette)
 

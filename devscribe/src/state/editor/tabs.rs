@@ -191,9 +191,7 @@ pub fn close_tab(state: &mut State, key: &TabKey) {
     state.tab_opening.remove(key);
     state.tab_closing_ghosts.push(ClosingTabGhost { label: tab_ghost_label(&removed), started_at: Instant::now() });
     if let OpenTab::File(editor) = &removed {
-        if let Some(sender) = state.lsp_sender.as_mut() {
-            send_did_close(sender, &editor.path);
-        }
+        lsp_close_document(state, &editor.path);
         if let Some(sender) = state.copilot_completion_sender.as_mut() {
             send_copilot_did_close(sender, &editor.path);
         }
