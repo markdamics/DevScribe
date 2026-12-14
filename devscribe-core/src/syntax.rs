@@ -4,6 +4,8 @@
 //! editor actually opens, and it avoids the extra bookkeeping of tracking
 //! `InputEdit`s alongside every `Document` mutation. True incremental
 //! reparsing is a well-scoped follow-up if profiling ever shows this matters.
+// Unused only in a build with every `lang-*` grammar feature turned off.
+#[allow(unused_imports)]
 use std::sync::OnceLock;
 
 use tree_sitter_highlight::{
@@ -148,6 +150,7 @@ pub struct Span {
 /// `configure`'s dot-part subset matching means e.g. a `type.builtin`
 /// capture still matches the `"type"` entry even though it's not listed
 /// verbatim, so this list stays short.
+#[allow(dead_code)] // only with every grammar feature off
 const HIGHLIGHT_NAMES: &[&str] = &[
     "attribute",
     "boolean",
@@ -203,6 +206,7 @@ const HIGHLIGHT_KINDS: &[HighlightKind] = &[
     HighlightKind::Attribute, // text.emphasis (italic)
 ];
 
+#[cfg(feature = "lang-rust")]
 fn rust_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -219,6 +223,7 @@ fn rust_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-json")]
 fn json_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -235,6 +240,7 @@ fn json_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-toml")]
 fn toml_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -251,6 +257,7 @@ fn toml_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-java")]
 fn java_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -267,6 +274,7 @@ fn java_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-python")]
 fn python_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -283,6 +291,7 @@ fn python_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-javascript")]
 fn javascript_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -306,6 +315,7 @@ fn javascript_config() -> &'static HighlightConfiguration {
 /// so the JS query has to be layered underneath or all of that goes
 /// uncolored. Mirrors how nvim-treesitter's own `typescript` query declares
 /// `; inherits: ecma`.
+#[cfg(feature = "lang-typescript")]
 fn ts_base_highlights_query() -> String {
     format!(
         "{}\n{}",
@@ -319,6 +329,7 @@ fn ts_base_highlights_query() -> String {
 /// purely grammar-level for them), so `.tsx` needs its own query on top of
 /// `ts_base_highlights_query` to get tag names and prop names colored
 /// instead of falling through to plain text.
+#[cfg(feature = "lang-typescript")]
 const JSX_HIGHLIGHTS_QUERY: &str = r#"
 (jsx_opening_element name: [(identifier) (member_expression)] @tag)
 (jsx_closing_element name: [(identifier) (member_expression)] @tag)
@@ -326,6 +337,7 @@ const JSX_HIGHLIGHTS_QUERY: &str = r#"
 (jsx_attribute (property_identifier) @attribute)
 "#;
 
+#[cfg(feature = "lang-typescript")]
 fn typescript_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -342,6 +354,7 @@ fn typescript_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-typescript")]
 fn tsx_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -359,6 +372,7 @@ fn tsx_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-cpp")]
 fn cpp_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -375,6 +389,7 @@ fn cpp_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-yaml")]
 fn yaml_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -391,6 +406,7 @@ fn yaml_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-xml")]
 fn xml_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -407,6 +423,7 @@ fn xml_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-ini")]
 fn ini_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -434,6 +451,7 @@ fn ini_config() -> &'static HighlightConfiguration {
 /// code, links) that the block grammar's own query pulls in via a language
 /// injection named `"markdown_inline"` — see the injection callback in
 /// `Highlighter::highlight` below, which is what actually resolves it.
+#[cfg(feature = "lang-markdown")]
 fn markdown_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -465,6 +483,7 @@ fn markdown_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-markdown")]
 fn markdown_inline_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -493,6 +512,7 @@ fn markdown_inline_config() -> &'static HighlightConfiguration {
 /// captures on the exact same node by keeping the *last* one in the query,
 /// so the blanket `(identifier) @variable` up top is overridden by the more
 /// specific patterns below it wherever they also match.
+#[cfg(feature = "lang-kotlin")]
 const KOTLIN_HIGHLIGHTS_QUERY: &str = r#"
 (identifier) @variable
 
@@ -544,6 +564,7 @@ const KOTLIN_HIGHLIGHTS_QUERY: &str = r#"
 ["." "," ";" ":" "::"] @punctuation.delimiter
 "#;
 
+#[cfg(feature = "lang-kotlin")]
 fn kotlin_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -560,6 +581,7 @@ fn kotlin_config() -> &'static HighlightConfiguration {
     })
 }
 
+#[cfg(feature = "lang-swift")]
 fn swift_config() -> &'static HighlightConfiguration {
     static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -582,24 +604,57 @@ fn swift_config() -> &'static HighlightConfiguration {
     })
 }
 
-fn config_for(language: Language) -> &'static HighlightConfiguration {
+/// `None` when `language`'s grammar was left out of this build (see the
+/// `lang-*` features in devscribe-core's Cargo.toml): the file then shows as
+/// plain text.
+fn config_for(language: Language) -> Option<&'static HighlightConfiguration> {
+    // With every feature on (the default) the trailing `_` arm can't match;
+    // with some off it is what covers the missing ones.
+    #[allow(unreachable_patterns)]
     match language {
-        Language::Rust => rust_config(),
-        Language::Json => json_config(),
-        Language::Toml => toml_config(),
-        Language::Java => java_config(),
-        Language::Python => python_config(),
-        Language::JavaScript => javascript_config(),
-        Language::TypeScript => typescript_config(),
-        Language::Tsx => tsx_config(),
-        Language::Cpp => cpp_config(),
-        Language::Yaml => yaml_config(),
-        Language::Xml => xml_config(),
-        Language::Ini => ini_config(),
-        Language::Markdown => markdown_config(),
-        Language::Kotlin => kotlin_config(),
-        Language::Swift => swift_config(),
+        #[cfg(feature = "lang-rust")]
+        Language::Rust => Some(rust_config()),
+        #[cfg(feature = "lang-json")]
+        Language::Json => Some(json_config()),
+        #[cfg(feature = "lang-toml")]
+        Language::Toml => Some(toml_config()),
+        #[cfg(feature = "lang-java")]
+        Language::Java => Some(java_config()),
+        #[cfg(feature = "lang-python")]
+        Language::Python => Some(python_config()),
+        #[cfg(feature = "lang-javascript")]
+        Language::JavaScript => Some(javascript_config()),
+        #[cfg(feature = "lang-typescript")]
+        Language::TypeScript => Some(typescript_config()),
+        #[cfg(feature = "lang-typescript")]
+        Language::Tsx => Some(tsx_config()),
+        #[cfg(feature = "lang-cpp")]
+        Language::Cpp => Some(cpp_config()),
+        #[cfg(feature = "lang-yaml")]
+        Language::Yaml => Some(yaml_config()),
+        #[cfg(feature = "lang-xml")]
+        Language::Xml => Some(xml_config()),
+        #[cfg(feature = "lang-ini")]
+        Language::Ini => Some(ini_config()),
+        #[cfg(feature = "lang-markdown")]
+        Language::Markdown => Some(markdown_config()),
+        #[cfg(feature = "lang-kotlin")]
+        Language::Kotlin => Some(kotlin_config()),
+        #[cfg(feature = "lang-swift")]
+        Language::Swift => Some(swift_config()),
+        _ => None,
     }
+}
+
+/// Resolves a language injection by name. Only Markdown uses one, to hand
+/// inline spans to its separate inline grammar.
+fn injection_config(name: &str) -> Option<&'static HighlightConfiguration> {
+    #[cfg(feature = "lang-markdown")]
+    if name == "markdown_inline" {
+        return Some(markdown_inline_config());
+    }
+    let _ = name;
+    None
 }
 
 /// Wraps a `tree-sitter-highlight` highlighter. Reused across calls (the
@@ -619,10 +674,10 @@ impl Highlighter {
     /// document-ordered spans. Returns an empty vec if the source has a
     /// parse/query error tree-sitter can't recover from.
     pub fn highlight(&mut self, language: Language, source: &str) -> Vec<Span> {
-        let config = config_for(language);
-        let Ok(events) = self.inner.highlight(config, source.as_bytes(), None, |name| {
-            (name == "markdown_inline").then(markdown_inline_config)
-        }) else {
+        let Some(config) = config_for(language) else {
+            return Vec::new();
+        };
+        let Ok(events) = self.inner.highlight(config, source.as_bytes(), None, |name| injection_config(name)) else {
             return Vec::new();
         };
 
@@ -675,6 +730,7 @@ impl Default for Highlighter {
     }
 }
 
-#[cfg(test)]
+// These tests check real highlighting/parsing, so they need every grammar.
+#[cfg(all(test, feature = "all-languages"))]
 #[path = "tests/syntax.rs"]
 mod tests;

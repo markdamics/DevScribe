@@ -3,24 +3,53 @@ name = "devscribe-core"
 version.workspace = true
 edition.workspace = true
 
+# Each statically linked grammar adds to the binary (together they are most of
+# its read-only data). All are on by default; a lean build can pick only what
+# it needs, e.g. `--no-default-features --features lang-systems`. A language
+# whose grammar is left out still opens, previews (Markdown, JSON tree),
+# toggles comments and talks to its language server; it just isn't
+# syntax-highlighted and has no outline/breadcrumbs.
+[features]
+default = ["all-languages"]
+all-languages = ["lang-web", "lang-systems", "lang-jvm", "lang-python", "lang-config", "lang-swift"]
+lang-web = ["lang-javascript", "lang-typescript", "lang-json"]
+lang-systems = ["lang-rust", "lang-cpp"]
+lang-jvm = ["lang-java", "lang-kotlin"]
+lang-config = ["lang-json", "lang-toml", "lang-yaml", "lang-xml", "lang-ini", "lang-markdown"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-cpp = ["dep:tree-sitter-cpp"]
+lang-java = ["dep:tree-sitter-java"]
+lang-kotlin = ["dep:tree-sitter-kotlin-ng"]
+lang-python = ["dep:tree-sitter-python"]
+lang-javascript = ["dep:tree-sitter-javascript"]
+# TypeScript's highlight/injection queries extend JavaScript's.
+lang-typescript = ["dep:tree-sitter-typescript", "dep:tree-sitter-javascript"]
+lang-swift = ["dep:tree-sitter-swift"]
+lang-json = ["dep:tree-sitter-json"]
+lang-toml = ["dep:tree-sitter-toml-ng"]
+lang-yaml = ["dep:tree-sitter-yaml"]
+lang-xml = ["dep:tree-sitter-xml"]
+lang-ini = ["dep:tree-sitter-ini"]
+lang-markdown = ["dep:tree-sitter-md"]
+
 [dependencies]
 ropey.workspace = true
 tree-sitter = "0.26.12"
 tree-sitter-highlight = "0.26.12"
-tree-sitter-json = "0.24.8"
-tree-sitter-rust = "0.24.2"
-tree-sitter-toml-ng = "0.7.0"
-tree-sitter-java = "0.23.5"
-tree-sitter-python = "0.25.0"
-tree-sitter-javascript = "0.25.0"
-tree-sitter-typescript = "0.23.2"
-tree-sitter-cpp = "0.23.4"
-tree-sitter-yaml = "0.7.2"
-tree-sitter-xml = "0.7.0"
-tree-sitter-ini = "1.4.0"
-tree-sitter-md = "0.5.3"
-tree-sitter-kotlin-ng = "1.1.0"
-tree-sitter-swift = "0.7.3"
+tree-sitter-json = { version = "0.24.8", optional = true }
+tree-sitter-rust = { version = "0.24.2", optional = true }
+tree-sitter-toml-ng = { version = "0.7.0", optional = true }
+tree-sitter-java = { version = "0.23.5", optional = true }
+tree-sitter-python = { version = "0.25.0", optional = true }
+tree-sitter-javascript = { version = "0.25.0", optional = true }
+tree-sitter-typescript = { version = "0.23.2", optional = true }
+tree-sitter-cpp = { version = "0.23.4", optional = true }
+tree-sitter-yaml = { version = "0.7.2", optional = true }
+tree-sitter-xml = { version = "0.7.0", optional = true }
+tree-sitter-ini = { version = "1.4.0", optional = true }
+tree-sitter-md = { version = "0.5.3", optional = true }
+tree-sitter-kotlin-ng = { version = "1.1.0", optional = true }
+tree-sitter-swift = { version = "0.7.3", optional = true }
 dirs = "5"
 async-lsp = "0.2.4"
 async-process = "2.5.0"

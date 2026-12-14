@@ -209,22 +209,25 @@ fn landmarks_for(language: Language) -> Option<&'static [Landmark]> {
 }
 
 fn ts_language(language: Language) -> Option<tree_sitter::Language> {
+    // Same shape as `syntax::config_for`: a grammar left out of the build
+    // (see the `lang-*` features) falls through to `None`, i.e. no outline.
+    #[allow(unreachable_patterns)]
     match language {
+        #[cfg(feature = "lang-rust")]
         Language::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+        #[cfg(feature = "lang-python")]
         Language::Python => Some(tree_sitter_python::LANGUAGE.into()),
+        #[cfg(feature = "lang-javascript")]
         Language::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
+        #[cfg(feature = "lang-typescript")]
         Language::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        #[cfg(feature = "lang-typescript")]
         Language::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        #[cfg(feature = "lang-java")]
         Language::Java => Some(tree_sitter_java::LANGUAGE.into()),
+        #[cfg(feature = "lang-cpp")]
         Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
-        Language::Json
-        | Language::Toml
-        | Language::Yaml
-        | Language::Xml
-        | Language::Ini
-        | Language::Markdown
-        | Language::Kotlin
-        | Language::Swift => None,
+        _ => None,
     }
 }
 
@@ -372,6 +375,7 @@ fn truncate_header(s: &str) -> String {
     }
 }
 
-#[cfg(test)]
+// These tests check real highlighting/parsing, so they need every grammar.
+#[cfg(all(test, feature = "all-languages"))]
 #[path = "tests/outline.rs"]
 mod tests;

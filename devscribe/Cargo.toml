@@ -3,8 +3,33 @@ name = "devscribe"
 version.workspace = true
 edition.workspace = true
 
+# Forwarded to devscribe-core; see its Cargo.toml for what each one covers.
+# `cargo build --release --no-default-features --features lang-systems,lang-config`
+# builds an editor that only highlights Rust, C/C++ and config files.
+[features]
+default = ["all-languages"]
+all-languages = ["devscribe-core/all-languages"]
+lang-web = ["devscribe-core/lang-web"]
+lang-systems = ["devscribe-core/lang-systems"]
+lang-jvm = ["devscribe-core/lang-jvm"]
+lang-config = ["devscribe-core/lang-config"]
+lang-rust = ["devscribe-core/lang-rust"]
+lang-cpp = ["devscribe-core/lang-cpp"]
+lang-java = ["devscribe-core/lang-java"]
+lang-kotlin = ["devscribe-core/lang-kotlin"]
+lang-python = ["devscribe-core/lang-python"]
+lang-javascript = ["devscribe-core/lang-javascript"]
+lang-typescript = ["devscribe-core/lang-typescript"]
+lang-swift = ["devscribe-core/lang-swift"]
+lang-json = ["devscribe-core/lang-json"]
+lang-toml = ["devscribe-core/lang-toml"]
+lang-yaml = ["devscribe-core/lang-yaml"]
+lang-xml = ["devscribe-core/lang-xml"]
+lang-ini = ["devscribe-core/lang-ini"]
+lang-markdown = ["devscribe-core/lang-markdown"]
+
 [dependencies]
-devscribe-core = { path = "../devscribe-core" }
+devscribe-core = { path = "../devscribe-core", default-features = false }
 dirs = "6.0.0"
 iced = { version = "0.14", features = ["canvas", "tokio", "markdown", "highlighter", "advanced", "image", "svg"] }
 # Only for `task::blocking` — runs project search on its own OS thread so a
