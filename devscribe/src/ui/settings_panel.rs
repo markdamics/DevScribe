@@ -708,7 +708,7 @@ fn explorer_content(state: &State, p: Palette) -> Element<'static, Message> {
             section_label("FILES", p),
             toggle_row(
                 "Show hidden files",
-                "Dotfiles and ignored paths in the tree",
+                "Gitignored files and build folders in the tree",
                 state.show_hidden_files,
                 Message::ToggleShowHiddenFiles,
                 p,
@@ -782,6 +782,27 @@ fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
                 p,
             ),
             toggle_row(
+                "Smooth scrolling",
+                "Animate mouse-wheel scrolling in the editor",
+                state.smooth_scrolling,
+                Message::ToggleSmoothScrolling,
+                p,
+            ),
+            toggle_row(
+                "Smooth caret",
+                "Glide the caret when arrow keys or clicks move it",
+                state.smooth_caret,
+                Message::ToggleSmoothCaret,
+                p,
+            ),
+            toggle_row(
+                "Semantic highlighting",
+                "Let the language server colour macros, traits and mutable variables",
+                state.semantic_highlighting,
+                Message::ToggleSemanticHighlighting,
+                p,
+            ),
+            toggle_row(
                 "Color previews",
                 "Paint #rrggbb and rgb() literals in the color they name",
                 state.color_previews,
@@ -840,6 +861,13 @@ fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
                 "Write buffers when the window is backgrounded",
                 state.save_on_focus_loss,
                 Message::ToggleSaveOnFocusLoss,
+                p
+            ),
+            toggle_row(
+                "Format on save",
+                "Run the language server's formatter on Ctrl+S",
+                state.format_on_save,
+                Message::ToggleFormatOnSave,
                 p
             ),
             autosave_row(state, p),

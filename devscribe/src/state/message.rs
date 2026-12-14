@@ -291,6 +291,50 @@ pub enum Message {
     /// The command palette's "Remove Unused Imports" quick-fix (roadmap
     /// item 14) — see `EditorState::remove_unused_imports`.
     RemoveUnusedImports,
+    /// `Shift+Alt+F`, the palette's or the context menu's "Format
+    /// Document" — `textDocument/formatting` on the active file. See
+    /// `request_format`.
+    FormatDocument,
+    /// `FORMAT_ON_SAVE_TIMEOUT` passed since a format-on-save request for
+    /// `path` (made when its buffer was at `edit_seq`) — see
+    /// `format_save_timed_out`.
+    FormatSaveTimeout { path: PathBuf, edit_seq: u64 },
+    ToggleFormatOnSave,
+    ToggleSemanticHighlighting,
+    ToggleSmoothScrolling,
+    /// `Alt+F12` or the context menu's "Peek Definition": the definition
+    /// at `line`/`col` of the active file, in an editor inline under that
+    /// line. See `open_peek`.
+    PeekDefinition { line: usize, col: usize },
+    /// Escape or the peek's close button.
+    ClosePeek,
+    /// The peek's "Open" button — see `open_peeked_definition`.
+    OpenPeekedDefinition,
+    ToggleSmoothCaret,
+    /// A mouse-wheel notch over `pane`'s editor, as pixels to scroll, with
+    /// smooth scrolling on (the canvas takes the wheel from the scrollable
+    /// then). See `begin_wheel_scroll`.
+    EditorWheel { pane: Pane, dx: f32, dy: f32 },
+    /// A display frame while a smooth scroll is in progress — see
+    /// `advance_scroll_animations`.
+    ScrollFrame(Instant),
+    /// A click on a fold chevron in the gutter, or on the `⋯` after a
+    /// folded line: folds or unfolds the range starting on `line`.
+    ToggleFold { line: usize, pane: Pane },
+    /// `Ctrl+Shift+[`: fold the innermost range around the caret.
+    FoldAtCursor { pane: Pane },
+    /// `Ctrl+Shift+]`: unfold the fold on the caret's line.
+    UnfoldAtCursor { pane: Pane },
+    /// The command palette's "Fold All" / "Unfold All", on the active file.
+    FoldAll,
+    UnfoldAll,
+    /// `Ctrl+.`, the gutter lightbulb, or the context menu's "Quick Fix…":
+    /// asks the server for code actions at `line`/`col` of the active file
+    /// (or for the selection, if there is one). See `request_code_actions`.
+    ShowCodeActions { line: usize, col: usize },
+    /// Runs the code action at this index of `State::code_actions`' list
+    /// (Enter, or a click on its row).
+    RunCodeAction(usize),
     EditorMove { dir: Direction, extend: bool, pane: Pane },
     /// A left-button press or drag-move over the canvas — also the plain
     /// (non-double/triple) click path. `extend: true` both for shift-click
@@ -372,6 +416,9 @@ pub enum Message {
     /// Every `LSP_IDLE_CHECK` while a background server is running: stops
     /// servers idle for `LSP_IDLE_TIMEOUT`. See `prune_idle_lsp_servers`.
     LspIdleTick,
+    /// A background `HighlightJob` finished. Dropped if the buffer changed
+    /// while it ran; see `EditorState::apply_highlights`.
+    HighlightsReady(Box<HighlightResult>),
     CopilotCompletion(CopilotCompletionEvent),
     /// `Tab` while a ghost-text suggestion is showing — checked before both
     /// the LSP completion-popup intercept and a real indent, in

@@ -231,6 +231,69 @@ fn ts_language(language: Language) -> Option<tree_sitter::Language> {
     }
 }
 
+/// A parser for one buffer that reuses its previous tree, so a settle after
+/// a small edit re-parses only what the edit touched instead of the whole
+/// file, reading straight from the rope rather than a `String` copy.
+///
+/// The caller keeps the `Tree` and must report every edit to it with
+/// `Tree::edit` (see `input_edit`) before the next `reparse`; a buffer
+/// replaced wholesale (undo, line-ending conversion) passes `None` instead.
+pub struct IncrementalParser {
+    parser: Parser,
+}
+
+impl IncrementalParser {
+    /// `None` for a language with no grammar wired here.
+    pub fn new(language: Language) -> Option<Self> {
+        let ts_lang = ts_language(language)?;
+        let mut parser = Parser::new();
+        parser.set_language(&ts_lang).ok()?;
+        Some(Self { parser })
+    }
+
+    /// Parses `rope`, reusing the unchanged parts of `old` (already edited
+    /// to match `rope`) when given.
+    pub fn reparse(&mut self, rope: &Rope, old: Option<&Tree>) -> Option<Tree> {
+        let len = rope.len_bytes();
+        let mut read = |byte: usize, _: tree_sitter::Point| -> &[u8] {
+            if byte >= len {
+                return &[];
+            }
+            let (chunk, chunk_start, _, _) = rope.chunk_at_byte(byte);
+            &chunk.as_bytes()[byte - chunk_start..]
+        };
+        self.parser.parse_with_options(&mut read, old, None)
+    }
+}
+
+/// tree-sitter's (row, byte column) for `byte` in `rope`.
+fn point_at(rope: &Rope, byte: usize) -> tree_sitter::Point {
+    let row = rope.byte_to_line(byte);
+    tree_sitter::Point { row, column: byte - rope.line_to_byte(row) }
+}
+
+/// Describes replacing the `removed` bytes at byte `at` of `before` (the
+/// buffer *before* the edit) with `inserted`, for `Tree::edit`.
+pub fn input_edit(before: &Rope, at: usize, removed: usize, inserted: &str) -> tree_sitter::InputEdit {
+    let start_position = point_at(before, at);
+    let old_end_position = point_at(before, at + removed);
+    let new_end_position = match inserted.rfind('\n') {
+        Some(last) => tree_sitter::Point {
+            row: start_position.row + inserted.matches('\n').count(),
+            column: inserted.len() - last - 1,
+        },
+        None => tree_sitter::Point { row: start_position.row, column: start_position.column + inserted.len() },
+    };
+    tree_sitter::InputEdit {
+        start_byte: at,
+        old_end_byte: at + removed,
+        new_end_byte: at + inserted.len(),
+        start_position,
+        old_end_position,
+        new_end_position,
+    }
+}
+
 /// Parses `source` (the current buffer contents) for `language`. `None` for
 /// a language with no grammar wired here, or a source tree-sitter can't
 /// recover from at all. Call only at settle time — see the module doc.
@@ -379,3 +442,139 @@ fn truncate_header(s: &str) -> String {
 #[cfg(all(test, feature = "all-languages"))]
 #[path = "tests/outline.rs"]
 mod tests;
+
+/// Foldable line ranges, from the syntax tree: every node spanning more
+/// than one line (a function, an `impl`, a block, an object, a multi-line
+/// string or comment) gives a range `(start_line, end_line)`, inclusive,
+/// where folding hides `start_line + 1..=end_line`. A node whose last line
+/// holds nothing but its closing bracket stops a line short, so `}` stays
+/// visible under the folded header (`fn main() { ⋯` / `}`). Where several
+/// nodes start on the same line, the longest wins. Sorted by start line.
+///
+/// Only nodes spanning several lines are descended into, so this visits a
+/// small fraction of the tree.
+pub fn fold_ranges(tree: &Tree, rope: &Rope) -> Vec<(usize, usize)> {
+    let mut ends: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    // Ranges from a header's own body (see below), which win over `ends`.
+    let mut body_ends: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let root_id = tree.root_node().id();
+    let mut cursor = tree.walk();
+    'walk: loop {
+        let node = cursor.node();
+        let (start, end) = (node.start_position(), node.end_position());
+        if end.row > start.row && node.id() != root_id {
+            match body_header_row(&node) {
+                // A Python-style body (`block`) on the lines below its
+                // header (`def`, `if`, `else:`): the fold belongs to the
+                // header's line and ends with the body, so an `if`'s fold
+                // stops before its `else`.
+                Some(header) => {
+                    if let Some(last) = fold_end_line(rope, header, end.row, end.column) {
+                        body_ends.insert(header, last);
+                    }
+                }
+                None => {
+                    if let Some(last) = fold_end_line(rope, start.row, end.row, end.column) {
+                        let entry = ends.entry(start.row).or_insert(last);
+                        *entry = (*entry).max(last);
+                    }
+                }
+            }
+        }
+        if end.row > start.row && cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                continue 'walk;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    ends.extend(body_ends);
+    ends.into_iter().collect()
+}
+
+/// For a `block` that starts below its parent's first line — Python's
+/// indented bodies — the parent's first line, which owns it.
+fn body_header_row(node: &Node) -> Option<usize> {
+    if node.kind() != "block" {
+        return None;
+    }
+    let parent = node.parent()?;
+    let header = parent.start_position().row;
+    (header < node.start_position().row).then_some(header)
+}
+
+/// The last line a node from `start_row` to (`end_row`, `end_column`)
+/// should hide, or `None` if that leaves nothing to fold.
+fn fold_end_line(rope: &Rope, start_row: usize, end_row: usize, end_column: usize) -> Option<usize> {
+    let last = if end_column == 0 {
+        // The node ends with the newline before `end_row`.
+        end_row - 1
+    } else if end_row < rope.len_lines() && only_closing_brackets(rope, end_row, end_column) {
+        end_row - 1
+    } else {
+        end_row
+    };
+    (last > start_row).then_some(last)
+}
+
+/// Whether line `row`, up to byte `end_column`, is just closing brackets
+/// (and the punctuation that follows them, like `});`).
+fn only_closing_brackets(rope: &Rope, row: usize, end_column: usize) -> bool {
+    let line = rope.line(row);
+    let end = end_column.min(line.len_bytes());
+    let text = line.byte_slice(..end).to_string();
+    let text = text.trim();
+    !text.is_empty() && text.chars().all(|c| matches!(c, '}' | ')' | ']' | '>' | ';' | ',' | ' '))
+}
+
+/// Foldable ranges from indentation alone, for files without a syntax
+/// tree: a line followed by more-indented lines folds them, up to the last
+/// non-blank one. Blank lines inside a block don't end it. Same shape as
+/// `fold_ranges`.
+pub fn indent_fold_ranges(rope: &Rope) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    // (indent, line) of every line whose block is still open.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut last_non_blank = 0usize;
+    for (row, line) in rope.lines().enumerate() {
+        let mut indent = 0usize;
+        let mut blank = true;
+        for ch in line.chars() {
+            match ch {
+                ' ' => indent += 1,
+                '\t' => indent += 4,
+                '\n' | '\r' => break,
+                _ => {
+                    blank = false;
+                    break;
+                }
+            }
+        }
+        if blank {
+            continue;
+        }
+        while let Some(&(open_indent, open_row)) = open.last() {
+            if open_indent < indent {
+                break;
+            }
+            open.pop();
+            if last_non_blank > open_row {
+                ranges.push((open_row, last_non_blank));
+            }
+        }
+        open.push((indent, row));
+        last_non_blank = row;
+    }
+    for (_, open_row) in open {
+        if last_non_blank > open_row {
+            ranges.push((open_row, last_non_blank));
+        }
+    }
+    ranges.sort_unstable();
+    ranges
+}

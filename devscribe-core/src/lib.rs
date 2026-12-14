@@ -8,6 +8,7 @@ pub mod git;
 pub mod git_cli;
 pub mod lsp;
 pub mod outline;
+pub mod project_walk;
 pub mod search;
 pub mod syntax;
 pub mod theme;

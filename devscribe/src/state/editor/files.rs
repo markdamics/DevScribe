@@ -37,6 +37,20 @@ pub fn save_current_file(state: &mut State) -> iced::Task<Message> {
     if editor.document.path().is_none() {
         return save_file_as(state, path);
     }
+    if state.format_on_save
+        && let Some(task) = request_format(state, &path, true)
+    {
+        return task;
+    }
+    save_file_now(state, &path);
+    iced::Task::none()
+}
+
+/// Writes the open buffer for `path` to disk, with a toast either way.
+pub fn save_file_now(state: &mut State, path: &Path) {
+    let Some(editor) = find_editor_mut(state, path) else {
+        return;
+    };
     let name = editor
         .path
         .file_name()
@@ -49,7 +63,100 @@ pub fn save_current_file(state: &mut State) -> iced::Task<Message> {
         }
         Err(err) => push_toast(state, ToastKind::Error, format!("Couldn't save {name}: {err}")),
     }
-    iced::Task::none()
+}
+
+/// Asks the language server to format `path` ("Format Document", or
+/// format on save when `save_after`). `None` if no server is ready for the
+/// file, so the caller can fall back (save straight away, or say why
+/// nothing happened). With `save_after`, the returned task fires
+/// `Message::FormatSaveTimeout` after `FORMAT_ON_SAVE_TIMEOUT`, so the file
+/// is still saved if the server never answers.
+pub fn request_format(state: &mut State, path: &Path, save_after: bool) -> Option<iced::Task<Message>> {
+    if !lsp_ready_for(state, path) {
+        return None;
+    }
+    // The server must format the text on screen, not what it last heard.
+    flush_pending_edits(state);
+    let uri = lsp_uri(path)?;
+    let tab_size = u32::from(state.tab_size.max(1));
+    let editor = find_editor(state, path)?;
+    let edit_seq = editor.edit_seq();
+    let insert_spaces = !indents_with_tabs(&editor.document);
+    lsp_sender_for(state, path)?
+        .try_send(LspCommand::Formatting { uri, tab_size, insert_spaces })
+        .ok()?;
+    find_editor_mut(state, path)?.format_request = Some(FormatRequest { edit_seq, save_after });
+    if !save_after {
+        return Some(iced::Task::none());
+    }
+    let path = path.to_path_buf();
+    Some(
+        iced_runtime::task::blocking(move |mut sender| {
+            std::thread::sleep(FORMAT_ON_SAVE_TIMEOUT);
+            let _ = sender.try_send(());
+        })
+        .map(move |()| Message::FormatSaveTimeout { path: path.clone(), edit_seq }),
+    )
+}
+
+/// Applies a `LspEvent::Formatted` reply to the buffer that asked for it,
+/// then saves it if this was a format-on-save.
+pub fn apply_formatting(state: &mut State, path: &Path, edits: Option<Vec<lsp::TextEdit>>) {
+    let Some(editor) = find_editor_mut(state, path) else {
+        return;
+    };
+    let Some(request) = editor.format_request.take() else {
+        return;
+    };
+    // Edits are positions in the text the request was made for; anything
+    // typed since would make them land in the wrong places.
+    let current = request.edit_seq == editor.edit_seq();
+    let changed = match &edits {
+        Some(edits) if current && !edits.is_empty() => editor.apply_text_edits(edits),
+        _ => false,
+    };
+    if changed {
+        mark_edited(state, path);
+    }
+    if request.save_after {
+        flush_pending_edits(state);
+        save_file_now(state, path);
+    } else if !current {
+        push_toast(state, ToastKind::Warning, "File changed while formatting \u{2014} try again");
+    } else if edits.is_none() {
+        push_toast(state, ToastKind::Warning, "The language server can't format this file");
+    } else if !changed {
+        push_toast(state, ToastKind::Success, "Already formatted");
+    }
+}
+
+/// `FORMAT_ON_SAVE_TIMEOUT` ran out: save the file as it is, unless the
+/// reply already arrived (and saved it) or a newer request replaced it.
+pub fn format_save_timed_out(state: &mut State, path: &Path, edit_seq: u64) {
+    let Some(editor) = find_editor_mut(state, path) else {
+        return;
+    };
+    if editor.format_request != Some(FormatRequest { edit_seq, save_after: true }) {
+        return;
+    }
+    editor.format_request = None;
+    push_toast(state, ToastKind::Warning, "Formatter didn't answer \u{2014} saved without formatting");
+    save_file_now(state, path);
+}
+
+/// Whether the file is indented with tabs rather than spaces, judged from
+/// its first few hundred indented lines — the formatter is asked to keep
+/// whichever the file already uses.
+fn indents_with_tabs(document: &Document) -> bool {
+    let (mut tabs, mut spaces) = (0usize, 0usize);
+    for line in 0..document.line_count().min(400) {
+        match document.text().line(line).chars().next() {
+            Some('\t') => tabs += 1,
+            Some(' ') => spaces += 1,
+            _ => {}
+        }
+    }
+    tabs > spaces
 }
 
 /// Triggers the native "Save As" dialog for the tab currently keyed by

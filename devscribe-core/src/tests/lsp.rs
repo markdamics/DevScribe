@@ -81,3 +81,80 @@ fn initialization_options_only_set_for_low_memory_rust() {
     assert_eq!(opts["lru"]["capacity"], 64);
     assert!(opts.get("checkOnSave").is_none(), "on-save diagnostics stay on");
 }
+
+#[test]
+fn workspace_edits_in_document_changes_are_flattened_too() {
+    use async_lsp::lsp_types::{
+        AnnotatedTextEdit, CreateFile, DocumentChangeOperation, DocumentChanges, OptionalVersionedTextDocumentIdentifier,
+        ResourceOp, TextDocumentEdit, WorkspaceEdit,
+    };
+    let a = Url::parse("file:///p/a.rs").unwrap();
+    let b = Url::parse("file:///p/b.rs").unwrap();
+    let edit = |text: &str| TextEdit { range: Range::default(), new_text: text.into() };
+    let workspace_edit = WorkspaceEdit {
+        changes: None,
+        document_changes: Some(DocumentChanges::Operations(vec![
+            DocumentChangeOperation::Op(ResourceOp::Create(CreateFile { uri: b.clone(), options: None, annotation_id: None })),
+            DocumentChangeOperation::Edit(TextDocumentEdit {
+                text_document: OptionalVersionedTextDocumentIdentifier { uri: a.clone(), version: Some(3) },
+                edits: vec![
+                    OneOf::Left(edit("one")),
+                    OneOf::Right(AnnotatedTextEdit { text_edit: edit("two"), annotation_id: "x".into() }),
+                ],
+            }),
+        ])),
+        change_annotations: None,
+    };
+
+    let changes = workspace_edit_to_changes(workspace_edit);
+
+    assert_eq!(changes.len(), 1, "file creation is skipped");
+    assert_eq!(changes[0].0, a);
+    assert_eq!(changes[0].1.iter().map(|e| e.new_text.as_str()).collect::<Vec<_>>(), vec!["one", "two"]);
+}
+
+#[test]
+fn semantic_tokens_decode_from_relative_positions() {
+    use async_lsp::lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensLegend};
+    let legend = SemanticTokensLegend {
+        token_types: vec![SemanticTokenType::FUNCTION, SemanticTokenType::VARIABLE, SemanticTokenType::OPERATOR, SemanticTokenType::new("trait")],
+        token_modifiers: vec![SemanticTokenModifier::DECLARATION, SemanticTokenModifier::new("mutable")],
+    };
+    let token = |delta_line, delta_start, length, token_type, token_modifiers_bitset| SemanticToken {
+        delta_line,
+        delta_start,
+        length,
+        token_type,
+        token_modifiers_bitset,
+    };
+    let data = [
+        token(0, 3, 4, 0, 0b01), // line 0, col 3: function
+        token(0, 6, 1, 2, 0),    // line 0, col 9: operator — dropped
+        token(2, 8, 1, 1, 0b10), // line 2, col 8: mutable variable
+        token(0, 4, 5, 3, 0),    // line 2, col 12: trait
+        token(0, 9, 1, 7, 0),    // unknown type index — skipped
+    ];
+
+    let tokens = decode_semantic_tokens(&data, &legend);
+
+    let entry = |line, start, length, kind, mutable| SemanticTokenEntry { line, start, length, kind, mutable };
+    assert_eq!(
+        tokens,
+        vec![
+            entry(0, 3, 4, Some(HighlightKind::Function), false),
+            entry(2, 8, 1, Some(HighlightKind::Default), true),
+            entry(2, 12, 5, Some(HighlightKind::Type), false),
+        ]
+    );
+}
+
+#[test]
+fn semantic_token_kinds() {
+    assert_eq!(semantic_token_kind("macro", &[]), Some(HighlightKind::Macro));
+    assert_eq!(semantic_token_kind("trait", &[]), Some(HighlightKind::Type));
+    assert_eq!(semantic_token_kind("variable", &["constant"]), Some(HighlightKind::Constant));
+    assert_eq!(semantic_token_kind("property", &["static", "readonly"]), Some(HighlightKind::Constant));
+    assert_eq!(semantic_token_kind("variable", &["readonly"]), Some(HighlightKind::Default));
+    assert_eq!(semantic_token_kind("operator", &[]), None);
+    assert_eq!(semantic_token_kind("unresolvedReference", &[]), None);
+}

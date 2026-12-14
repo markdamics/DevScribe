@@ -21,6 +21,8 @@ use futures::{SinkExt, StreamExt};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::project_walk::IgnoreMatcher;
+
 /// Directories never worth watching (or walking — see `devscribe`'s
 /// `fs_tree::SKIP_DIRS`, which mirrors this list for the sidebar walk).
 pub const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".idea", ".vscode", ".claude"];
@@ -70,6 +72,11 @@ pub async fn run(root: PathBuf, mut output: mpsc::Sender<Vec<WatchEvent>>) {
         // Keeping `watcher` alive for this thread's lifetime is the point —
         // dropping it unregisters the underlying inotify watches.
         let _watcher = watcher;
+        // Events for paths git ignores (build output, caches, virtualenvs)
+        // are dropped, so a build doesn't refresh the tree and git status
+        // over and over. Built here, off the UI thread: it reads every
+        // ignore file in the project.
+        let mut ignore = IgnoreMatcher::new(&root);
         let mut pending: Vec<WatchEvent> = Vec::new();
         loop {
             let recv = if pending.is_empty() {
@@ -97,7 +104,11 @@ pub async fn run(root: PathBuf, mut output: mpsc::Sender<Vec<WatchEvent>>) {
                     );
                     if is_relevant {
                         for path in event.paths {
-                            if is_ignored(&path) {
+                            if IgnoreMatcher::is_ignore_file(&path) {
+                                // The rules changed; the event itself still
+                                // goes through so the tree re-walks with them.
+                                ignore = IgnoreMatcher::new(&root);
+                            } else if is_ignored(&path) || ignore.is_ignored(&path, path.is_dir()) {
                                 continue;
                             }
                             pending.push(match event.kind {

@@ -233,6 +233,10 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     if state.window_focused {
         subs.push(iced::time::every(Duration::from_millis(530)).map(|_| Message::CaretTick));
     }
+    // Every display frame, but only while a smooth wheel scroll is gliding.
+    if scroll_animating(state) {
+        subs.push(iced::window::frames().map(Message::ScrollFrame));
+    }
     // Same idea: only prune while there's a toast or flash to expire.
     if !state.toasts.is_empty() || state.flash.is_some() {
         subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PruneToasts));

@@ -234,9 +234,13 @@ pub fn empty_project_snapshot() -> ProjectSnapshot {
     ProjectSnapshot { tree: Vec::new(), collapsed_dirs: HashSet::new(), changed_files: Vec::new(), ahead_behind: None }
 }
 
-/// Everything `Default::default()` needs to seed a startup `State`: whether
-/// the welcome screen should show, and (if not) the project it auto-reopened.
+/// Everything `Default::default()` needs to seed a startup `State`: the
+/// recent-projects list, and which project (if any) to reopen. `State` always
+/// starts on the welcome screen; `reopen` is loaded in the background by
+/// `boot` (`start_loading_project`), so the first frame never waits on a
+/// project walk or git status scan.
 pub struct Startup {
+    pub reopen: Option<PathBuf>,
     pub welcome_open: bool,
     pub root: PathBuf,
     pub snapshot: ProjectSnapshot,
@@ -245,29 +249,30 @@ pub struct Startup {
     pub welcome_rows: Vec<WelcomeRow>,
 }
 
-/// Loads the real persisted recent-projects list and auto-reopens the most
-/// recently used one that still exists on disk (VSCode-style) — skipping
-/// any stale entries for projects since moved or deleted, rather than just
-/// failing on the very first one. First run (nothing recorded yet) or
-/// every recorded path having vanished both fall through to the welcome
-/// screen, same as explicitly closing a project.
+/// Loads the real persisted recent-projects list and picks the most recently
+/// used project that still exists on disk to auto-reopen (VSCode-style),
+/// skipping stale entries for projects since moved or deleted. First run
+/// (nothing recorded yet) or every recorded path having vanished both leave
+/// `reopen` empty: the welcome screen, same as explicitly closing a project.
+///
+/// Nothing here walks the project: that used to happen right here, before
+/// the first frame, so a big project meant a blank window for seconds.
 #[cfg(not(test))]
-pub fn startup(show_hidden: bool) -> Startup {
-    let mut recent_projects = recent_projects::load();
+pub fn startup(_show_hidden: bool) -> Startup {
+    let recent_projects = recent_projects::load();
     let reopen = recent_projects.iter().find(|p| p.path.is_dir()).map(|p| p.path.clone());
-
-    match reopen {
-        Some(root) => {
-            recent_projects::touch(&mut recent_projects, root.clone());
-            let snapshot = snapshot_project(&root, show_hidden);
-            let repo = Repo::open(&root);
-            let welcome_rows = compute_welcome_rows(&recent_projects);
-            Startup { welcome_open: false, root, snapshot, repo, recent_projects, welcome_rows }
-        }
-        None => {
-            let welcome_rows = compute_welcome_rows(&recent_projects);
-            Startup { welcome_open: true, root: PathBuf::new(), snapshot: empty_project_snapshot(), repo: None, recent_projects, welcome_rows }
-        }
+    // Each welcome row opens a repo and scans its status. When a project is
+    // about to be reopened the welcome screen is only shown behind the
+    // loading overlay, and `apply_loaded_project` recomputes the rows anyway.
+    let welcome_rows = if reopen.is_none() { compute_welcome_rows(&recent_projects) } else { Vec::new() };
+    Startup {
+        reopen,
+        welcome_open: true,
+        root: PathBuf::new(),
+        snapshot: empty_project_snapshot(),
+        repo: None,
+        recent_projects,
+        welcome_rows,
     }
 }
 
@@ -284,6 +289,7 @@ pub fn startup(show_hidden: bool) -> Startup {
 #[cfg(test)]
 pub fn startup(_show_hidden: bool) -> Startup {
     Startup {
+        reopen: None,
         welcome_open: true,
         root: PathBuf::new(),
         snapshot: empty_project_snapshot(),
@@ -618,41 +624,70 @@ pub const MAX_SEARCH_FILES_SCANNED: usize = 3_000;
 /// run on a background thread (see `start_search`) — takes owned inputs
 /// and returns an owned outcome instead of borrowing app state, since
 /// nothing here can hold a reference across a thread boundary.
+///
+/// Files are read and scanned on one thread per core. Each thread takes the
+/// next unclaimed file in order, so the files examined are always a prefix
+/// of `files`; once that prefix holds `MAX_SEARCH_RESULTS` hits, no new
+/// files are started. The hits are then put back in file order and cut to
+/// `MAX_SEARCH_RESULTS`, which gives exactly what a one-file-at-a-time scan
+/// would have.
 pub fn run_search(files: &[PathBuf], query: &str) -> SearchOutcome {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let query_len_chars = query.chars().count();
     let started = Instant::now();
-    let mut results = Vec::new();
+    let files = &files[..files.len().min(MAX_SEARCH_FILES_SCANNED)];
 
-    for path in files.iter().take(MAX_SEARCH_FILES_SCANNED) {
-        let remaining = MAX_SEARCH_RESULTS - results.len();
-        if remaining == 0 {
-            break;
-        }
+    let next = AtomicUsize::new(0);
+    let found = AtomicUsize::new(0);
+    // (file index, that file's hits)
+    let per_file: Mutex<Vec<(usize, Vec<SearchHit>)>> = Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(files.len().max(1));
 
-        let is_small_enough =
-            std::fs::metadata(path).map(|meta| meta.len() <= MAX_SEARCH_FILE_BYTES).unwrap_or(false);
-        if !is_small_enough {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        // Bounded by `remaining`, not just `MAX_SEARCH_RESULTS` overall — a
-        // single file can't out-allocate the rest of the search budget
-        // combined. See `search_text`'s own doc for why this matters: every
-        // hit clones its whole line, so an uncapped scan of one large file
-        // with many matches on long lines is an unbounded-memory risk, not
-        // just a slow one.
-        let hits = search::search_text(&content, query, remaining);
-
-        for hit in hits {
-            results.push(SearchResult {
-                path: path.clone(),
-                hit,
-                query_len_chars,
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    if found.load(Ordering::Relaxed) >= MAX_SEARCH_RESULTS {
+                        return;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = files.get(index) else {
+                        return;
+                    };
+                    let is_small_enough =
+                        std::fs::metadata(path).map(|meta| meta.len() <= MAX_SEARCH_FILE_BYTES).unwrap_or(false);
+                    if !is_small_enough {
+                        continue;
+                    }
+                    let Ok(content) = std::fs::read_to_string(path) else {
+                        continue;
+                    };
+                    // Capped per file too: every hit clones its whole line,
+                    // so an uncapped scan of one large file with many matches
+                    // on long lines is an unbounded-memory risk, not just a
+                    // slow one (see `search_text`).
+                    let hits = search::search_text(&content, query, MAX_SEARCH_RESULTS);
+                    if !hits.is_empty() {
+                        found.fetch_add(hits.len(), Ordering::Relaxed);
+                        per_file.lock().unwrap_or_else(|e| e.into_inner()).push((index, hits));
+                    }
+                }
             });
         }
-    }
+    });
+
+    let mut per_file = per_file.into_inner().unwrap_or_else(|e| e.into_inner());
+    per_file.sort_by_key(|(index, _)| *index);
+    let results = per_file
+        .into_iter()
+        .flat_map(|(index, hits)| {
+            let path = &files[index];
+            hits.into_iter().map(move |hit| SearchResult { path: path.clone(), hit, query_len_chars })
+        })
+        .take(MAX_SEARCH_RESULTS)
+        .collect();
 
     SearchOutcome { query: query.to_string(), results, elapsed: started.elapsed() }
 }

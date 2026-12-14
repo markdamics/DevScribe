@@ -67,6 +67,14 @@ pub struct Settings {
     pub show_hidden_files: bool,
     pub problem_lens_enabled: bool,
     pub save_on_focus_loss: bool,
+    /// Glide the caret to where arrow keys and clicks move it (typing still moves it instantly).
+    pub smooth_caret: bool,
+    /// Animate mouse-wheel scrolling in the editor instead of jumping a notch at a time (touchpads scroll smoothly either way).
+    pub smooth_scrolling: bool,
+    /// Colour identifiers by what the language server says they are (semantic tokens) on top of tree-sitter's syntax colours.
+    pub semantic_highlighting: bool,
+    /// Run the language server's formatter before each explicit save (`Ctrl+S`). Off by default: it rewrites the file.
+    pub format_on_save: bool,
     /// `0` disables the timer entirely (the default); otherwise the number
     /// of seconds between auto-saves of every dirty open file — see
     /// `State::autosave_interval_secs`'s own doc comment.
@@ -122,6 +130,10 @@ impl Default for Settings {
             show_hidden_files: false,
             problem_lens_enabled: true,
             save_on_focus_loss: false,
+            smooth_caret: true,
+            smooth_scrolling: true,
+            semantic_highlighting: true,
+            format_on_save: false,
             autosave_interval_secs: 0,
             lsp_enabled: true,
             rust_analyzer_low_memory: false,
@@ -199,6 +211,14 @@ struct SettingsFile {
     problem_lens_enabled: bool,
     #[serde(default)]
     save_on_focus_loss: bool,
+    #[serde(default = "default_true")]
+    smooth_caret: bool,
+    #[serde(default = "default_true")]
+    smooth_scrolling: bool,
+    #[serde(default = "default_true")]
+    semantic_highlighting: bool,
+    #[serde(default)]
+    format_on_save: bool,
     #[serde(default)]
     autosave_interval_secs: u32,
     #[serde(default = "default_true")]
@@ -360,6 +380,10 @@ fn load_from(path: &Path) -> Option<Settings> {
         show_hidden_files: file.show_hidden_files,
         problem_lens_enabled: file.problem_lens_enabled,
         save_on_focus_loss: file.save_on_focus_loss,
+        smooth_caret: file.smooth_caret,
+        smooth_scrolling: file.smooth_scrolling,
+        semantic_highlighting: file.semantic_highlighting,
+        format_on_save: file.format_on_save,
         autosave_interval_secs: file.autosave_interval_secs,
         lsp_enabled: file.lsp_enabled,
         rust_analyzer_low_memory: file.rust_analyzer_low_memory,
@@ -423,6 +447,10 @@ fn save_to(path: &Path, settings: &Settings) {
         show_hidden_files: settings.show_hidden_files,
         problem_lens_enabled: settings.problem_lens_enabled,
         save_on_focus_loss: settings.save_on_focus_loss,
+        smooth_caret: settings.smooth_caret,
+        smooth_scrolling: settings.smooth_scrolling,
+        semantic_highlighting: settings.semantic_highlighting,
+        format_on_save: settings.format_on_save,
         autosave_interval_secs: settings.autosave_interval_secs,
         lsp_enabled: settings.lsp_enabled,
         rust_analyzer_low_memory: settings.rust_analyzer_low_memory,

@@ -5473,3 +5473,712 @@ fn leaving_a_project_closes_its_documents_but_keeps_the_servers() {
     }
     assert!(closed);
 }
+
+#[test]
+fn parallel_search_returns_the_same_first_hits_in_file_order_as_a_serial_scan() {
+    let files = TempFiles::new("parallel-search-order");
+    // 40 files with 10 hits each: 400 hits, past MAX_SEARCH_RESULTS (200),
+    // so the cut-off has to land on exactly the first 20 files.
+    let mut paths = Vec::new();
+    for i in 0..40 {
+        let path = files.dir.join(format!("f{i:02}.txt"));
+        std::fs::write(&path, "needle\n".repeat(10)).unwrap();
+        paths.push(path);
+    }
+
+    let outcome = run_search(&paths, "needle");
+
+    assert_eq!(outcome.results.len(), MAX_SEARCH_RESULTS);
+    let mut expected = Vec::new();
+    for path in &paths[..MAX_SEARCH_RESULTS / 10] {
+        for line in 0..10 {
+            expected.push((path.clone(), line));
+        }
+    }
+    let got: Vec<(PathBuf, usize)> = outcome.results.iter().map(|r| (r.path.clone(), r.hit.line)).collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn deferred_reparse_hands_highlighting_to_a_job_and_applies_only_a_current_result() {
+    let mut editor = EditorState::new(Document::from_str("fn a() {}\n"), PathBuf::from("a.rs"));
+    editor.cursor = CursorPos { line: 1, col: 0 };
+    editor.insert_text("fn b() { let x = (1); }\n");
+    let before = editor.highlights.clone();
+
+    let job = editor.reparse_deferred().expect("a highlighted language queues a job");
+    assert!(!editor.needs_reparse);
+    assert!(Rc::ptr_eq(&before, &editor.highlights), "highlighting is not done on this thread");
+
+    let result = job.clone().run();
+    assert!(editor.apply_highlights(result));
+    let full = {
+        let mut sync = EditorState::new(editor.document.clone(), PathBuf::from("a.rs"));
+        sync.reparse_now();
+        (sync.highlights.clone(), sync.bracket_depths.clone())
+    };
+    assert_eq!(*editor.highlights, *full.0, "same spans as a synchronous reparse");
+    assert_eq!(editor.bracket_depths.len(), full.1.len());
+
+    // A result computed before a further edit is dropped.
+    let stale = job.run();
+    editor.insert_text("x");
+    assert!(!editor.apply_highlights(stale));
+}
+
+#[test]
+fn a_highlight_result_from_before_an_undo_is_dropped() {
+    let mut editor = EditorState::new(Document::from_str("fn a() {}\n"), PathBuf::from("a.rs"));
+    editor.cursor = CursorPos { line: 0, col: 0 };
+    editor.insert_text("// é\n");
+    let job = editor.reparse_deferred().unwrap();
+    assert!(editor.undo());
+    // Same `revision` as some earlier state, but not the text the job saw.
+    assert!(!editor.apply_highlights(job.run()));
+    assert_render_offsets_valid(&editor, "after undo");
+}
+
+#[test]
+fn deferred_reparse_keeps_the_outline_tree_current() {
+    let mut editor = EditorState::new(Document::from_str("fn outer() {\n    \n}\n"), PathBuf::from("a.rs"));
+    editor.cursor = CursorPos { line: 1, col: 4 };
+    editor.insert_text("let v = 1;");
+    let _ = editor.reparse_deferred();
+    let crumbs = editor.breadcrumbs();
+    assert!(crumbs.iter().any(|c| c.header.contains("outer")), "cursor is inside `outer`: {crumbs:?}");
+}
+
+#[test]
+fn converting_line_endings_drops_stale_bracket_offsets() {
+    let mut editor = EditorState::new(Document::from_str("fn a() {\n}\nfn b() {}\n"), PathBuf::from("a.rs"));
+    assert!(!editor.bracket_depths.is_empty());
+    editor.convert_eol(Eol::CrLf);
+    assert_render_offsets_valid(&editor, "after converting to CRLF");
+}
+
+#[test]
+fn settling_queues_a_background_highlight_instead_of_highlighting_inline() {
+    let files = TempFiles::new("settle-queues-highlight");
+    let rs = files.dir.join("main.rs");
+    std::fs::write(&rs, "fn main() {}\n").unwrap();
+    let mut state = State::default();
+    open_or_focus_file(&mut state, rs.clone());
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "x".into(), pane: Pane::Primary });
+    flush_pending_edits(&mut state);
+    assert_eq!(state.highlight_jobs.len(), 1);
+    assert_eq!(state.highlight_jobs[0].path, rs);
+
+    let result = state.highlight_jobs.pop().unwrap().run();
+    let _ = update_impl(&mut state, Message::HighlightsReady(Box::new(result)));
+    assert!(!find_editor(&state, &rs).unwrap().highlights.is_empty());
+}
+
+// --- Format Document / format on save (kit #10) ---
+
+/// A Rust file open in a project whose rust-analyzer is ready and talking
+/// over `rx`.
+fn formatting_project(tag: &str, text: &str) -> (TempFiles, State, PathBuf, mpsc::Receiver<LspCommand>) {
+    let (files, mut state, rs, _py) = two_language_project(tag);
+    std::fs::write(&rs, text).unwrap();
+    let (tx, rx) = mpsc::channel(64);
+    state.lsp_servers.insert((state.root.clone(), LspLanguage::Rust), LspServer::ready_for_test().with_sender_for_test(tx));
+    open_or_focus_file(&mut state, rs.clone());
+    (files, state, rs, rx)
+}
+
+fn next_formatting_request(rx: &mut mpsc::Receiver<LspCommand>) -> Option<(u32, bool)> {
+    while let Ok(command) = rx.try_recv() {
+        if let LspCommand::Formatting { tab_size, insert_spaces, .. } = command {
+            return Some((tab_size, insert_spaces));
+        }
+    }
+    None
+}
+
+fn formatted(state: &mut State, path: &Path, edits: Option<Vec<lsp::TextEdit>>) {
+    let uri = lsp::Url::from_file_path(path).unwrap();
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let _ = update_impl(state, Message::Lsp(key, LspEvent::Formatted { uri, edits }));
+}
+
+fn text_edit(line: u32, start: u32, end: u32, new_text: &str) -> lsp::TextEdit {
+    lsp::TextEdit {
+        range: lsp::Range {
+            start: lsp::Position { line, character: start },
+            end: lsp::Position { line, character: end },
+        },
+        new_text: new_text.to_string(),
+    }
+}
+
+#[test]
+fn format_document_applies_the_servers_edits() {
+    let (_files, mut state, rs, mut rx) = formatting_project("format-apply", "fn main(){}\n");
+    state.tab_size = 2;
+
+    let _ = update_impl(&mut state, Message::FormatDocument);
+    assert_eq!(next_formatting_request(&mut rx), Some((2, true)));
+    formatted(&mut state, &rs, Some(vec![text_edit(0, 9, 9, " ")]));
+
+    let editor = find_editor(&state, &rs).unwrap();
+    assert_eq!(editor.document.text().to_string(), "fn main() {}\n");
+    assert!(editor.document.is_dirty(), "formatting alone doesn't save");
+    assert_eq!(std::fs::read_to_string(&rs).unwrap(), "fn main(){}\n");
+}
+
+#[test]
+fn formatting_keeps_a_tab_indented_file_on_tabs() {
+    let (_files, mut state, _rs, mut rx) = formatting_project("format-tabs", "fn main() {\n\tlet a = 1;\n\tlet b = 2;\n}\n");
+    let _ = update_impl(&mut state, Message::FormatDocument);
+    assert_eq!(next_formatting_request(&mut rx).map(|(_, spaces)| spaces), Some(false));
+}
+
+#[test]
+fn a_formatting_reply_for_older_text_is_dropped() {
+    let (_files, mut state, rs, mut rx) = formatting_project("format-stale", "fn main(){}\n");
+    let _ = update_impl(&mut state, Message::FormatDocument);
+    assert!(next_formatting_request(&mut rx).is_some());
+    // Typed while the server was formatting.
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "// x\n".into(), pane: Pane::Primary });
+    let before = find_editor(&state, &rs).unwrap().document.text().to_string();
+
+    formatted(&mut state, &rs, Some(vec![text_edit(0, 9, 9, " ")]));
+
+    assert_eq!(find_editor(&state, &rs).unwrap().document.text().to_string(), before);
+    assert!(find_editor(&state, &rs).unwrap().format_request.is_none());
+}
+
+#[test]
+fn format_on_save_formats_then_writes_the_file() {
+    let (_files, mut state, rs, mut rx) = formatting_project("format-on-save", "fn main(){}\n");
+    state.format_on_save = true;
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "\n".into(), pane: Pane::Primary });
+
+    let _ = save_current_file(&mut state);
+    // Nothing is written until the server answers.
+    assert_eq!(std::fs::read_to_string(&rs).unwrap(), "fn main(){}\n");
+    assert!(next_formatting_request(&mut rx).is_some());
+
+    formatted(&mut state, &rs, Some(vec![text_edit(1, 9, 9, " ")]));
+
+    assert_eq!(std::fs::read_to_string(&rs).unwrap(), "\nfn main() {}\n");
+    assert!(!find_editor(&state, &rs).unwrap().document.is_dirty());
+}
+
+#[test]
+fn format_on_save_still_saves_when_the_server_cant_format() {
+    let (_files, mut state, rs, mut rx) = formatting_project("format-on-save-none", "fn main(){}\n");
+    state.format_on_save = true;
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "\n".into(), pane: Pane::Primary });
+    let _ = save_current_file(&mut state);
+    assert!(next_formatting_request(&mut rx).is_some());
+
+    formatted(&mut state, &rs, None);
+
+    assert_eq!(std::fs::read_to_string(&rs).unwrap(), "\nfn main(){}\n");
+}
+
+#[test]
+fn format_on_save_saves_unformatted_when_the_server_never_answers() {
+    let (_files, mut state, rs, _rx) = formatting_project("format-on-save-timeout", "fn main(){}\n");
+    state.format_on_save = true;
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "\n".into(), pane: Pane::Primary });
+    let _ = save_current_file(&mut state);
+    let edit_seq = find_editor(&state, &rs).unwrap().format_request.unwrap().edit_seq;
+
+    let _ = update_impl(&mut state, Message::FormatSaveTimeout { path: rs.clone(), edit_seq });
+    assert_eq!(std::fs::read_to_string(&rs).unwrap(), "\nfn main(){}\n");
+
+    // The late reply changes nothing and saves nothing twice.
+    formatted(&mut state, &rs, Some(vec![text_edit(1, 9, 9, " ")]));
+    assert_eq!(find_editor(&state, &rs).unwrap().document.text().to_string(), "\nfn main(){}\n");
+}
+
+#[test]
+fn saving_without_a_ready_server_skips_formatting() {
+    let (_files, mut state, rs, _py) = two_language_project("format-on-save-no-server");
+    state.format_on_save = true;
+    open_or_focus_file(&mut state, rs.clone());
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "\n".into(), pane: Pane::Primary });
+    let _ = save_current_file(&mut state);
+    assert_eq!(std::fs::read_to_string(&rs).unwrap(), "\nfn main() {}\n");
+}
+
+// --- Code actions / quick fixes (kit #9) ---
+
+fn quick_fix(title: &str, kind: lsp::CodeActionKind, preferred: bool) -> lsp::CodeActionOrCommand {
+    lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+        title: title.to_string(),
+        kind: Some(kind),
+        is_preferred: Some(preferred),
+        ..lsp::CodeAction::default()
+    })
+}
+
+fn next_code_action_request(rx: &mut mpsc::Receiver<LspCommand>) -> Option<(lsp::Range, Vec<lsp::Diagnostic>)> {
+    while let Ok(command) = rx.try_recv() {
+        if let LspCommand::CodeAction { range, diagnostics, .. } = command {
+            return Some((range, diagnostics));
+        }
+    }
+    None
+}
+
+fn diagnostic_on(line: u32, message: &str) -> lsp::Diagnostic {
+    lsp::Diagnostic {
+        range: lsp::Range {
+            start: lsp::Position { line, character: 0 },
+            end: lsp::Position { line, character: 3 },
+        },
+        message: message.to_string(),
+        ..lsp::Diagnostic::default()
+    }
+}
+
+#[test]
+fn ctrl_dot_sends_the_diagnostics_on_the_caret_line_and_shows_the_reply() {
+    let (_files, mut state, rs, mut rx) = formatting_project("code-actions", "fn main() {\n    let x = 1;\n}\n");
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let uri = lsp::Url::from_file_path(&rs).unwrap();
+    let diagnostics = vec![diagnostic_on(1, "unused variable"), diagnostic_on(2, "elsewhere")];
+    let _ = update_impl(&mut state, Message::Lsp(key.clone(), LspEvent::Diagnostics { uri: uri.clone(), diagnostics }));
+
+    let _ = update_impl(&mut state, Message::ShowCodeActions { line: 1, col: 8 });
+    let (range, sent) = next_code_action_request(&mut rx).unwrap();
+    assert_eq!((range.start.line, range.start.character), (1, 8));
+    assert_eq!(sent.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), vec!["unused variable"]);
+    assert!(state.code_actions.as_ref().unwrap().actions.is_none(), "nothing shows before the reply");
+
+    let actions = vec![
+        quick_fix("Extract into variable", lsp::CodeActionKind::REFACTOR_EXTRACT, false),
+        quick_fix("Remove unused variable", lsp::CodeActionKind::QUICKFIX, false),
+        quick_fix("Prefix with underscore", lsp::CodeActionKind::QUICKFIX, true),
+    ];
+    let _ = update_impl(&mut state, Message::Lsp(key, LspEvent::CodeActions { uri, line: 1, character: 8, actions }));
+
+    let titles: Vec<&str> =
+        state.code_actions.as_ref().unwrap().actions.as_ref().unwrap().iter().map(code_action_title).collect();
+    assert_eq!(titles, vec!["Prefix with underscore", "Remove unused variable", "Extract into variable"]);
+}
+
+#[test]
+fn a_code_action_reply_for_another_position_is_ignored() {
+    let (_files, mut state, rs, _rx) = formatting_project("code-actions-stale", "fn main() {}\n");
+    let _ = update_impl(&mut state, Message::ShowCodeActions { line: 0, col: 3 });
+    let uri = lsp::Url::from_file_path(&rs).unwrap();
+    let actions = vec![quick_fix("Stale", lsp::CodeActionKind::QUICKFIX, false)];
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let _ = update_impl(&mut state, Message::Lsp(key, LspEvent::CodeActions { uri, line: 0, character: 9, actions }));
+    assert!(state.code_actions.as_ref().unwrap().actions.is_none());
+}
+
+#[test]
+fn enter_runs_the_selected_code_action_and_its_edit_applies() {
+    let (_files, mut state, rs, mut rx) = formatting_project("code-actions-run", "fn main() {\n    let x = 1;\n}\n");
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let uri = lsp::Url::from_file_path(&rs).unwrap();
+    let _ = update_impl(&mut state, Message::ShowCodeActions { line: 1, col: 8 });
+    let actions = vec![
+        quick_fix("First", lsp::CodeActionKind::QUICKFIX, false),
+        quick_fix("Second", lsp::CodeActionKind::QUICKFIX, false),
+    ];
+    let _ = update_impl(&mut state, Message::Lsp(key.clone(), LspEvent::CodeActions { uri: uri.clone(), line: 1, character: 8, actions }));
+
+    let _ = update_impl(&mut state, Message::EditorMove { dir: Direction::Down, extend: false, pane: Pane::Primary });
+    assert_eq!(find_editor(&state, &rs).unwrap().cursor.line, 0, "arrows move the menu, not the caret");
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "\n".into(), pane: Pane::Primary });
+
+    let run = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|command| match command {
+        LspCommand::RunCodeAction { action } => Some(code_action_title(&action).to_string()),
+        _ => None,
+    });
+    assert_eq!(run.as_deref(), Some("Second"));
+    assert!(state.code_actions.is_none());
+    assert_eq!(find_editor(&state, &rs).unwrap().document.text().to_string(), "fn main() {\n    let x = 1;\n}\n", "Enter didn't type a newline");
+
+    // The server's edit comes back as `ApplyEdit`.
+    let edits = vec![(uri, vec![text_edit(1, 8, 8, "_")])];
+    let _ = update_impl(&mut state, Message::Lsp(key, LspEvent::ApplyEdit { label: "Second".into(), edits }));
+    assert_eq!(find_editor(&state, &rs).unwrap().document.text().to_string(), "fn main() {\n    let _x = 1;\n}\n");
+}
+
+#[test]
+fn escape_and_typing_close_the_code_action_menu() {
+    let (_files, mut state, _rs, _rx) = formatting_project("code-actions-close", "fn main() {}\n");
+    let _ = update_impl(&mut state, Message::ShowCodeActions { line: 0, col: 3 });
+    let _ = update_impl(&mut state, Message::EscapePressed);
+    assert!(state.code_actions.is_none());
+
+    let _ = update_impl(&mut state, Message::ShowCodeActions { line: 0, col: 3 });
+    let _ = update_impl(&mut state, Message::EditorTypeChar { ch: 'a', pane: Pane::Primary });
+    assert!(state.code_actions.is_none());
+}
+
+// --- Semantic tokens (kit #12) ---
+
+use devscribe_core::syntax::HighlightKind;
+
+fn semantic_tokens(state: &mut State, path: &Path, tokens: Vec<lsp::SemanticTokenEntry>) {
+    let uri = lsp::Url::from_file_path(path).unwrap();
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let _ = update_impl(state, Message::Lsp(key, LspEvent::SemanticTokens { uri, tokens }));
+}
+
+fn token(line: u32, start: u32, length: u32, kind: Option<HighlightKind>, mutable: bool) -> lsp::SemanticTokenEntry {
+    lsp::SemanticTokenEntry { line, start, length, kind, mutable }
+}
+
+fn kind_at(editor: &EditorState, byte: usize) -> Option<HighlightKind> {
+    editor.highlights.iter().find(|s| s.start <= byte && byte < s.end).map(|s| s.kind)
+}
+
+fn semantic_requested(rx: &mut mpsc::Receiver<LspCommand>) -> bool {
+    std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, LspCommand::SemanticTokens { .. }))
+}
+
+const SEMANTIC_SRC: &str = "fn main() {\n    let mut é = vec![1];\n}\n";
+
+#[test]
+fn semantic_tokens_are_requested_on_open_and_laid_over_tree_sitter() {
+    let (_files, mut state, rs, mut rx) = formatting_project("semantic-apply", SEMANTIC_SRC);
+    assert!(semantic_requested(&mut rx), "asked for when the document opens");
+    let line1 = SEMANTIC_SRC.find("let").unwrap();
+
+    // `é` (2 bytes, 1 UTF-16 unit) is a mutable variable, `vec` a macro.
+    semantic_tokens(&mut state, &rs, vec![
+        token(1, 12, 1, Some(HighlightKind::Default), true),
+        token(1, 16, 3, Some(HighlightKind::Macro), false),
+    ]);
+
+    let editor = find_editor(&state, &rs).unwrap();
+    let vec_byte = line1 + "let mut é = ".len();
+    assert_eq!(kind_at(editor, vec_byte), Some(HighlightKind::Macro));
+    assert_eq!(kind_at(editor, line1), Some(HighlightKind::Keyword), "tree-sitter's colours stay elsewhere");
+    let e_byte = line1 + "let mut ".len();
+    assert_eq!(editor.semantic.mutable, vec![(e_byte, e_byte + 'é'.len_utf8())]);
+    // Still covers every byte, which the canvas relies on.
+    let covered: usize = editor.highlights.iter().map(|s| s.end - s.start).sum();
+    assert_eq!(covered, SEMANTIC_SRC.len());
+}
+
+#[test]
+fn semantic_tokens_slide_with_edits_and_a_stale_reply_is_dropped() {
+    let (_files, mut state, rs, mut rx) = formatting_project("semantic-edit", SEMANTIC_SRC);
+    semantic_tokens(&mut state, &rs, vec![token(1, 16, 3, Some(HighlightKind::Macro), false)]);
+    let line1 = SEMANTIC_SRC.find("let").unwrap();
+    let vec_byte = line1 + "let mut é = ".len();
+
+    // Type at the start of the file; the macro colour moves with `vec`.
+    {
+        let editor = find_editor_mut(&mut state, &rs).unwrap();
+        editor.cursor = CursorPos { line: 0, col: 0 };
+    }
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "//\n".into(), pane: Pane::Primary });
+    assert_eq!(kind_at(find_editor(&state, &rs).unwrap(), vec_byte + 3), Some(HighlightKind::Macro));
+
+    // A reply for the text before that edit is ignored...
+    semantic_tokens(&mut state, &rs, vec![token(0, 0, 2, Some(HighlightKind::Type), false)]);
+    assert_ne!(kind_at(find_editor(&state, &rs).unwrap(), 0), Some(HighlightKind::Type));
+
+    // ...and the settled edit asks again.
+    let _ = semantic_requested(&mut rx);
+    flush_pending_edits(&mut state);
+    assert!(semantic_requested(&mut rx));
+    semantic_tokens(&mut state, &rs, vec![token(0, 0, 2, Some(HighlightKind::Type), false)]);
+    assert_eq!(kind_at(find_editor(&state, &rs).unwrap(), 0), Some(HighlightKind::Type));
+}
+
+#[test]
+fn switching_semantic_highlighting_off_restores_tree_sitter_colours() {
+    let (_files, mut state, rs, mut rx) = formatting_project("semantic-toggle", SEMANTIC_SRC);
+    semantic_tokens(&mut state, &rs, vec![token(1, 16, 3, Some(HighlightKind::Macro), true)]);
+    let base = find_editor(&state, &rs).unwrap().base_highlights.clone();
+
+    let _ = update_impl(&mut state, Message::ToggleSemanticHighlighting);
+
+    let editor = find_editor(&state, &rs).unwrap();
+    assert_eq!(*editor.highlights, *base);
+    assert!(editor.semantic.is_empty());
+    let _ = semantic_requested(&mut rx);
+    flush_pending_edits(&mut state);
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: " ".into(), pane: Pane::Primary });
+    flush_pending_edits(&mut state);
+    assert!(!semantic_requested(&mut rx), "not asked for while off");
+}
+
+#[test]
+fn undo_drops_semantic_tokens_that_described_other_text() {
+    let (_files, mut state, rs, _rx) = formatting_project("semantic-undo", SEMANTIC_SRC);
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "x".into(), pane: Pane::Primary });
+    semantic_tokens(&mut state, &rs, vec![]);
+    flush_pending_edits(&mut state);
+    let seq = find_editor(&state, &rs).unwrap().edit_seq();
+    find_editor_mut(&mut state, &rs).unwrap().semantic_request = Some(seq);
+    semantic_tokens(&mut state, &rs, vec![token(1, 16, 3, Some(HighlightKind::Macro), true)]);
+    assert!(!find_editor(&state, &rs).unwrap().semantic.is_empty());
+
+    let _ = update_impl(&mut state, Message::EditorUndo { pane: Pane::Primary });
+
+    assert!(find_editor(&state, &rs).unwrap().semantic.is_empty());
+}
+
+// --- Code folding (kit #11) ---
+
+const FOLD_SRC: &str = "fn a() {\n    one();\n    two();\n}\n\nfn b() {\n    three();\n}\n";
+
+fn fold_project(tag: &str) -> (TempFiles, State, PathBuf) {
+    let (files, mut state, rs, _py) = two_language_project(tag);
+    std::fs::write(&rs, FOLD_SRC).unwrap();
+    open_or_focus_file(&mut state, rs.clone());
+    (files, state, rs)
+}
+
+fn fold_editor<'a>(state: &'a State, path: &Path) -> &'a EditorState {
+    find_editor(state, path).unwrap()
+}
+
+#[test]
+fn fold_ranges_come_from_the_syntax_tree() {
+    let (_files, state, rs) = fold_project("fold-ranges");
+    assert_eq!(*fold_editor(&state, &rs).fold_ranges, vec![(0, 2), (5, 6)]);
+}
+
+#[test]
+fn folding_hides_the_body_and_the_caret_steps_over_it() {
+    let (_files, mut state, rs) = fold_project("fold-toggle");
+    let _ = update_impl(&mut state, Message::ToggleFold { line: 0, pane: Pane::Primary });
+    let editor = fold_editor(&state, &rs);
+    assert_eq!(*editor.hidden, vec![(1, 2)]);
+    assert!(editor.is_line_hidden(1) && !editor.is_line_hidden(3));
+
+    let _ = update_impl(&mut state, Message::EditorMove { dir: Direction::Down, extend: false, pane: Pane::Primary });
+    assert_eq!(fold_editor(&state, &rs).cursor.line, 3, "Down goes past the folded lines");
+    let _ = update_impl(&mut state, Message::EditorMove { dir: Direction::Up, extend: false, pane: Pane::Primary });
+    assert_eq!(fold_editor(&state, &rs).cursor.line, 0, "Up lands on the fold's first line");
+
+    let _ = update_impl(&mut state, Message::ToggleFold { line: 0, pane: Pane::Primary });
+    assert!(fold_editor(&state, &rs).hidden.is_empty());
+}
+
+#[test]
+fn fold_at_cursor_folds_the_innermost_range_and_moves_a_hidden_caret_up() {
+    let (_files, mut state, rs) = fold_project("fold-at-cursor");
+    find_editor_mut(&mut state, &rs).unwrap().cursor = CursorPos { line: 6, col: 6 };
+    let _ = update_impl(&mut state, Message::FoldAtCursor { pane: Pane::Primary });
+    let editor = fold_editor(&state, &rs);
+    assert_eq!(editor.folded.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), vec![(5, 6)]);
+    assert_eq!(editor.cursor, CursorPos { line: 5, col: 6 });
+
+    let _ = update_impl(&mut state, Message::UnfoldAtCursor { pane: Pane::Primary });
+    assert!(fold_editor(&state, &rs).folded.is_empty());
+}
+
+#[test]
+fn folds_move_with_lines_inserted_above_and_open_when_their_body_is_edited() {
+    let (_files, mut state, rs) = fold_project("fold-edit");
+    let _ = update_impl(&mut state, Message::ToggleFold { line: 5, pane: Pane::Primary });
+    // A new line at the top pushes the fold down a line.
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "// x\n".into(), pane: Pane::Primary });
+    assert_eq!(*fold_editor(&state, &rs).hidden, vec![(7, 7)]);
+    assert_eq!(fold_editor(&state, &rs).fold_range_at(6), Some((6, 7)));
+
+    // Typing on the folded header keeps it folded.
+    find_editor_mut(&mut state, &rs).unwrap().cursor = CursorPos { line: 6, col: 4 };
+    let _ = update_impl(&mut state, Message::EditorTypeChar { ch: 'z', pane: Pane::Primary });
+    assert_eq!(*fold_editor(&state, &rs).hidden, vec![(7, 7)]);
+
+    // An edit inside the hidden body (a replace-all, a server edit) opens it.
+    let edits = vec![text_edit(7, 4, 9, "four")];
+    assert!(find_editor_mut(&mut state, &rs).unwrap().apply_text_edits(&edits));
+    assert!(fold_editor(&state, &rs).hidden.is_empty());
+}
+
+#[test]
+fn jumping_to_a_hidden_line_unfolds_it() {
+    let (_files, mut state, rs) = fold_project("fold-reveal");
+    let _ = update_impl(&mut state, Message::FoldAll);
+    assert_eq!(*fold_editor(&state, &rs).hidden, vec![(1, 2), (6, 6)]);
+
+    let _ = goto_line(&mut state, 7);
+
+    let editor = fold_editor(&state, &rs);
+    assert_eq!(editor.cursor.line, 6);
+    assert_eq!(*editor.hidden, vec![(1, 2)], "only the fold hiding the target opened");
+}
+
+#[test]
+fn a_settled_reparse_keeps_folds_whose_range_still_exists() {
+    let (_files, mut state, rs) = fold_project("fold-settle");
+    let _ = update_impl(&mut state, Message::ToggleFold { line: 0, pane: Pane::Primary });
+    find_editor_mut(&mut state, &rs).unwrap().cursor = CursorPos { line: 7, col: 1 };
+    let _ = update_impl(&mut state, Message::EditorInsertText { text: "\nfn c() {\n    four();\n}".into(), pane: Pane::Primary });
+    flush_pending_edits(&mut state);
+    let result = state.highlight_jobs.pop().unwrap().run();
+    let _ = update_impl(&mut state, Message::HighlightsReady(Box::new(result)));
+
+    let editor = fold_editor(&state, &rs);
+    assert_eq!(*editor.fold_ranges, vec![(0, 2), (5, 6), (8, 9)]);
+    assert_eq!(*editor.hidden, vec![(1, 2)]);
+}
+
+// --- Smooth scrolling (kit #16) ---
+
+fn long_file_project(tag: &str) -> (TempFiles, State, PathBuf) {
+    let (files, mut state, rs, _py) = two_language_project(tag);
+    std::fs::write(&rs, "fn x() {}\n".repeat(400)).unwrap();
+    open_or_focus_file(&mut state, rs.clone());
+    let editor = find_editor_mut(&mut state, &rs).unwrap();
+    editor.viewport_height = 400.0;
+    editor.viewport_width = 600.0;
+    (files, state, rs)
+}
+
+#[test]
+fn wheel_notches_add_up_and_the_view_glides_to_them() {
+    let (_files, mut state, rs) = long_file_project("smooth-wheel");
+    let _ = update_impl(&mut state, Message::EditorWheel { pane: Pane::Primary, dx: 0.0, dy: 60.0 });
+    let _ = update_impl(&mut state, Message::EditorWheel { pane: Pane::Primary, dx: 0.0, dy: 60.0 });
+    let anim = find_editor(&state, &rs).unwrap().scroll_anim.unwrap();
+    assert_eq!(anim.target_y, 120.0);
+    assert!(scroll_animating(&state));
+
+    let start = anim.last_frame;
+    let _ = update_impl(&mut state, Message::ScrollFrame(start + Duration::from_millis(16)));
+    let partway = find_editor(&state, &rs).unwrap().scroll_offset;
+    assert!(partway > 0.0 && partway < 120.0, "moved partway: {partway}");
+
+    // About a third of a second of 60 Hz frames gets there.
+    for frame in 2..=20u64 {
+        let _ = update_impl(&mut state, Message::ScrollFrame(start + Duration::from_millis(16 * frame)));
+    }
+    let editor = find_editor(&state, &rs).unwrap();
+    assert_eq!(editor.scroll_offset, 120.0);
+    assert!(editor.scroll_anim.is_none(), "done once it arrives");
+    assert!(!scroll_animating(&state));
+}
+
+#[test]
+fn wheel_scrolling_stops_at_the_top_and_bottom() {
+    let (_files, mut state, rs) = long_file_project("smooth-wheel-clamp");
+    let _ = update_impl(&mut state, Message::EditorWheel { pane: Pane::Primary, dx: -60.0, dy: -60.0 });
+    let anim = find_editor(&state, &rs).unwrap().scroll_anim.unwrap();
+    assert_eq!((anim.target_x, anim.target_y), (0.0, 0.0));
+
+    let _ = update_impl(&mut state, Message::EditorWheel { pane: Pane::Primary, dx: 0.0, dy: 1_000_000.0 });
+    let target = find_editor(&state, &rs).unwrap().scroll_anim.unwrap().target_y;
+    let bottom = editor_canvas::content_height(401, state.editor_font_size) - 400.0;
+    assert_eq!(target, bottom);
+}
+
+#[test]
+fn moving_the_caret_off_screen_takes_over_from_a_wheel_glide() {
+    let (_files, mut state, rs) = long_file_project("smooth-wheel-caret");
+    let _ = update_impl(&mut state, Message::EditorWheel { pane: Pane::Primary, dx: 0.0, dy: 600.0 });
+    let _ = goto_line(&mut state, 300);
+    assert!(find_editor(&state, &rs).unwrap().scroll_anim.is_none());
+}
+
+// --- Peek Definition (kit #16) ---
+
+/// `main.rs` (open, with a ready rust-analyzer on `rx`) calling into
+/// `lib.rs` (on disk, not open).
+fn peek_project(tag: &str) -> (TempFiles, State, PathBuf, PathBuf, mpsc::Receiver<LspCommand>) {
+    let (files, state, rs, rx) = formatting_project(tag, "fn main() {\n    helper();\n}\n");
+    let lib = files.dir.join("lib.rs");
+    std::fs::write(&lib, "// lib\n\npub fn helper() {\n    println!(\"hi\");\n}\n").unwrap();
+    (files, state, rs, lib, rx)
+}
+
+fn definition_reply(state: &mut State, from: &Path, line: u32, character: u32, target: &Path, target_line: u32) {
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let location = lsp::Location {
+        uri: lsp::Url::from_file_path(target).unwrap(),
+        range: lsp::Range {
+            start: lsp::Position { line: target_line, character: 7 },
+            end: lsp::Position { line: target_line, character: 13 },
+        },
+    };
+    let uri = lsp::Url::from_file_path(from).unwrap();
+    let _ = update_impl(state, Message::Lsp(key, LspEvent::Definition { uri, line, character, locations: vec![location] }));
+}
+
+#[test]
+fn peek_definition_opens_an_editable_inline_view_without_leaving_the_file() {
+    let (_files, mut state, rs, lib, mut rx) = peek_project("peek-open");
+    let _ = update_impl(&mut state, Message::PeekDefinition { line: 1, col: 6 });
+    let asked = std::iter::from_fn(|| rx.try_recv().ok())
+        .any(|c| matches!(c, LspCommand::GotoDefinition { line: 1, character: 6, .. }));
+    assert!(asked);
+
+    definition_reply(&mut state, &rs, 1, 6, &lib, 2);
+
+    let peek = state.peek.clone().expect("peek open");
+    assert_eq!(peek.path, lib);
+    assert_eq!(active_file_path(&state), Some(rs.clone()), "still on the file it was opened from");
+    assert_eq!(state.active_pane, Pane::Solo(peek.id), "the peek has the keyboard");
+    let view = effective_view(&state, find_editor(&state, &lib).unwrap(), Pane::Solo(peek.id));
+    assert_eq!(view.cursor, CursorPos { line: 2, col: 7 });
+
+    // It's a real editor: typing in it edits lib.rs.
+    let _ = update(&mut state, Message::EditorTypeChar { ch: 'x', pane: Pane::Solo(peek.id) });
+    assert!(find_editor(&state, &lib).unwrap().document.line_text(2).starts_with("pub fn xhelper"));
+}
+
+#[test]
+fn escape_closes_the_peek_and_the_tab_it_opened() {
+    let (_files, mut state, rs, lib, _rx) = peek_project("peek-close");
+    let _ = update_impl(&mut state, Message::PeekDefinition { line: 1, col: 6 });
+    definition_reply(&mut state, &rs, 1, 6, &lib, 2);
+    let id = state.peek.as_ref().unwrap().id;
+
+    let _ = update_impl(&mut state, Message::EscapePressed);
+
+    assert!(state.peek.is_none());
+    assert!(!state.solo_windows.contains_key(&id));
+    assert!(find_editor(&state, &lib).is_none(), "the background tab went with it");
+    assert!(!state.closed_tabs.contains(&TabKey::File(lib)), "not offered as a closed tab to reopen");
+    assert_eq!(state.active_pane, Pane::Primary);
+}
+
+#[test]
+fn an_edited_peek_keeps_its_tab_when_closed() {
+    let (_files, mut state, rs, lib, _rx) = peek_project("peek-close-dirty");
+    let _ = update_impl(&mut state, Message::PeekDefinition { line: 1, col: 6 });
+    definition_reply(&mut state, &rs, 1, 6, &lib, 2);
+    let id = state.peek.as_ref().unwrap().id;
+    let _ = update(&mut state, Message::EditorTypeChar { ch: 'x', pane: Pane::Solo(id) });
+
+    let _ = update_impl(&mut state, Message::ClosePeek);
+
+    assert!(find_editor(&state, &lib).is_some_and(|e| e.document.is_dirty()));
+}
+
+#[test]
+fn open_moves_to_the_definition_where_the_peek_caret_was() {
+    let (_files, mut state, rs, lib, _rx) = peek_project("peek-open-tab");
+    let _ = update_impl(&mut state, Message::PeekDefinition { line: 1, col: 6 });
+    definition_reply(&mut state, &rs, 1, 6, &lib, 2);
+    let id = state.peek.as_ref().unwrap().id;
+    let _ = update(&mut state, Message::EditorMove { dir: Direction::Down, extend: false, pane: Pane::Solo(id) });
+
+    let _ = update_impl(&mut state, Message::OpenPeekedDefinition);
+
+    assert!(state.peek.is_none());
+    assert_eq!(active_file_path(&state), Some(lib.clone()));
+    assert_eq!(find_editor(&state, &lib).unwrap().cursor.line, 3);
+}
+
+#[test]
+fn switching_tabs_closes_the_peek_and_plain_go_to_definition_still_navigates() {
+    let (_files, mut state, rs, lib, _rx) = peek_project("peek-switch");
+    let _ = update(&mut state, Message::PeekDefinition { line: 1, col: 6 });
+    definition_reply(&mut state, &rs, 1, 6, &lib, 2);
+    assert!(state.peek.is_some());
+
+    let _ = update(&mut state, Message::GoToDefinition { line: 1, col: 6 });
+    definition_reply(&mut state, &rs, 1, 6, &lib, 2);
+    let _ = update(&mut state, Message::Noop);
+
+    assert_eq!(active_file_path(&state), Some(lib));
+    assert!(state.peek.is_none(), "closed once its file isn't the one showing");
+}

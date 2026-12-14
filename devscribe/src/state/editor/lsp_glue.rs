@@ -19,6 +19,10 @@ pub const EDIT_SETTLE: Duration = Duration::from_millis(90);
 /// expensive follow-up work happens in `flush_pending_edits`.
 pub fn mark_edited(state: &mut State, path: &Path) {
     state.edit_settled_at = Some(Instant::now());
+    // The quick fixes on offer were for the text before this edit.
+    if state.code_actions.as_ref().is_some_and(|menu| menu.path == path) {
+        state.code_actions = None;
+    }
     if !state.pending_edits.iter().any(|p| p == path) {
         state.pending_edits.push(path.to_path_buf());
     }
@@ -43,12 +47,13 @@ pub fn mark_edited(state: &mut State, path: &Path) {
 pub fn flush_pending_edits(state: &mut State) {
     state.edit_settled_at = None;
     for path in std::mem::take(&mut state.pending_edits) {
-        if let Some(editor) = find_editor_mut(state, &path) {
-            editor.reparse_now();
+        if let Some(job) = find_editor_mut(state, &path).and_then(EditorState::reparse_deferred) {
+            state.highlight_jobs.push(job);
         }
         send_did_change_for(state, &path);
         send_copilot_did_change_for(state, &path);
         request_inlay_hints_for(state, &path);
+        request_semantic_tokens_for(state, &path);
         recompute_diff_for(state, &path);
     }
 }
@@ -127,6 +132,7 @@ pub fn send_did_open_for(state: &mut State, path: &Path) {
     };
     if lsp_open_document(state, path, text) {
         request_inlay_hints_for(state, path);
+        request_semantic_tokens_for(state, path);
     }
 }
 
@@ -393,6 +399,26 @@ pub fn request_inlay_hints_for(state: &mut State, path: &Path) {
     }
 }
 
+/// Asks for `path`'s semantic tokens (`textDocument/semanticTokens/full`),
+/// on open and after every settled edit, like inlay hints. Skipped while
+/// "Semantic highlighting" is off.
+pub fn request_semantic_tokens_for(state: &mut State, path: &Path) {
+    if !state.semantic_highlighting || !is_lsp_language(path) || !lsp_document_open(state, path) {
+        return;
+    }
+    let Some(uri) = lsp_uri(path) else {
+        return;
+    };
+    let Some(sender) = lsp_sender_for(state, path) else {
+        return;
+    };
+    if sender.try_send(LspCommand::SemanticTokens { uri }).is_ok()
+        && let Some(editor) = find_editor_mut(state, path)
+    {
+        editor.semantic_request = Some(editor.edit_seq());
+    }
+}
+
 pub fn send_did_close(sender: &mut mpsc::Sender<LspCommand>, path: &Path) {
     if !is_lsp_language(path) {
         return;
@@ -433,7 +459,7 @@ pub fn convert_diagnostics(document: &Document, diagnostics: Vec<lsp::Diagnostic
 /// reading the file straight off disk otherwise, since a definition or
 /// reference is very often in a file the user hasn't opened yet. `None` if
 /// the location's `uri` isn't a `file://` path, or the on-disk read fails.
-fn location_entry(state: &State, loc: &lsp::Location) -> Option<LocationEntry> {
+pub fn location_entry(state: &State, loc: &lsp::Location) -> Option<LocationEntry> {
     let path = loc.uri.to_file_path().ok()?;
     let line_idx = loc.range.start.line as usize;
     let line_text = if let Some(editor) = find_editor(state, &path) {
@@ -563,6 +589,19 @@ pub fn utf16_col_to_char_col(line: &str, utf16_col: usize) -> usize {
     line.chars().count()
 }
 
+/// The byte offset in `line` of the UTF-16 column `utf16_col` (clamped to
+/// the end of the line).
+pub fn utf16_col_to_byte(line: &str, utf16_col: usize) -> usize {
+    let mut utf16_count = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if utf16_count >= utf16_col {
+            return byte_idx;
+        }
+        utf16_count += ch.len_utf16();
+    }
+    line.len()
+}
+
 pub fn char_col_to_utf16_col(line: &str, char_col: usize) -> u32 {
     line.chars().take(char_col).map(|c| c.len_utf16() as u32).sum()
 }
@@ -633,4 +672,102 @@ pub fn copilot_completion_worker(
         }
         copilot_completion::run(root, PathBuf::from("copilot-language-server"), output).await;
     })
+}
+
+/// Asks the active file's language server what code actions it offers at
+/// `line`/`col` — or for the whole selection, if there is one — opening
+/// `State::code_actions` for the reply. Diagnostics on the lines in range
+/// go along, as the server reported them, since most quick fixes answer
+/// one.
+pub fn request_code_actions(state: &mut State, line: usize, col: usize) {
+    let Some(path) = active_file_path(state) else {
+        return;
+    };
+    if !lsp_ready_for(state, &path) {
+        push_toast(state, ToastKind::Warning, "No language server is ready for this file");
+        return;
+    }
+    // The server must see the text on screen.
+    flush_pending_edits(state);
+    let Some(uri) = lsp_uri(&path) else {
+        return;
+    };
+    let Some(editor) = find_editor(state, &path) else {
+        return;
+    };
+    let document = &editor.document;
+    let (start, end) = match editor.selection() {
+        Some((a, b)) => (document.line_col(a), document.line_col(b)),
+        None => ((line, col), (line, col)),
+    };
+    let position = |(line, col): (usize, usize)| lsp::Position {
+        line: line as u32,
+        character: char_col_to_utf16_col(&document.line_text(line), col),
+    };
+    let range = lsp::Range { start: position(start), end: position(end) };
+    let diagnostics: Vec<lsp::Diagnostic> = editor
+        .lsp_diagnostics
+        .iter()
+        .filter(|d| d.range.start.line <= range.end.line && d.range.end.line >= range.start.line)
+        .cloned()
+        .collect();
+    state.code_actions = Some(CodeActionMenu {
+        path: path.clone(),
+        line: range.start.line,
+        character: range.start.character,
+        at: CursorPos { line: start.0, col: start.1 },
+        actions: None,
+        selected: 0,
+    });
+    if let Some(sender) = lsp_sender_for(state, &path) {
+        let _ = sender.try_send(LspCommand::CodeAction { uri, range, diagnostics });
+    }
+}
+
+/// Orders a code-action reply for the menu: the server's preferred fix
+/// first, then quick fixes, then everything else (refactors, source
+/// actions), keeping the server's order within each group. Actions the
+/// server marks disabled go last; they stay listed so the reason shows.
+pub fn sort_code_actions(mut actions: Vec<lsp::CodeActionOrCommand>) -> Vec<lsp::CodeActionOrCommand> {
+    fn rank(action: &lsp::CodeActionOrCommand) -> u8 {
+        match action {
+            lsp::CodeActionOrCommand::Command(_) => 2,
+            lsp::CodeActionOrCommand::CodeAction(action) if action.disabled.is_some() => 3,
+            lsp::CodeActionOrCommand::CodeAction(action) if action.is_preferred == Some(true) => 0,
+            lsp::CodeActionOrCommand::CodeAction(action)
+                if action.kind.as_ref().is_some_and(|kind| kind.as_str().starts_with("quickfix")) =>
+            {
+                1
+            }
+            lsp::CodeActionOrCommand::CodeAction(_) => 2,
+        }
+    }
+    actions.sort_by_key(rank);
+    actions
+}
+
+/// The menu label for one code action.
+pub fn code_action_title(action: &lsp::CodeActionOrCommand) -> &str {
+    match action {
+        lsp::CodeActionOrCommand::Command(command) => &command.title,
+        lsp::CodeActionOrCommand::CodeAction(action) => &action.title,
+    }
+}
+
+/// Applies edits from a code action (or a server's `workspace/applyEdit`),
+/// opening any file they touch that isn't open yet, so the change can be
+/// reviewed and undone like any other edit before it's saved.
+pub fn apply_workspace_edit(state: &mut State, label: &str, edits: Vec<(lsp::Url, Vec<lsp::TextEdit>)>) {
+    let mut changed = 0usize;
+    for (uri, text_edits) in edits {
+        let Ok(path) = uri.to_file_path() else { continue };
+        ensure_file_open(state, &path);
+        if find_editor_mut(state, &path).is_some_and(|editor| editor.apply_text_edits(&text_edits)) {
+            changed += 1;
+            mark_edited(state, &path);
+        }
+    }
+    if changed > 1 {
+        push_toast(state, ToastKind::Success, format!("{label} \u{2014} changed {changed} files"));
+    }
 }

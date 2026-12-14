@@ -105,12 +105,12 @@ pub struct EditorCanvas {
     /// Toggled from the settings panel. When on, a buffer line wider than
     /// the pane renders as several visual rows instead of scrolling
     /// sideways — see the module-level wrap functions (`wrap_row_starts`,
-    /// `wrap_row_offsets`) for how `draw`/`hit_test` share one code path
+    /// `row_offsets`) for how `draw`/`hit_test` share one code path
     /// with the unwrapped case (a line is just "one row" there) rather than
     /// duplicating all the position math per mode.
     pub word_wrap: bool,
     /// Cumulative visual-row count before each buffer line, plus a trailing
-    /// total (`wrap_row_offsets`'s own doc comment) — `shell.rs` computes
+    /// total (`row_offsets`'s own doc comment) — `shell.rs` computes
     /// this once per view rebuild (it needs `Document` access anyway, to
     /// size the canvas) and both `draw` and `hit_test` reuse the same copy
     /// rather than each re-deriving it. Empty and unused whenever
@@ -165,6 +165,27 @@ pub struct EditorCanvas {
     /// `CacheSig` rather than needing an `Rc` pointer-identity shortcut like
     /// `highlights`/`diagnostics`/`gutter_marks`.
     pub bookmarks: std::collections::BTreeSet<usize>,
+    /// The line to draw the quick-fix lightbulb on: the caret's line, when
+    /// it has a diagnostic and a language server is ready to offer fixes.
+    /// Clicking it opens the code-action menu (`Message::ShowCodeActions`).
+    pub lightbulb_line: Option<usize>,
+    /// The language server's semantic tokens — only `mutable` is read
+    /// here (underlined); their colours are already merged into
+    /// `highlights`.
+    pub semantic: Rc<crate::state::SemanticOverlay>,
+    /// Every range that can fold and the folded ones (see `EditorState::
+    /// fold_ranges`/`folded`), for the gutter chevrons and the `⋯` marker
+    /// after a folded line. The lines they hide are already left out of
+    /// `wrap_offsets`.
+    pub fold_ranges: Rc<Vec<(usize, usize)>>,
+    pub folded: Rc<std::collections::BTreeMap<usize, usize>>,
+    /// Take mouse-wheel notches from the scrollable and animate them
+    /// (`Message::EditorWheel`). Not for solo views, whose scroll position
+    /// only lives in the shared editor for the span of one message.
+    pub smooth_scrolling: bool,
+    /// Glide the caret to a new position rather than jumping (see
+    /// `CaretGlide`).
+    pub smooth_caret: bool,
     /// Sticky-scroll headers (roadmap item 18) — `(header, start_line)`
     /// pairs, outermost first, for whichever enclosing scopes have scrolled
     /// above the viewport. Precomputed by `shell.rs`'s `code_area` (it needs
@@ -220,7 +241,24 @@ pub struct CanvasState {
     /// mutability shape `canvas::Cache` itself already relies on to be
     /// usable from behind a shared reference.
     cached_sig: RefCell<Option<CacheSig>>,
+    /// Where the caret was last laid out, and the buffer revision then —
+    /// see `track_caret`.
+    caret_at: Option<(Point, u64)>,
+    caret_glide: Option<CaretGlide>,
 }
+
+/// The caret gliding from `from` to `to`, started at `start` and lasting
+/// `CARET_GLIDE`. Only moves that leave the text unchanged glide (arrow
+/// keys, clicks, jumps); typing moves the caret instantly, which is VS
+/// Code's "explicit" smooth-caret mode.
+#[derive(Debug, Clone, Copy)]
+struct CaretGlide {
+    from: Point,
+    to: Point,
+    start: Instant,
+}
+
+const CARET_GLIDE: Duration = Duration::from_millis(90);
 
 const CLICK_STREAK_WINDOW: Duration = Duration::from_millis(450);
 
@@ -266,12 +304,70 @@ struct CacheSig {
     palette: Palette,
     pane: Pane,
     bookmarks: std::collections::BTreeSet<usize>,
+    lightbulb_line: Option<usize>,
+    semantic_ptr: usize,
+    fold_ranges_ptr: usize,
+    folded_ptr: usize,
     sticky_scopes: Vec<(String, usize)>,
 }
 
 impl EditorCanvas {
     fn line_height(&self) -> f32 {
         self.font_size * LINE_HEIGHT_RATIO
+    }
+
+    /// The caret's top-left corner in canvas coordinates.
+    fn caret_point(&self, bounds_width: f32) -> Point {
+        let (row_in_line, row_start_char, base_row) = self.wrap_row_for_line(self.cursor.line, self.cursor.col, bounds_width);
+        Point::new(
+            GUTTER_WIDTH + TEXT_INSET + self.cursor.col.saturating_sub(row_start_char) as f32 * self.char_width(),
+            TOP_PAD + (base_row + row_in_line) as f32 * self.line_height(),
+        )
+    }
+
+    /// Runs on every frame this canvas draws: notices the caret has moved
+    /// since the last one and, if the text didn't change, starts a glide
+    /// from wherever it's showing now. Keeps asking for frames until the
+    /// glide ends.
+    fn track_caret(&self, state: &mut CanvasState, now: Instant, bounds_width: f32) -> Option<canvas::Action<Message>> {
+        let target = self.caret_point(bounds_width);
+        if let Some((previous, revision)) = state.caret_at
+            && previous != target
+        {
+            state.caret_glide = (self.smooth_caret && revision == self.content_revision).then(|| CaretGlide {
+                from: displayed_caret(state.caret_glide, previous, now),
+                to: target,
+                start: now,
+            });
+        }
+        state.caret_at = Some((target, self.content_revision));
+        match state.caret_glide {
+            Some(glide) if now.saturating_duration_since(glide.start) < CARET_GLIDE => Some(canvas::Action::request_redraw()),
+            _ => {
+                state.caret_glide = None;
+                None
+            }
+        }
+    }
+
+    /// Whether lines and visual rows differ (word wrap, or folded lines),
+    /// so positions go through `wrap_offsets`.
+    fn has_row_map(&self) -> bool {
+        !self.wrap_offsets.is_empty()
+    }
+
+    /// Whether `line` takes no rows (it's inside a fold).
+    fn line_is_hidden(&self, line: usize) -> bool {
+        self.has_row_map() && self.wrap_offsets.get(line + 1).is_some_and(|&next| next == self.wrap_offsets[line])
+    }
+
+    /// The wrap width in chars, or effectively unlimited without word wrap.
+    fn row_cols(&self, canvas_width: f32) -> usize {
+        if self.word_wrap {
+            wrap_cols_for(canvas_width - GUTTER_WIDTH - TEXT_INSET, self.char_width())
+        } else {
+            usize::MAX
+        }
     }
 
     fn char_width(&self) -> f32 {
@@ -316,6 +412,10 @@ impl EditorCanvas {
             palette: self.palette,
             pane: self.pane,
             bookmarks: self.bookmarks.clone(),
+            lightbulb_line: self.lightbulb_line,
+            semantic_ptr: Rc::as_ptr(&self.semantic) as usize,
+            fold_ranges_ptr: Rc::as_ptr(&self.fold_ranges) as usize,
+            folded_ptr: Rc::as_ptr(&self.folded) as usize,
             sticky_scopes: self.sticky_scopes.clone(),
         }
     }
@@ -330,7 +430,7 @@ impl EditorCanvas {
         let char_width = self.char_width();
         let total_lines = self.document.line_count().max(1);
 
-        if self.word_wrap {
+        if self.has_row_map() {
             let total_rows = self.wrap_offsets.last().copied().unwrap_or(1).max(1);
             let row = (((position.y - TOP_PAD) / line_height).floor().max(0.0) as u32)
                 .min(total_rows - 1);
@@ -342,7 +442,7 @@ impl EditorCanvas {
                 .min(total_lines - 1);
             let row_in_line = (row - self.wrap_offsets[line]) as usize;
 
-            let wrap_cols = wrap_cols_for(canvas_width - GUTTER_WIDTH - TEXT_INSET, char_width);
+            let wrap_cols = self.row_cols(canvas_width);
             let text = self.document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
             let row_starts = wrap_row_starts(&text, wrap_cols);
             let row_in_line = row_in_line.min(row_starts.len() - 1);
@@ -355,6 +455,7 @@ impl EditorCanvas {
             let x = position.x - GUTTER_WIDTH - TEXT_INSET;
             let col_in_row = if x <= 0.0 { 0 } else { (x / char_width).round() as usize };
             let col = row_start_char + col_in_row.min(row_end_char - row_start_char);
+            let col = if self.word_wrap { col } else { (row_start_char + col_in_row).min(self.document.line_len_chars(line)) };
             return (line, col);
         }
 
@@ -578,6 +679,29 @@ impl EditorCanvas {
     /// arm). `self.highlights` is sorted and non-overlapping in byte
     /// offsets, so this is a binary search — the same `partition_point`
     /// pattern `draw_content`'s own per-line span lookup uses.
+    /// Underlines the mutable bindings (semantic tokens with the `mutable`
+    /// modifier) in one visual row — `row_text` starts at buffer byte
+    /// `row_start`, drawn from `x0`.
+    fn draw_mutable_underlines(&self, frame: &mut Frame, row_text: &str, row_start: usize, x0: f32, y: f32) {
+        let ranges = &self.semantic.mutable;
+        if ranges.is_empty() {
+            return;
+        }
+        let row_end = row_start + row_text.len();
+        let char_width = self.char_width();
+        let underline_y = y + self.line_height() - 3.0;
+        let first = ranges.partition_point(|&(_, end)| end <= row_start);
+        for &(start, end) in ranges[first..].iter().take_while(|&&(start, _)| start < row_end) {
+            let (start, end) = (start.max(row_start) - row_start, end.min(row_end) - row_start);
+            if start >= end || !row_text.is_char_boundary(start) || !row_text.is_char_boundary(end) {
+                continue;
+            }
+            let x = x0 + row_text[..start].chars().count() as f32 * char_width;
+            let width = row_text[start..end].chars().count() as f32 * char_width;
+            frame.fill(&Path::rectangle(Point::new(x, underline_y), Size::new(width, 1.0)), tint(self.palette.syntax_text, 0.55));
+        }
+    }
+
     fn highlight_kind_at(&self, char_idx: usize) -> Option<HighlightKind> {
         let byte = self.document.text().char_to_byte(char_idx);
         let idx = self.highlights.partition_point(|s| s.end <= byte);
@@ -704,6 +828,12 @@ impl EditorCanvas {
                 publish(Message::EditorToggleBookmark { pane })
             } else if c.eq_ignore_ascii_case("d") {
                 publish(Message::EditorSelectNextOccurrence { pane })
+            } else if modifiers.shift() && (c == "[" || c == "{") {
+                publish(Message::FoldAtCursor { pane })
+            } else if modifiers.shift() && (c == "]" || c == "}") {
+                publish(Message::UnfoldAtCursor { pane })
+            } else if c == "." && pane == Pane::Primary {
+                publish(Message::ShowCodeActions { line: self.cursor.line, col: self.cursor.col })
             } else {
                 None
             };
@@ -726,6 +856,25 @@ impl EditorCanvas {
                 Named::ArrowRight => publish(Message::EditorMove { dir: Direction::WordRight, extend, pane }),
                 _ => None,
             };
+        }
+
+        // `Alt+F12`: Peek Definition.
+        if modifiers.alt()
+            && !modifiers.command()
+            && pane == Pane::Primary
+            && matches!(key, Key::Named(Named::F12))
+        {
+            return publish(Message::PeekDefinition { line: self.cursor.line, col: self.cursor.col });
+        }
+
+        // `Shift+Alt+F`: Format Document (VS Code's binding).
+        if modifiers.alt()
+            && modifiers.shift()
+            && !modifiers.command()
+            && let Key::Character(c) = key.as_ref()
+            && c.eq_ignore_ascii_case("f")
+        {
+            return publish(Message::FormatDocument);
         }
 
         // `Alt+]`/`Alt+[`: next/previous occurrence of the identifier under
@@ -784,13 +933,13 @@ impl EditorCanvas {
         const OVERSCAN_LINES: usize = 8;
         let total_lines = self.document.line_count();
         let text_x0 = GUTTER_WIDTH + TEXT_INSET;
-        let wrap_cols = wrap_cols_for(bounds.width - text_x0, char_width);
+        let wrap_cols = self.row_cols(bounds.width);
 
         // Visible range in *visual rows* — for an unwrapped document a row
         // is a buffer line, so `total_rows == total_lines` and
         // `first_line..last_line` below is identical to the pre-wrap
         // arithmetic; wrapping just means the two can diverge.
-        let total_rows = if self.word_wrap {
+        let total_rows = if self.has_row_map() {
             self.wrap_offsets.last().copied().unwrap_or(0) as usize
         } else {
             total_lines
@@ -801,7 +950,7 @@ impl EditorCanvas {
         let first_row = first_onscreen_row.saturating_sub(OVERSCAN_LINES);
         let last_row = (first_onscreen_row + onscreen_rows + OVERSCAN_LINES).min(total_rows);
 
-        let (first_line, last_line) = if self.word_wrap {
+        let (first_line, last_line) = if self.has_row_map() {
             let first_line = self
                 .wrap_offsets
                 .partition_point(|&o| (o as usize) <= first_row)
@@ -904,6 +1053,9 @@ impl EditorCanvas {
             .collect();
 
         for line in first_line..last_line {
+            if self.line_is_hidden(line) {
+                continue;
+            }
             let is_cursor_line = line == self.cursor.line;
             let line_start_idx = self.document.char_index(line, 0);
             let line_len = self.document.line_len_chars(line);
@@ -928,7 +1080,7 @@ impl EditorCanvas {
             // `wrap_row_starts`'s own doc comment for the wrapped case.
             let row_starts: Vec<usize> =
                 if self.word_wrap { wrap_row_starts(&text, wrap_cols) } else { vec![0] };
-            let base_row = if self.word_wrap { self.wrap_offsets[line] as usize } else { line };
+            let base_row = if self.has_row_map() { self.wrap_offsets[line] as usize } else { line };
             let text_len_bytes = text.len();
 
             for (row_in_line, &row_start_byte) in row_starts.iter().enumerate() {
@@ -1161,6 +1313,13 @@ impl EditorCanvas {
                     if self.bookmarks.contains(&line) {
                         frame.fill(&Path::circle(Point::new(10.0, y + line_height / 2.0), 2.5), color(p.status_info));
                     }
+                    if self.lightbulb_line == Some(line) {
+                        draw_lightbulb(frame, Point::new(LIGHTBULB_X, y + line_height / 2.0), p);
+                    }
+                    if self.fold_ranges.binary_search_by_key(&line, |&(start, _)| start).is_ok() {
+                        let folded = self.folded.contains_key(&line);
+                        draw_fold_chevron(frame, Point::new(FOLD_CHEVRON_X, y + line_height / 2.0), folded, p);
+                    }
                 }
 
                 let row_text = &text[row_start_byte..row_end_byte];
@@ -1232,6 +1391,11 @@ impl EditorCanvas {
                         }
                     }
                     self.draw_row_overlays(frame, row_text, row_start_byte_abs, text_x0, y, bounds.width);
+                    self.draw_mutable_underlines(frame, row_text, row_start_byte_abs, text_x0, y);
+                }
+                if row_is_last && self.folded.contains_key(&line) {
+                    let end_x = text_x0 + (row_end_char - row_start_char) as f32 * char_width;
+                    draw_fold_marker(frame, Point::new(end_x + char_width * 0.6, y), char_width, line_height, p);
                 }
                 if self.diff_overlay && row_is_last {
                     let end_x = text_x0 + (row_end_char - row_start_char) as f32 * char_width;
@@ -1372,13 +1536,14 @@ impl EditorCanvas {
     /// primary cursor) and `draw_extra_cursors` (for every multi-cursor
     /// caret/selection edge), so neither has to duplicate the wrap-row scan.
     fn wrap_row_for_line(&self, line: usize, col: usize, bounds_width: f32) -> (usize, usize, usize) {
-        if !self.word_wrap {
+        if !self.has_row_map() {
             return (0, 0, line);
         }
-        let text_x0 = GUTTER_WIDTH + TEXT_INSET;
-        let char_width = self.char_width();
+        if !self.word_wrap {
+            return (0, 0, self.wrap_offsets.get(line).copied().unwrap_or(0) as usize);
+        }
         let text = self.document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-        let wrap_cols = wrap_cols_for(bounds_width - text_x0, char_width);
+        let wrap_cols = self.row_cols(bounds_width);
         let row_starts = wrap_row_starts(&text, wrap_cols);
         let col_byte = char_to_byte(&text, col);
         let row_in_line = row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1);
@@ -1394,7 +1559,7 @@ impl EditorCanvas {
     /// (the cursor's), so recomputing its wrap row from scratch here rather
     /// than reusing `draw_content`'s loop is cheap and keeps the two passes
     /// independent.
-    fn draw_caret_and_ghost(&self, frame: &mut Frame, bounds: Rectangle) {
+    fn draw_caret_and_ghost(&self, frame: &mut Frame, bounds: Rectangle, glide: Option<CaretGlide>) {
         self.draw_extra_cursors(frame, bounds);
         if !self.caret_visible && self.ghost_text.is_none() {
             return;
@@ -1418,8 +1583,9 @@ impl EditorCanvas {
         }
 
         if self.caret_visible {
+            let shown = displayed_caret(glide, Point::new(x, y), Instant::now());
             frame.fill(
-                &Path::rectangle(Point::new(x, y + 1.0), Size::new(2.0, line_height - 4.0)),
+                &Path::rectangle(Point::new(shown.x, shown.y + 1.0), Size::new(2.0, line_height - 4.0)),
                 color(p.accent_solid),
             );
         }
@@ -1508,6 +1674,27 @@ impl canvas::Program<Message> for EditorCanvas {
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
         match event {
+            canvas::Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                return self.track_caret(state, *now, bounds.width);
+            }
+            // Mouse wheels (whole notches, `Lines`) glide; touchpads already
+            // send smooth `Pixels` and keep the scrollable's own handling,
+            // as does Ctrl+wheel.
+            canvas::Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x, y } })
+                if self.smooth_scrolling
+                    && !matches!(self.pane, Pane::Solo(_))
+                    && !state.modifiers.command()
+                    && cursor.position_in(bounds).is_some() =>
+            {
+                // The scrollable's own mapping: Shift turns vertical into
+                // horizontal.
+                let (x, y) = if state.modifiers.shift() { (*y, *x) } else { (*x, *y) };
+                let notch = crate::state::WHEEL_NOTCH_PX;
+                return Some(
+                    canvas::Action::publish(Message::EditorWheel { pane: self.pane, dx: -x * notch, dy: -y * notch })
+                        .and_capture(),
+                );
+            }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 // A press outside this canvas hands focus away. Nothing used
                 // to clear `focused` at all, and `handle_key` captures every
@@ -1572,6 +1759,23 @@ impl canvas::Program<Message> for EditorCanvas {
                 // gutter clicks fall through unchanged, to today's
                 // cursor-to-column-0. Primary-pane only, same as go to
                 // definition above.
+                // A fold chevron, or the `⋯` after a folded line.
+                if self.fold_ranges.binary_search_by_key(&line, |&(start, _)| start).is_ok() {
+                    let on_chevron = (FOLD_CHEVRON_X - 6.0..GUTTER_WIDTH).contains(&position.x);
+                    let text_end = col_left(self.document.line_len_chars(line), self.font_size);
+                    let on_marker = self.folded.contains_key(&line) && position.x > text_end;
+                    if on_chevron || on_marker {
+                        return Some(canvas::Action::publish(Message::ToggleFold { line, pane: self.pane }).and_capture());
+                    }
+                }
+
+                // The quick-fix lightbulb, on the caret's line.
+                if self.lightbulb_line == Some(line) && position.x < LIGHTBULB_X + 8.0 {
+                    return Some(
+                        canvas::Action::publish(Message::ShowCodeActions { line, col: self.cursor.col }).and_capture(),
+                    );
+                }
+
                 if self.pane == Pane::Primary
                     && position.x < GUTTER_WIDTH
                     && self.gutter_marks.get(line).and_then(Option::as_ref).is_some()
@@ -1791,7 +1995,7 @@ impl canvas::Program<Message> for EditorCanvas {
         // but it's one rectangle and at most one short text fill — cheap
         // enough that caching it would only add bookkeeping.
         let mut overlay = Frame::new(renderer, bounds.size());
-        self.draw_caret_and_ghost(&mut overlay, bounds);
+        self.draw_caret_and_ghost(&mut overlay, bounds, state.caret_glide);
 
         vec![content, overlay.into_geometry()]
     }
@@ -1824,6 +2028,68 @@ impl canvas::Program<Message> for EditorCanvas {
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+/// Where the fold chevron's center sits: between the line number and the
+/// text.
+const FOLD_CHEVRON_X: f32 = GUTTER_WIDTH - 6.0;
+
+/// The gutter's fold chevron: pointing down over an open range, right
+/// over a folded one (drawn stronger, since it's hiding something).
+fn draw_fold_chevron(frame: &mut Frame, center: Point, folded: bool, p: Palette) {
+    let r = 3.0;
+    let path = Path::new(|b| {
+        if folded {
+            b.move_to(Point::new(center.x - r / 2.0, center.y - r));
+            b.line_to(Point::new(center.x + r / 2.0, center.y));
+            b.line_to(Point::new(center.x - r / 2.0, center.y + r));
+        } else {
+            b.move_to(Point::new(center.x - r, center.y - r / 2.0));
+            b.line_to(Point::new(center.x, center.y + r / 2.0));
+            b.line_to(Point::new(center.x + r, center.y - r / 2.0));
+        }
+    });
+    let stroke_color = if folded { color(p.text_body) } else { tint(p.editor_line_number, 0.7) };
+    frame.stroke(&path, Stroke::default().with_width(1.3).with_color(stroke_color));
+}
+
+/// The `⋯` box drawn after a folded line's text.
+fn draw_fold_marker(frame: &mut Frame, origin: Point, char_width: f32, line_height: f32, p: Palette) {
+    let size = Size::new(char_width * 3.0, line_height - 6.0);
+    let top_left = Point::new(origin.x, origin.y + 3.0);
+    frame.fill(&Path::rounded_rectangle(top_left, size, 3.0.into()), tint(p.text_muted, 0.18));
+    let dot_y = top_left.y + size.height / 2.0;
+    for i in 0..3 {
+        let dot_x = top_left.x + size.width * (0.27 + 0.23 * i as f32);
+        frame.fill(&Path::circle(Point::new(dot_x, dot_y), 1.1), color(p.text_muted));
+    }
+}
+
+/// Where the quick-fix lightbulb's center sits in the gutter: left of the
+/// line number, clear of the git-diff bar.
+const LIGHTBULB_X: f32 = 13.0;
+
+/// A small lightbulb: a round bulb over a two-line base.
+fn draw_lightbulb(frame: &mut Frame, center: Point, p: Palette) {
+    let bulb = color(p.status_warning);
+    let top = Point::new(center.x, center.y - 1.5);
+    frame.fill(&Path::circle(top, 4.0), bulb);
+    frame.fill(&Path::rectangle(Point::new(center.x - 2.0, top.y + 3.0), Size::new(4.0, 2.5)), bulb);
+    frame.fill(&Path::rectangle(Point::new(center.x - 1.5, top.y + 6.0), Size::new(3.0, 1.0)), bulb);
+}
+
+/// Where a caret laid out at `target` shows at `now`: partway along `glide`
+/// if one is heading there (eased out, so it settles gently), otherwise
+/// right at `target`.
+fn displayed_caret(glide: Option<CaretGlide>, target: Point, now: Instant) -> Point {
+    match glide {
+        Some(glide) if glide.to == target => {
+            let t = (now.saturating_duration_since(glide.start).as_secs_f32() / CARET_GLIDE.as_secs_f32()).min(1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            Point::new(glide.from.x + (glide.to.x - glide.from.x) * eased, glide.from.y + (glide.to.y - glide.from.y) * eased)
+        }
+        _ => target,
     }
 }
 
@@ -2085,7 +2351,7 @@ pub fn cursor_pixel_pos(
 /// longer lands at a fixed pixel row once word wrap is on — it can be on
 /// any of that line's visual rows — so this additionally re-derives which
 /// row `col` falls on (`wrap_row_starts`) and how many rows precede `line`
-/// altogether (`wrap_row_offsets`) before doing the same "+1 row, minus
+/// altogether (`row_offsets`) before doing the same "+1 row, minus
 /// scroll" placement `cursor_pixel_pos` does. Falls back to the plain
 /// unwrapped version when `word_wrap` is false, so callers can always go
 /// through this one rather than branching themselves.
@@ -2093,6 +2359,7 @@ pub fn cursor_pixel_pos(
 pub fn cursor_pixel_pos_wrapped(
     document: &Document,
     word_wrap: bool,
+    hidden: &[(usize, usize)],
     line: usize,
     col: usize,
     font_size: f32,
@@ -2101,41 +2368,91 @@ pub fn cursor_pixel_pos_wrapped(
     header_height: f32,
     pane_width: f32,
 ) -> (f32, f32) {
-    if !word_wrap {
+    if !word_wrap && hidden.is_empty() {
         return cursor_pixel_pos(line, col, font_size, scroll_offset, scroll_offset_x, header_height);
     }
     let char_width = font_size * CHAR_WIDTH_RATIO;
     let line_height = font_size * LINE_HEIGHT_RATIO;
-    let wrap_cols = wrap_cols_for_pane(pane_width, font_size);
-    let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-    let col_byte = char_to_byte(&text, col);
-    let row_starts = wrap_row_starts(&text, wrap_cols);
-    let row_in_line = row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1);
-    let row_start_char = byte_to_char(&text, row_starts[row_in_line]);
+    let wrap_cols = word_wrap.then(|| wrap_cols_for_pane(pane_width, font_size));
+    let row_start_char = match wrap_cols {
+        Some(cols) => {
+            let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
+            let col_byte = char_to_byte(&text, col);
+            let row_starts = wrap_row_starts(&text, cols);
+            let row_in_line =
+                row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1);
+            byte_to_char(&text, row_starts[row_in_line])
+        }
+        None => 0,
+    };
 
-    let row_top = row_top_wrapped(document, wrap_cols, line, col, font_size);
+    let offsets = row_offsets(document, wrap_cols, hidden);
+    let row_top = row_top(document, &offsets, wrap_cols, line, col, font_size);
     let x = GUTTER_WIDTH + TEXT_INSET + (col - row_start_char) as f32 * char_width - scroll_offset_x;
     // +1 row so the popup appears *below* the row, not overlapping it.
     let y = header_height + row_top + line_height - scroll_offset;
     (x, y)
 }
 
-/// Absolute y-position (canvas coordinates, what `scroll_offset` is measured
-/// against) of the top of the specific *visual row* that `(line, col)` falls
-/// on under word wrap — the wrap-aware sibling of `line_top`. A buffer
-/// line's own first row depends on how many rows every wrapped line before
-/// it took (`wrap_row_offsets`), and `col` can put the position on any of
-/// that line's *own* rows too (`wrap_row_starts`), not just its first —
-/// callers that only care about a line's start (not a specific column) can
-/// pass `col: 0`, which always resolves to that line's own row 0.
-pub fn row_top_wrapped(document: &Document, wrap_cols: usize, line: usize, col: usize, font_size: f32) -> f32 {
-    let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-    let col_byte = char_to_byte(&text, col);
-    let row_starts = wrap_row_starts(&text, wrap_cols);
-    let row_in_line = row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1);
-    let rows_before_line = wrap_row_offsets(document, wrap_cols).get(line).copied().unwrap_or(0);
-    let visual_row = rows_before_line as usize + row_in_line;
-    TOP_PAD + visual_row as f32 * font_size * LINE_HEIGHT_RATIO
+/// Visual-row offsets for a document laid out with optional word wrap
+/// (`wrap_cols`) and folded lines (`hidden`: sorted, disjoint, inclusive
+/// line ranges, which take no rows) — the same shape as `row_offsets`.
+/// Empty when neither applies: every line is then exactly one row, and
+/// callers use the plain line arithmetic instead.
+pub fn row_offsets(document: &Document, wrap_cols: Option<usize>, hidden: &[(usize, usize)]) -> Vec<u32> {
+    if wrap_cols.is_none() && hidden.is_empty() {
+        return Vec::new();
+    }
+    let line_count = document.line_count();
+    let mut offsets = Vec::with_capacity(line_count + 1);
+    let mut total = 0u32;
+    let mut next_hidden = 0usize;
+    for line in 0..line_count {
+        offsets.push(total);
+        while next_hidden < hidden.len() && hidden[next_hidden].1 < line {
+            next_hidden += 1;
+        }
+        if next_hidden < hidden.len() && hidden[next_hidden].0 <= line {
+            continue;
+        }
+        total += match wrap_cols {
+            Some(cols) => {
+                let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
+                wrap_row_starts(&text, cols).len() as u32
+            }
+            None => 1,
+        };
+    }
+    offsets.push(total);
+    offsets
+}
+
+/// The top of the visual row `(line, col)` lands on, given `row_offsets`'
+/// output for the same layout — `line_top` when `offsets` is empty.
+pub fn row_top(document: &Document, offsets: &[u32], wrap_cols: Option<usize>, line: usize, col: usize, font_size: f32) -> f32 {
+    if offsets.is_empty() {
+        return line_top(line, font_size);
+    }
+    let row_in_line = match wrap_cols {
+        Some(cols) => {
+            let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
+            let col_byte = char_to_byte(&text, col);
+            let row_starts = wrap_row_starts(&text, cols);
+            row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1)
+        }
+        None => 0,
+    };
+    let rows_before_line = offsets.get(line).copied().unwrap_or(0) as usize;
+    TOP_PAD + (rows_before_line + row_in_line) as f32 * font_size * LINE_HEIGHT_RATIO
+}
+
+/// The buffer line shown on visual row `row`, given `row_offsets`' output
+/// (`row` itself when `offsets` is empty).
+pub fn line_at_row(offsets: &[u32], row: usize) -> usize {
+    if offsets.is_empty() {
+        return row;
+    }
+    offsets.partition_point(|&o| (o as usize) <= row).saturating_sub(1).min(offsets.len().saturating_sub(2))
 }
 
 /// Characters that fit in one wrapped row, given the *text* width already
@@ -2164,7 +2481,7 @@ pub fn wrap_cols_for_pane(pane_width: f32, font_size: f32) -> usize {
 /// otherwise hard-breaks at exactly `wrap_cols` chars — so one unbroken
 /// token (a long URL, a minified identifier) still can't grow a row past
 /// its column budget. The row *count* this produces is what
-/// `wrap_row_offsets` keys the vertical layout on, so any change here has
+/// `row_offsets` keys the vertical layout on, so any change here has
 /// to stay consistent with it.
 fn wrap_row_starts(text: &str, wrap_cols: usize) -> Vec<usize> {
     let wrap_cols = wrap_cols.max(1);
@@ -2195,32 +2512,6 @@ fn wrap_row_starts(text: &str, wrap_cols: usize) -> Vec<usize> {
         row_chars += 1;
     }
     starts
-}
-
-/// Cumulative visual-row count before each buffer line, plus a trailing
-/// total — entry `i` is how many visual rows lines `0..i` occupy, so this
-/// has `document.line_count() + 1` entries and its last one is the whole
-/// document's row count. This is what lets `draw`/`hit_test` binary-search
-/// "which buffer line is at visual row R" instead of walking the document
-/// from the top.
-///
-/// Only ever computed while word wrap is actually on (an opt-in setting,
-/// off by default) — its O(document length) cost is paid on every call
-/// rather than chased down with the grow-only/settle-healed caching
-/// `EditorState::max_line_chars` uses for the same reason: word wrap is
-/// mostly reached for prose/markdown-sized files, not the multi-hundred-
-/// thousand-line sources that caching exists to protect.
-pub fn wrap_row_offsets(document: &Document, wrap_cols: usize) -> Vec<u32> {
-    let line_count = document.line_count();
-    let mut offsets = Vec::with_capacity(line_count + 1);
-    let mut total = 0u32;
-    for line in 0..line_count {
-        offsets.push(total);
-        let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-        total += wrap_row_starts(&text, wrap_cols).len() as u32;
-    }
-    offsets.push(total);
-    offsets
 }
 
 /// Byte offset of the `char_idx`-th char of `text`, or `text.len()` past
@@ -2296,7 +2587,7 @@ mod tests {
         // into several, "" is 1 row.
         let document = Document::from_str("short\na much longer line here\n\n");
         let wrap_cols = 5;
-        let offsets = wrap_row_offsets(&document, wrap_cols);
+        let offsets = row_offsets(&document, Some(wrap_cols), &[]);
 
         assert_eq!(offsets.len(), document.line_count() + 1);
         assert_eq!(offsets[0], 0);
@@ -2305,6 +2596,40 @@ mod tests {
             let rows = wrap_row_starts(&text, wrap_cols).len() as u32;
             assert_eq!(offsets[line + 1], offsets[line] + rows, "line {line}");
         }
+    }
+
+    #[test]
+    fn the_caret_glides_with_an_ease_out_and_lands_exactly() {
+        let start = Instant::now();
+        let glide = CaretGlide { from: Point::new(0.0, 0.0), to: Point::new(100.0, 20.0), start };
+        let target = glide.to;
+        assert_eq!(displayed_caret(Some(glide), target, start), Point::new(0.0, 0.0));
+        let half = displayed_caret(Some(glide), target, start + CARET_GLIDE / 2);
+        assert!(half.x > 50.0 && half.x < 100.0, "eased out: past halfway at half time ({})", half.x);
+        assert_eq!(displayed_caret(Some(glide), target, start + CARET_GLIDE * 2), target);
+        // A glide toward somewhere else (the caret moved again) is ignored.
+        assert_eq!(displayed_caret(Some(glide), Point::new(5.0, 5.0), start), Point::new(5.0, 5.0));
+    }
+
+    #[test]
+    fn folded_lines_take_no_rows() {
+        let document = Document::from_str("a\nb\nc\nd\ne\n");
+        // Lines 1-2 hidden (a fold on line 0), and the trailing empty line.
+        let offsets = row_offsets(&document, None, &[(1, 2)]);
+        assert_eq!(offsets, vec![0, 1, 1, 1, 2, 3, 4]);
+        assert_eq!(line_at_row(&offsets, 0), 0);
+        assert_eq!(line_at_row(&offsets, 1), 3, "row 1 is the first line after the fold");
+        assert_eq!(line_at_row(&offsets, 2), 4);
+        assert_eq!(row_top(&document, &offsets, None, 3, 0, 10.0), line_top(1, 10.0));
+        assert!(row_offsets(&document, None, &[]).is_empty(), "no folds, no wrap: plain line arithmetic");
+    }
+
+    #[test]
+    fn folds_and_wrap_combine() {
+        let document = Document::from_str("aaaa aaaa\nb\ncccc cccc\n");
+        let offsets = row_offsets(&document, Some(5), &[(1, 1)]);
+        // Two rows, the hidden line, two rows, the empty last line.
+        assert_eq!(offsets, vec![0, 2, 2, 4, 5]);
     }
 
     const MAX_RENDERED_LINE_CHARS_TEST: usize = crate::state::MAX_RENDERED_LINE_CHARS;

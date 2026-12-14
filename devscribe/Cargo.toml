@@ -30,6 +30,7 @@ lang-markdown = ["devscribe-core/lang-markdown"]
 
 [dependencies]
 devscribe-core = { path = "../devscribe-core", default-features = false }
+ropey.workspace = true
 dirs = "6.0.0"
 iced = { version = "0.14", features = ["canvas", "tokio", "markdown", "highlighter", "advanced", "image", "svg"] }
 # Only for `task::blocking` — runs project search on its own OS thread so a

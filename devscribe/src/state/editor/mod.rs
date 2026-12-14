@@ -18,6 +18,7 @@ mod find_scroll;
 mod panes;
 mod open;
 mod lsp_glue;
+mod folding;
 
 pub use text_utils::*;
 pub use layout::*;
@@ -262,6 +263,21 @@ pub struct EditorContextMenu {
     pub y: f32,
 }
 
+/// `State::code_actions` — the quick-fix menu (`Ctrl+.`). It exists from
+/// the moment the request goes out, but only shows once `actions` arrives,
+/// and a reply is only accepted for the same file and position
+/// (`line`/`character`, the request's own UTF-16 position).
+#[derive(Debug, Clone)]
+pub struct CodeActionMenu {
+    pub path: PathBuf,
+    pub line: u32,
+    pub character: u32,
+    /// The caret position, as char columns, to anchor the popup at.
+    pub at: CursorPos,
+    pub actions: Option<Vec<lsp::CodeActionOrCommand>>,
+    pub selected: usize,
+}
+
 /// `State::rename_prompt` — "Rename Symbol"'s floating input. `line`/`col`
 /// are the position the eventual `LspCommand::Rename` request targets (the
 /// same ones `EditorContextMenu` had when "Rename Symbol" was clicked);
@@ -349,7 +365,18 @@ pub struct EditorState {
     /// that isn't written to disk.
     pub bookmarks: std::collections::BTreeSet<usize>,
     pub language: Option<syntax::Language>,
+    /// What the canvas draws: `base_highlights` with `semantic` laid over
+    /// it (`syntax::overlay_spans`), or just `base_highlights` when there
+    /// are no semantic tokens.
     pub highlights: Rc<Vec<Span>>,
+    /// Tree-sitter's own spans.
+    pub base_highlights: Rc<Vec<Span>>,
+    /// The language server's semantic tokens, as byte ranges in the
+    /// buffer — see `SemanticOverlay`.
+    pub semantic: Rc<SemanticOverlay>,
+    /// `edit_seq` when the last semantic-token request went out; a reply
+    /// is only used if nothing has been typed since.
+    pub semantic_request: Option<u64>,
     /// Every bracket character's nesting depth, for rainbow bracket-pair
     /// colorization (roadmap item 15) — recomputed alongside `highlights`
     /// (see `rehighlight_with`), not on every `view()` like
@@ -357,8 +384,38 @@ pub struct EditorState {
     /// is a whole-document scan, too expensive to redo every frame.
     pub bracket_depths: Rc<Vec<BracketDepth>>,
     highlighter: syntax::Highlighter,
+    /// The buffer's syntax tree (outline, breadcrumbs, sticky scroll). Kept
+    /// in step with every edit (`Tree::edit` in `edit_insert`/`edit_remove`)
+    /// and re-parsed incrementally by `parser` at settle; `None` after a
+    /// wholesale buffer swap (undo/redo, line-ending conversion), which makes
+    /// the next reparse a full one.
     tree: Option<outline::Tree>,
+    /// Every range that can fold, `(first_line, last_line)` inclusive,
+    /// sorted by first line — see `outline::fold_ranges`. Refreshed with
+    /// each settled reparse, and slid along with edits in between.
+    pub fold_ranges: Rc<Vec<(usize, usize)>>,
+    /// The folded ranges, first line → last line.
+    pub folded: Rc<BTreeMap<usize, usize>>,
+    /// The lines `folded` hides, as sorted, disjoint, inclusive ranges —
+    /// what the canvas lays out rows from.
+    pub hidden: Rc<Vec<(usize, usize)>>,
+    /// `None` for a language with no outline grammar. See `tree`.
+    parser: Option<outline::IncrementalParser>,
+    /// Bumped by every change to the buffer, never restored by undo (unlike
+    /// `revision`), so a background highlight result can tell whether the
+    /// text it was computed from is still the text on screen. See
+    /// `HighlightJob`.
+    edit_seq: u64,
+    /// A `textDocument/formatting` request in flight for this buffer — see
+    /// `FormatRequest`.
+    pub format_request: Option<FormatRequest>,
+    /// A smooth mouse-wheel scroll in progress — see `ScrollAnimation`.
+    pub scroll_anim: Option<ScrollAnimation>,
     pub diagnostics: Rc<Vec<EditorDiagnostic>>,
+    /// `diagnostics` exactly as the server sent them: a code-action request
+    /// passes the ones at the caret back, and servers key their quick fixes
+    /// on fields (`code`, `data`) the converted list drops.
+    pub lsp_diagnostics: Vec<lsp::Diagnostic>,
     /// Roadmap item 13 — see `EditorInlayHint`. Empty until the server's
     /// first `textDocument/inlayHint` reply lands (`request_inlay_hints_for`),
     /// same "starts empty, filled asynchronously" lifecycle as `diagnostics`.
@@ -510,6 +567,92 @@ pub struct EditorState {
     /// and the only thing that can tell "undone back to exactly what's on
     /// disk" apart from "undone past the save point" — see `undo`.
     saved_revision: u64,
+}
+
+/// `EditorState::semantic`: the server's semantic tokens converted to
+/// buffer byte ranges. `spans` are the ones with a colour (sorted, never
+/// overlapping); `mutable` the mutable bindings, which are underlined.
+/// Both slide along with edits, like `highlights`, until the next reply.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SemanticOverlay {
+    pub spans: Vec<Span>,
+    pub mutable: Vec<(usize, usize)>,
+}
+
+impl SemanticOverlay {
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty() && self.mutable.is_empty()
+    }
+}
+
+/// `EditorState::scroll_anim`: where a mouse-wheel scroll of `pane` is
+/// heading. Each `Message::ScrollFrame` moves the view part of the way
+/// there (`SCROLL_EASE`); further wheel notches move the target, so a fast
+/// spin keeps gliding instead of stuttering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollAnimation {
+    pub pane: Pane,
+    pub target_x: f32,
+    pub target_y: f32,
+    pub last_frame: Instant,
+}
+
+/// How quickly a smooth scroll closes in on its target: the remaining
+/// distance shrinks by a factor of e every this long.
+pub const SCROLL_EASE: Duration = Duration::from_millis(55);
+
+/// One mouse-wheel notch, in pixels — the same distance the native
+/// scrollable moves, just animated.
+pub const WHEEL_NOTCH_PX: f32 = 60.0;
+
+/// `EditorState::format_request`. `edit_seq` is the buffer's own
+/// `EditorState::edit_seq` when the request went out: the server's edits
+/// are positions in *that* text, so they're dropped if anything was typed
+/// since. `save_after` marks a format-on-save, which writes the file once
+/// the reply (or `FORMAT_ON_SAVE_TIMEOUT`) arrives, formatted or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatRequest {
+    pub edit_seq: u64,
+    pub save_after: bool,
+}
+
+/// How long a format-on-save waits for the server before saving the file
+/// unformatted, so a hung or slow server never blocks a save.
+pub const FORMAT_ON_SAVE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Syntax highlighting for one buffer, to run off the UI thread: see
+/// `EditorState::reparse_deferred`.
+#[derive(Debug, Clone)]
+pub struct HighlightJob {
+    pub path: PathBuf,
+    /// `EditorState::edit_seq` when the job was made.
+    pub edit_seq: u64,
+    pub language: syntax::Language,
+    /// A snapshot of the buffer (ropes share their storage, so this is cheap).
+    pub rope: ropey::Rope,
+    /// The buffer's syntax tree, for fold ranges (shared, so also cheap).
+    pub tree: Option<outline::Tree>,
+}
+
+impl HighlightJob {
+    pub fn run(self) -> HighlightResult {
+        let (spans, bracket_depths) = syntax::highlight_rope(self.language, &self.rope);
+        let folds = match &self.tree {
+            Some(tree) => outline::fold_ranges(tree, &self.rope),
+            None => outline::indent_fold_ranges(&self.rope),
+        };
+        HighlightResult { path: self.path, edit_seq: self.edit_seq, spans, bracket_depths, folds }
+    }
+}
+
+/// A finished `HighlightJob`, applied by `EditorState::apply_highlights`.
+#[derive(Debug, Clone)]
+pub struct HighlightResult {
+    pub path: PathBuf,
+    pub edit_seq: u64,
+    pub spans: Vec<Span>,
+    pub bracket_depths: Vec<BracketDepth>,
+    pub folds: Vec<(usize, usize)>,
 }
 
 /// A point in `EditorState::undo_stack`/`redo_stack` — the whole buffer plus

@@ -12,6 +12,13 @@ use std::process::Stdio;
 use async_lsp::lsp_types::{
     ClientCapabilities, CompletionClientCapabilities, CompletionParams, CompletionResponse,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DocumentFormattingParams, FormattingOptions, ApplyWorkspaceEditParams, ApplyWorkspaceEditResponse,
+    CodeActionCapabilityResolveSupport, CodeActionClientCapabilities, CodeActionContext,
+    CodeActionKindLiteralSupport, CodeActionLiteralSupport, CodeActionParams,
+    DocumentChangeOperation, DocumentChanges, ExecuteCommandParams, WorkspaceEditClientCapabilities,
+    SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensClientCapabilities,
+    SemanticTokensClientCapabilitiesRequests, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities, TokenFormat,
     DynamicRegistrationClientCapabilities, GotoCapability, GotoDefinitionParams,
     GotoDefinitionResponse, Hover, HoverClientCapabilities, HoverContents, HoverParams,
     InitializeParams, InitializedParams, InlayHint, InlayHintClientCapabilities, InlayHintKind,
@@ -25,12 +32,14 @@ use async_lsp::lsp_types::{
     WorkspaceSymbolClientCapabilities, WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use async_lsp::router::Router;
+
+use crate::syntax::HighlightKind;
 use async_lsp::{LanguageClient, LanguageServer, MainLoop, ResponseError};
 use futures::channel::mpsc;
 use futures::{FutureExt, SinkExt, StreamExt};
 
 pub use async_lsp::lsp_types::{
-    CompletionItem, CompletionItemKind, Diagnostic, DiagnosticSeverity, Documentation,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CompletionItem, CompletionItemKind, Diagnostic, DiagnosticSeverity, Documentation,
     InsertTextFormat, Location, MarkupContent, ParameterInformation, ParameterLabel, Position,
     Range, SignatureInformation, SymbolKind, TextEdit, Url,
 };
@@ -165,6 +174,27 @@ pub enum LspCommand {
     /// this whenever a buffer settles after an edit (`flush_pending_edits`),
     /// mirroring how it re-sends `DidChange` there.
     InlayHint { uri: Url, start_line: u32, start_character: u32, end_line: u32, end_character: u32 },
+    /// `textDocument/formatting` — "Format Document", and format on save.
+    /// Answered with `LspEvent::Formatted` every time, even when the server
+    /// has no formatter or the request fails, so a save waiting on it is
+    /// never left hanging.
+    Formatting { uri: Url, tab_size: u32, insert_spaces: bool },
+    /// `textDocument/codeAction` — the quick fixes and refactors on offer
+    /// for `range` (the caret, or the selection). `diagnostics` are the
+    /// ones touching that range, sent back as the server reported them:
+    /// most quick fixes are keyed on a diagnostic's `code`/`data`.
+    CodeAction { uri: Url, range: Range, diagnostics: Vec<Diagnostic> },
+    /// Runs one action from a `LspEvent::CodeActions` reply: resolves its
+    /// edit first if the server deferred it (`codeAction/resolve`), applies
+    /// the edit (`LspEvent::ApplyEdit`), then runs its command, if any
+    /// (`workspace/executeCommand`; whatever the command changes comes back
+    /// as more `ApplyEdit`s through `workspace/applyEdit`).
+    RunCodeAction { action: CodeActionOrCommand },
+    /// `textDocument/semanticTokens/full` — the server's own classification
+    /// of every identifier (a macro vs a function, a trait vs a struct, a
+    /// mutable binding), laid over tree-sitter's colours. Answered with
+    /// `LspEvent::SemanticTokens`, unless the server doesn't offer them.
+    SemanticTokens { uri: Url },
 }
 
 /// An event a running worker reports back to the app.
@@ -250,6 +280,21 @@ pub enum LspEvent {
     /// feature from parameter-name hints. Empty means the server had
     /// nothing to offer for this range, not an error.
     InlayHints { uri: Url, hints: Vec<InlayHintEntry> },
+    /// The result of a `LspCommand::Formatting` request. `edits: None`
+    /// means the server can't format this file (no formatting provider, or
+    /// the request failed); `Some(vec![])` means it's already formatted.
+    Formatted { uri: Url, edits: Option<Vec<TextEdit>> },
+    /// The result of a `LspCommand::CodeAction` request, for the caret
+    /// position `line`/`character` it was made for. Empty means nothing is
+    /// on offer there.
+    CodeActions { uri: Url, line: u32, character: u32, actions: Vec<CodeActionOrCommand> },
+    /// The result of a `LspCommand::SemanticTokens` request, decoded to
+    /// absolute positions and already mapped to highlight kinds — see
+    /// `SemanticTokenEntry`.
+    SemanticTokens { uri: Url, tokens: Vec<SemanticTokenEntry> },
+    /// Edits to apply, from a code action or a server's
+    /// `workspace/applyEdit` request. `label` says what they're for.
+    ApplyEdit { label: String, edits: Vec<(Url, Vec<TextEdit>)> },
     /// Binary not found anywhere — the app should auto-install it.
     NeedsInstall,
     /// The server binary couldn't be spawned, or the connection died.
@@ -271,6 +316,74 @@ pub enum LspEvent {
         percentage: Option<u32>,
         done: bool,
     },
+}
+
+/// One semantic token, decoded from the LSP's relative encoding. `line`,
+/// `start` and `length` are in UTF-16 code units, like every LSP position.
+/// `kind` is the colour to draw it in (`None`: leave tree-sitter's), and
+/// `mutable` marks a mutable binding, which is underlined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemanticTokenEntry {
+    pub line: u32,
+    pub start: u32,
+    pub length: u32,
+    pub kind: Option<HighlightKind>,
+    pub mutable: bool,
+}
+
+/// Which colour a semantic token gets, from its type and modifiers (names
+/// from the server's legend: the LSP's standard ones, plus the extras
+/// rust-analyzer, clangd and jdtls send). `None` leaves tree-sitter's colour
+/// alone — punctuation, operators and anything not worth overriding.
+pub fn semantic_token_kind(token_type: &str, modifiers: &[&str]) -> Option<HighlightKind> {
+    let constant = modifiers.contains(&"constant") || (modifiers.contains(&"static") && modifiers.contains(&"readonly"));
+    Some(match token_type {
+        "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" | "typeAlias"
+        | "builtinType" | "union" | "trait" | "selfTypeKeyword" | "concept" => HighlightKind::Type,
+        "function" | "method" => HighlightKind::Function,
+        "macro" | "macroBang" | "procMacro" => HighlightKind::Macro,
+        "enumMember" | "boolean" | "constParameter" => HighlightKind::Constant,
+        "variable" | "property" | "parameter" if constant => HighlightKind::Constant,
+        "variable" | "property" | "parameter" => HighlightKind::Default,
+        "keyword" | "modifier" | "selfKeyword" => HighlightKind::Keyword,
+        "decorator" | "attribute" | "builtinAttribute" | "derive" | "deriveHelper" | "lifetime" | "label"
+        | "annotation" => HighlightKind::Attribute,
+        "string" | "character" | "regexp" => HighlightKind::String,
+        "number" => HighlightKind::Number,
+        "comment" => HighlightKind::Comment,
+        _ => return None,
+    })
+}
+
+/// Decodes `data` (each token's position relative to the previous one)
+/// using `legend`, dropping tokens that change nothing.
+fn decode_semantic_tokens(data: &[SemanticToken], legend: &SemanticTokensLegend) -> Vec<SemanticTokenEntry> {
+    let (mut line, mut start) = (0u32, 0u32);
+    let mut out = Vec::with_capacity(data.len());
+    for token in data {
+        if token.delta_line > 0 {
+            line += token.delta_line;
+            start = token.delta_start;
+        } else {
+            start += token.delta_start;
+        }
+        let Some(token_type) = legend.token_types.get(token.token_type as usize) else {
+            continue;
+        };
+        let modifiers: Vec<&str> = legend
+            .token_modifiers
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| *bit < 32 && token.token_modifiers_bitset & (1 << bit) != 0)
+            .map(|(_, modifier)| modifier.as_str())
+            .collect();
+        let kind = semantic_token_kind(token_type.as_str(), &modifiers);
+        let mutable = modifiers.contains(&"mutable");
+        if kind.is_some() || mutable {
+            out.push(SemanticTokenEntry { line, start, length: token.length, kind, mutable });
+        }
+    }
+    out
 }
 
 /// One `workspace/symbol` search result, flattened from whichever of
@@ -304,6 +417,7 @@ pub struct InlayHintEntry {
 struct ClientState {
     diagnostics_tx: mpsc::UnboundedSender<PublishDiagnosticsParams>,
     progress_tx: mpsc::UnboundedSender<ProgressParams>,
+    apply_edit_tx: mpsc::UnboundedSender<ApplyWorkspaceEditParams>,
 }
 
 impl LanguageClient for ClientState {
@@ -318,6 +432,20 @@ impl LanguageClient for ClientState {
     fn progress(&mut self, params: ProgressParams) -> Self::NotifyResult {
         let _ = self.progress_tx.unbounded_send(params);
         ControlFlow::Continue(())
+    }
+
+    /// A server asking the editor to change files — what most code-action
+    /// commands do instead of returning an edit. The edit is forwarded to
+    /// the app and reported as applied: the app applies it to the open
+    /// buffer (opening the file first if needed) without asking.
+    fn apply_edit(
+        &mut self,
+        params: ApplyWorkspaceEditParams,
+    ) -> futures::future::BoxFuture<'static, Result<ApplyWorkspaceEditResponse, Self::Error>> {
+        let sent = self.apply_edit_tx.unbounded_send(params).is_ok();
+        Box::pin(async move {
+            Ok(ApplyWorkspaceEditResponse { applied: sent, failure_reason: None, failed_change: None })
+        })
     }
 
     fn show_message(&mut self, _params: ShowMessageParams) -> Self::NotifyResult {
@@ -448,8 +576,9 @@ pub async fn run(
 
     let (diagnostics_tx, mut diagnostics_rx) = mpsc::unbounded();
     let (progress_tx, mut progress_rx) = mpsc::unbounded();
+    let (apply_edit_tx, mut apply_edit_rx) = mpsc::unbounded();
     let (mainloop, mut server) = MainLoop::new_client(|_server| {
-        let mut router = Router::from_language_client(ClientState { diagnostics_tx, progress_tx });
+        let mut router = Router::from_language_client(ClientState { diagnostics_tx, progress_tx, apply_edit_tx });
         // Ignore any server notifications we don't explicitly handle (e.g.
         // jdtls sends language/status, language/actionableNotification, etc.).
         router.unhandled_notification(|_, _| ControlFlow::Continue(()));
@@ -505,9 +634,96 @@ pub async fn run(
                         inlay_hint: Some(InlayHintClientCapabilities {
                             ..Default::default()
                         }),
+                        formatting: Some(DynamicRegistrationClientCapabilities {
+                            ..Default::default()
+                        }),
+                        semantic_tokens: Some(SemanticTokensClientCapabilities {
+                            dynamic_registration: None,
+                            requests: SemanticTokensClientCapabilitiesRequests {
+                                range: Some(false),
+                                full: Some(SemanticTokensFullOptions::Bool(true)),
+                            },
+                            token_types: [
+                                SemanticTokenType::NAMESPACE,
+                                SemanticTokenType::TYPE,
+                                SemanticTokenType::CLASS,
+                                SemanticTokenType::ENUM,
+                                SemanticTokenType::INTERFACE,
+                                SemanticTokenType::STRUCT,
+                                SemanticTokenType::TYPE_PARAMETER,
+                                SemanticTokenType::PARAMETER,
+                                SemanticTokenType::VARIABLE,
+                                SemanticTokenType::PROPERTY,
+                                SemanticTokenType::ENUM_MEMBER,
+                                SemanticTokenType::EVENT,
+                                SemanticTokenType::FUNCTION,
+                                SemanticTokenType::METHOD,
+                                SemanticTokenType::MACRO,
+                                SemanticTokenType::KEYWORD,
+                                SemanticTokenType::MODIFIER,
+                                SemanticTokenType::COMMENT,
+                                SemanticTokenType::STRING,
+                                SemanticTokenType::NUMBER,
+                                SemanticTokenType::REGEXP,
+                                SemanticTokenType::OPERATOR,
+                                SemanticTokenType::DECORATOR,
+                            ]
+                            .to_vec(),
+                            token_modifiers: [
+                                SemanticTokenModifier::DECLARATION,
+                                SemanticTokenModifier::DEFINITION,
+                                SemanticTokenModifier::READONLY,
+                                SemanticTokenModifier::STATIC,
+                                SemanticTokenModifier::DEPRECATED,
+                                SemanticTokenModifier::ABSTRACT,
+                                SemanticTokenModifier::ASYNC,
+                                SemanticTokenModifier::MODIFICATION,
+                                SemanticTokenModifier::DOCUMENTATION,
+                                SemanticTokenModifier::DEFAULT_LIBRARY,
+                                SemanticTokenModifier::new("mutable"),
+                                SemanticTokenModifier::new("constant"),
+                            ]
+                            .to_vec(),
+                            formats: vec![TokenFormat::RELATIVE],
+                            overlapping_token_support: Some(false),
+                            multiline_token_support: Some(false),
+                            server_cancel_support: None,
+                            augments_syntax_tokens: Some(true),
+                        }),
+                        code_action: Some(CodeActionClientCapabilities {
+                            code_action_literal_support: Some(CodeActionLiteralSupport {
+                                code_action_kind: CodeActionKindLiteralSupport {
+                                    value_set: [
+                                        CodeActionKind::EMPTY,
+                                        CodeActionKind::QUICKFIX,
+                                        CodeActionKind::REFACTOR,
+                                        CodeActionKind::REFACTOR_EXTRACT,
+                                        CodeActionKind::REFACTOR_INLINE,
+                                        CodeActionKind::REFACTOR_REWRITE,
+                                        CodeActionKind::SOURCE,
+                                        CodeActionKind::SOURCE_ORGANIZE_IMPORTS,
+                                    ]
+                                    .into_iter()
+                                    .map(|kind| kind.as_str().to_string())
+                                    .collect(),
+                                },
+                            }),
+                            is_preferred_support: Some(true),
+                            disabled_support: Some(true),
+                            data_support: Some(true),
+                            resolve_support: Some(CodeActionCapabilityResolveSupport {
+                                properties: vec!["edit".into()],
+                            }),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }),
                     workspace: Some(WorkspaceClientCapabilities {
+                        apply_edit: Some(true),
+                        workspace_edit: Some(WorkspaceEditClientCapabilities {
+                            document_changes: Some(true),
+                            ..Default::default()
+                        }),
                         symbol: Some(WorkspaceSymbolClientCapabilities {
                             ..Default::default()
                         }),
@@ -542,15 +758,33 @@ pub async fn run(
             }
         }
     };
-    if let Err(err) = init {
-        let _ = output
-            .send(LspEvent::Unavailable(format!(
-                "initialize failed: {err} — see {}",
-                log_path.display()
-            )))
-            .await;
-        return;
+    let server_caps = match init {
+        Ok(result) => result.capabilities,
+        Err(err) => {
+            let _ = output
+                .send(LspEvent::Unavailable(format!(
+                    "initialize failed: {err} — see {}",
+                    log_path.display()
+                )))
+                .await;
+            return;
+        }
+    };
+    // The legend names the token types and modifiers by index; `None` if
+    // the server can't produce whole-document tokens.
+    let semantic_legend = match &server_caps.semantic_tokens_provider {
+        Some(SemanticTokensServerCapabilities::SemanticTokensOptions(options)) => Some(options),
+        Some(SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(options)) => {
+            Some(&options.semantic_tokens_options)
+        }
+        None => None,
     }
+    .filter(|options| !matches!(options.full, None | Some(SemanticTokensFullOptions::Bool(false))))
+    .map(|options| options.legend.clone());
+    let can_format = server_caps
+        .document_formatting_provider
+        .as_ref()
+        .is_some_and(|provider| !matches!(provider, OneOf::Left(false)));
     if server.initialized(InitializedParams {}).is_err() {
         let _ = output
             .send(LspEvent::Unavailable(format!(
@@ -572,6 +806,35 @@ pub async fn run(
     // after the first edit.
     let mut doc_versions: HashMap<Url, i32> = HashMap::new();
 
+    // Drives `$fut` (a server request) alongside the main loop until it
+    // answers. If the main loop ends first (the server died), the error is
+    // logged and `run` returns, the same as every request arm below.
+    macro_rules! request {
+        ($fut:expr) => {{
+            let fut = $fut.fuse();
+            futures::pin_mut!(fut);
+            let result = loop {
+                futures::select! {
+                    r = fut => break Some(r),
+                    r = mainloop_fut => {
+                        if let Err(err) = r {
+                            let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                            let _ = std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(&log_path)
+                                .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
+                        }
+                        break None;
+                    }
+                }
+            };
+            match result {
+                Some(r) => r,
+                None => return,
+            }
+        }};
+    }
+
     loop {
         futures::select! {
             r = mainloop_fut => {
@@ -589,6 +852,16 @@ pub async fn run(
                 let event = LspEvent::Diagnostics {
                     uri: params.uri,
                     diagnostics: params.diagnostics,
+                };
+                if output.send(event).await.is_err() {
+                    break;
+                }
+            }
+            params = apply_edit_rx.next() => {
+                let Some(params) = params else { break };
+                let event = LspEvent::ApplyEdit {
+                    label: params.label.unwrap_or_else(|| "Code action".into()),
+                    edits: workspace_edit_to_changes(params.edit),
                 };
                 if output.send(event).await.is_err() {
                     break;
@@ -932,6 +1205,84 @@ pub async fn run(
                             let _ = output.send(LspEvent::InlayHints { uri, hints }).await;
                         }
                     }
+                    LspCommand::Formatting { uri, tab_size, insert_spaces } => {
+                        let edits = if can_format {
+                            let result = request!(server.formatting(DocumentFormattingParams {
+                                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                                options: FormattingOptions {
+                                    tab_size,
+                                    insert_spaces,
+                                    trim_trailing_whitespace: Some(true),
+                                    insert_final_newline: Some(true),
+                                    trim_final_newlines: Some(true),
+                                    ..FormattingOptions::default()
+                                },
+                                work_done_progress_params: WorkDoneProgressParams::default(),
+                            }));
+                            result.ok().map(Option::unwrap_or_default)
+                        } else {
+                            None
+                        };
+                        let _ = output.send(LspEvent::Formatted { uri, edits }).await;
+                    }
+                    LspCommand::SemanticTokens { uri } => {
+                        let Some(legend) = semantic_legend.as_ref() else { continue };
+                        let result = request!(server.semantic_tokens_full(SemanticTokensParams {
+                            work_done_progress_params: WorkDoneProgressParams::default(),
+                            partial_result_params: PartialResultParams::default(),
+                            text_document: TextDocumentIdentifier { uri: uri.clone() },
+                        }));
+                        let data = match result {
+                            Ok(Some(SemanticTokensResult::Tokens(tokens))) => tokens.data,
+                            Ok(Some(SemanticTokensResult::Partial(partial))) => partial.data,
+                            _ => continue,
+                        };
+                        let tokens = decode_semantic_tokens(&data, legend);
+                        let _ = output.send(LspEvent::SemanticTokens { uri, tokens }).await;
+                    }
+                    LspCommand::CodeAction { uri, range, diagnostics } => {
+                        let result = request!(server.code_action(CodeActionParams {
+                            text_document: TextDocumentIdentifier { uri: uri.clone() },
+                            range,
+                            context: CodeActionContext { diagnostics, only: None, trigger_kind: None },
+                            work_done_progress_params: WorkDoneProgressParams::default(),
+                            partial_result_params: PartialResultParams::default(),
+                        }));
+                        let actions = result.ok().flatten().unwrap_or_default();
+                        let event = LspEvent::CodeActions {
+                            uri,
+                            line: range.start.line,
+                            character: range.start.character,
+                            actions,
+                        };
+                        let _ = output.send(event).await;
+                    }
+                    LspCommand::RunCodeAction { action } => {
+                        let (title, edit, command) = match action {
+                            CodeActionOrCommand::Command(command) => (command.title.clone(), None, Some(command)),
+                            CodeActionOrCommand::CodeAction(mut action) => {
+                                if action.edit.is_none() && action.data.is_some() {
+                                    if let Ok(resolved) = request!(server.code_action_resolve(action.clone())) {
+                                        action = resolved;
+                                    }
+                                }
+                                (action.title, action.edit, action.command)
+                            }
+                        };
+                        if let Some(edit) = edit {
+                            let edits = workspace_edit_to_changes(edit);
+                            let _ = output.send(LspEvent::ApplyEdit { label: title, edits }).await;
+                        }
+                        if let Some(command) = command {
+                            // Any edits the command makes arrive through
+                            // `workspace/applyEdit` while this waits.
+                            let _ = request!(server.execute_command(ExecuteCommandParams {
+                                command: command.command,
+                                arguments: command.arguments.unwrap_or_default(),
+                                work_done_progress_params: WorkDoneProgressParams::default(),
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -999,7 +1350,34 @@ fn workspace_symbol_response_to_entries(response: WorkspaceSymbolResponse) -> Ve
 /// than re-deriving this same "handle `None`, iterate the map" dance
 /// itself).
 fn workspace_edit_to_changes(edit: async_lsp::lsp_types::WorkspaceEdit) -> Vec<(Url, Vec<TextEdit>)> {
-    edit.changes.map(|m| m.into_iter().collect()).unwrap_or_default()
+    let mut changes: Vec<(Url, Vec<TextEdit>)> = edit.changes.map(|m| m.into_iter().collect()).unwrap_or_default();
+    // `documentChanges` (which this client advertises, since code actions
+    // commonly use it) carries the same text edits with a version per
+    // file. File creates/renames/deletes are skipped: the editor only
+    // changes text.
+    let text_document_edits = match edit.document_changes {
+        Some(DocumentChanges::Edits(edits)) => edits,
+        Some(DocumentChanges::Operations(ops)) => ops
+            .into_iter()
+            .filter_map(|op| match op {
+                DocumentChangeOperation::Edit(edit) => Some(edit),
+                DocumentChangeOperation::Op(_) => None,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    for doc_edit in text_document_edits {
+        let edits = doc_edit
+            .edits
+            .into_iter()
+            .map(|edit| match edit {
+                OneOf::Left(edit) => edit,
+                OneOf::Right(annotated) => annotated.text_edit,
+            })
+            .collect();
+        changes.push((doc_edit.text_document.uri, edits));
+    }
+    changes
 }
 
 /// Flattens any of `HoverContents`' three shapes into plain text for the

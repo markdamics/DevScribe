@@ -95,6 +95,14 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         Vec::new()
     };
     let bookmarks = if pane == Pane::Primary { editor.bookmarks.clone() } else { Default::default() };
+    let semantic = editor.semantic.clone();
+    let smooth_scrolling = state.smooth_scrolling;
+    let smooth_caret = state.smooth_caret;
+    let cursor_line = view.cursor.line;
+    let lightbulb_line = (pane == Pane::Primary
+        && editor.diagnostics.iter().any(|d| d.start.line <= cursor_line && cursor_line <= d.end.line)
+        && crate::state::lsp_ready_for(state, &editor.path))
+    .then_some(cursor_line);
     let content_revision = editor.revision();
     let pending_revert_line = editor.pending_revert_line;
     let problem_lens_enabled = state.problem_lens_enabled;
@@ -107,9 +115,24 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         todo_highlights: state.todo_highlights,
         color_previews: state.color_previews,
     };
+    // Folded lines take no rows. Without word wrap the row layout doesn't
+    // depend on the pane's width, so it's built once here; with it, it's
+    // built inside `responsive` below, which knows the width.
+    let hidden = editor.hidden.clone();
+    let fold_ranges = editor.fold_ranges.clone();
+    let folded = editor.folded.clone();
+    let unwrapped_offsets = std::rc::Rc::new(if word_wrap {
+        Vec::new()
+    } else {
+        editor_canvas::row_offsets(&document, None, &hidden)
+    });
+    let first_visible = editor_canvas::line_at_row(
+        &unwrapped_offsets,
+        editor_canvas::first_visible_line(view.scroll_offset, font_size),
+    );
     // incline.nvim hides a window's label while the cursor is on the line
     // it would cover — the first visible one.
-    let incline_hidden = editor_canvas::first_visible_line(view.scroll_offset, font_size) == view.cursor.line;
+    let incline_hidden = first_visible == view.cursor.line;
     let show_incline = state.split_tab.is_some() && matches!(pane, Pane::Primary | Pane::Split) && !incline_hidden;
     let leader_active = state.leader.is_some();
     let focus_request = state.focus_request;
@@ -121,7 +144,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     let sticky_scopes = if word_wrap {
         Vec::new()
     } else {
-        editor.sticky_scopes_at_line(editor_canvas::first_visible_line(scroll_offset, font_size))
+        editor.sticky_scopes_at_line(first_visible)
     };
     let max_line_chars = editor.max_line_chars();
     // Position-checked here (not trusted from storage) — see
@@ -147,14 +170,14 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         // and `size.width`, both of which only meet in this closure —
         // `draw`/`hit_test` then reuse this same copy rather than each
         // re-deriving their own. Left empty (and unused) when word wrap is
-        // off — see `wrap_row_offsets`'s own doc comment for the O(document
+        // off — see `row_offsets`'s own doc comment for the O(document
         // length) cost this accepts whenever it's actually on.
-        let wrap_offsets = std::rc::Rc::new(if word_wrap {
+        let wrap_offsets = if word_wrap {
             let wrap_cols = editor_canvas::wrap_cols_for_pane(size.width, font_size);
-            editor_canvas::wrap_row_offsets(&document, wrap_cols)
+            std::rc::Rc::new(editor_canvas::row_offsets(&document, Some(wrap_cols), &hidden))
         } else {
-            Vec::new()
-        });
+            unwrapped_offsets.clone()
+        };
 
         let program = EditorCanvas {
             look,
@@ -189,6 +212,12 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
             pane,
             extra_cursors: extra_cursors.clone(),
             bookmarks: bookmarks.clone(),
+            lightbulb_line,
+            semantic: semantic.clone(),
+            fold_ranges: fold_ranges.clone(),
+            folded: folded.clone(),
+            smooth_scrolling,
+            smooth_caret,
             sticky_scopes: sticky_scopes.clone(),
         };
 
@@ -203,10 +232,9 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         } else {
             editor_canvas::content_width(max_line_chars, font_size).max(size.width)
         };
-        let content_rows = if word_wrap {
-            wrap_offsets.last().copied().unwrap_or(0) as usize
-        } else {
-            line_count
+        let content_rows = match wrap_offsets.last() {
+            Some(&rows) => rows as usize,
+            None => line_count,
         };
 
         let canvas_widget = canvas(program)
@@ -249,10 +277,10 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         // ruler's ticks land on the same visual row the wrapped text
         // actually renders at — see `overview_ruler`'s own doc comment.
         let row_for_line = |line: usize| -> usize {
-            if word_wrap {
-                wrap_offsets.get(line).copied().unwrap_or(0) as usize
-            } else {
+            if wrap_offsets.is_empty() {
                 line
+            } else {
+                wrap_offsets.get(line).copied().unwrap_or(0) as usize
             }
         };
         let diagnostic_rows: Vec<(usize, DiagnosticSeverity)> =
@@ -585,8 +613,10 @@ pub fn view(state: &State, window: iced::window::Id) -> Element<'_, Message> {
         });
 
     let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+    layers.extend(crate::ui::peek_view::view(state, p));
     layers.extend(completions::view(state, p));
     layers.extend(completions::signature_help_view(state, p));
+    layers.extend(completions::code_actions_view(state, p));
     layers.extend(hover_popup::view(state, p));
     layers.extend(breadcrumb_bar::hover_view(state, p));
     layers.extend(status_bar::background_tasks_panel(state, p));

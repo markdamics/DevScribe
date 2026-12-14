@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -435,6 +435,12 @@ pub struct State {
     /// `None` when `OpenFileDialog` was used from an already-open project,
     /// where the file opens immediately with no project load to wait on.
     pub pending_solo_open: Option<PathBuf>,
+    /// The project `startup()` picked to auto-reopen, taken by `boot` and
+    /// loaded in the background (`start_loading_project`).
+    pub startup_reopen: Option<PathBuf>,
+    /// Highlighting queued by `flush_pending_edits`, started on a
+    /// background thread at the end of `update` (see `run_highlight_jobs`).
+    pub highlight_jobs: Vec<HighlightJob>,
     /// Project root the sidebar tree was walked from.
     pub root: PathBuf,
     /// Walked once at startup (filesystem walks are far too slow to redo on
@@ -650,15 +656,24 @@ pub struct State {
     /// collapse toggle.
     pub git_status_in_tree: bool,
     /// Gates the file tree walk (`fs_tree::walk`) itself: when off (the
-    /// default), dotfiles/dot-dirs and `fs_tree::SKIP_DIRS` (`.git`,
-    /// `target`, `node_modules`, …) are omitted from `state.tree`; when on,
-    /// every entry shows. Toggling it re-walks via `refresh_tree`.
+    /// default), `watcher::SKIP_DIRS` (`target`, `node_modules`, …) and
+    /// gitignored paths (dotfiles included) are omitted from `state.tree`
+    /// (and so from search and quick open); when on, everything but `.git`
+    /// shows. Toggling it re-walks via `refresh_tree`.
     pub show_hidden_files: bool,
     /// When on, every dirty open file is saved as soon as the app window
     /// loses focus (see `Message::WindowUnfocused`). Off by default —
     /// unlike the other toggles in this struct, this one silently writes to
     /// disk, so it shouldn't turn on a new behavior nobody asked for.
     pub save_on_focus_loss: bool,
+    /// Glide the caret to where arrow keys and clicks move it (typing still moves it instantly).
+    pub smooth_caret: bool,
+    /// Animate mouse-wheel scrolling in the editor instead of jumping a notch at a time (touchpads scroll smoothly either way).
+    pub smooth_scrolling: bool,
+    /// Colour identifiers by what the language server says they are (semantic tokens) on top of tree-sitter's syntax colours.
+    pub semantic_highlighting: bool,
+    /// Run the language server's formatter before each explicit save (`Ctrl+S`). Off by default: it rewrites the file.
+    pub format_on_save: bool,
     /// Auto-saves every dirty open file on a fixed timer (roadmap item 20's
     /// "or on timer") — `0` (the default) disables it entirely, otherwise
     /// the number of seconds between ticks (`Message::AutosaveTick`, gated
@@ -717,6 +732,13 @@ pub struct State {
     /// retyping its whole name for the common case of only changing part
     /// of it.
     pub rename_prompt: Option<RenamePrompt>,
+    /// The quick-fix menu, while a request is out or its list is showing.
+    pub code_actions: Option<CodeActionMenu>,
+    /// The inline "Peek Definition" editor, while open — see `PeekEditor`.
+    pub peek: Option<PeekEditor>,
+    /// A "Peek Definition" request in flight: the file and LSP position
+    /// it asked about, so its reply opens a peek rather than navigating.
+    pub peek_definition_request: Option<(PathBuf, u32, u32)>,
     /// The single current "flash" confirmation pill, if any. See `Flash`.
     pub flash: Option<Flash>,
     /// LIFO stack of tabs closed via `Message::CloseTab`/`CloseActiveTab`/
@@ -862,7 +884,7 @@ fn startup_settings() -> settings::Settings {
 impl Default for State {
     fn default() -> Self {
         let settings = startup_settings();
-        let Startup { welcome_open, root, snapshot, repo, recent_projects, welcome_rows } = startup(settings.show_hidden_files);
+        let Startup { reopen, welcome_open, root, snapshot, repo, recent_projects, welcome_rows } = startup(settings.show_hidden_files);
 
         let mut state = Self {
             theme_mode: settings.theme_mode,
@@ -925,6 +947,8 @@ impl Default for State {
             loading_project: None,
             pending_project_open: None,
             pending_solo_open: None,
+            startup_reopen: reopen,
+            highlight_jobs: Vec::new(),
             root,
             tree: snapshot.tree,
             collapsed_dirs: snapshot.collapsed_dirs,
@@ -985,6 +1009,10 @@ impl Default for State {
             git_status_in_tree: settings.git_status_in_tree,
             show_hidden_files: settings.show_hidden_files,
             save_on_focus_loss: settings.save_on_focus_loss,
+            smooth_caret: settings.smooth_caret,
+            smooth_scrolling: settings.smooth_scrolling,
+            semantic_highlighting: settings.semantic_highlighting,
+            format_on_save: settings.format_on_save,
             autosave_interval_secs: settings.autosave_interval_secs,
             density: settings.density,
             problem_lens_enabled: settings.problem_lens_enabled,
@@ -1004,6 +1032,9 @@ impl Default for State {
             ctx_menu: None,
             editor_ctx_menu: None,
             rename_prompt: None,
+            code_actions: None,
+            peek: None,
+            peek_definition_request: None,
             flash: None,
             closed_tabs: Vec::new(),
             pinned_tabs: std::collections::HashSet::new(),
@@ -1051,6 +1082,19 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     let chat_was_visible = chat_thread_visible(state);
     let mut task = update_impl(state, message);
     touch_active_lsp(state);
+    close_stale_peek(state);
+    // The caret never sits on a folded-away line: whatever put it there
+    // (a jump, a multi-cursor match) opens the fold.
+    if let Some(path) = active_file_path(state)
+        && let Some(editor) = find_editor_mut(state, &path)
+        && !editor.hidden.is_empty()
+    {
+        let line = editor.cursor.line;
+        editor.reveal_line(line);
+    }
+    if !state.highlight_jobs.is_empty() {
+        task = iced::Task::batch([task, run_highlight_jobs(state)]);
+    }
     // Coming back to the chat (switching to its tab from any route — tab
     // bar, MRU switcher, leader keys, session restore — or re-docking it)
     // always lands on the latest message. The scrollable isn't in the
@@ -1072,6 +1116,24 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
         state.split_tab = None;
     }
     task
+}
+
+/// Starts every queued `HighlightJob` on its own background thread; each
+/// reports back with `Message::HighlightsReady`. Several jobs for the same
+/// buffer are fine: only the one matching its current text is applied.
+fn run_highlight_jobs(state: &mut State) -> iced::Task<Message> {
+    iced::Task::batch(std::mem::take(&mut state.highlight_jobs).into_iter().map(|job| {
+        iced_runtime::task::blocking(move |mut sender| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
+            match result {
+                Ok(result) => {
+                    let _ = sender.try_send(result);
+                }
+                Err(_) => crate::logging::error("highlight job panicked — see the panic hook's log line above"),
+            }
+        })
+        .map(|result| Message::HighlightsReady(Box::new(result)))
+    }))
 }
 
 /// Whether the chat transcript is on screen in either presentation — the
@@ -1606,6 +1668,14 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::OpenMarkdownLink { pane, url } => return handle_markdown_link(state, pane, &url),
         Message::EditorInsertText { text, pane } => {
+            if let Some(menu) = state.code_actions.as_ref()
+                && menu.actions.is_some()
+                && text == "\n"
+            {
+                let selected = menu.selected;
+                return update(state, Message::RunCodeAction(selected));
+            }
+            state.code_actions = None;
             if let Some(path) = pane_file_path(state, pane) {
                 // Intercept Enter when the completion popup is open — select
                 // the highlighted item instead of inserting a literal
@@ -1660,6 +1730,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::EditorTypeChar { ch, pane } => {
+            state.code_actions = None;
             if let Some(path) = pane_file_path(state, pane) {
                 if let Some(editor) = find_editor_mut(state, &path) {
                     // Same stale-popup-closing rule as `EditorInsertText`.
@@ -1680,6 +1751,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::EditorBackspace { pane } => {
+            state.code_actions = None;
             if let Some(path) = pane_file_path(state, pane) {
                 // A Backspace with nothing to delete changed nothing, so it
                 // must not arm the settle timer (and the reparse, git diff and
@@ -1780,6 +1852,103 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 return scroll_cursor_into_view(state, Pane::Primary);
             }
         }
+        Message::FormatDocument => {
+            state.editor_ctx_menu = None;
+            let Some(path) = active_file_path(state) else {
+                return iced::Task::none();
+            };
+            return match request_format(&mut *state, &path, false) {
+                Some(task) => task,
+                None => {
+                    push_toast(state, ToastKind::Warning, "No language server is ready to format this file");
+                    iced::Task::none()
+                }
+            };
+        }
+        Message::ShowCodeActions { line, col } => {
+            state.editor_ctx_menu = None;
+            request_code_actions(state, line, col);
+        }
+        Message::RunCodeAction(index) => {
+            let Some(menu) = state.code_actions.take() else {
+                return iced::Task::none();
+            };
+            let Some(action) = menu.actions.and_then(|mut actions| (index < actions.len()).then(|| actions.swap_remove(index)))
+            else {
+                return iced::Task::none();
+            };
+            if let lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction { disabled: Some(disabled), .. }) = &action {
+                push_toast(state, ToastKind::Warning, disabled.reason.clone());
+                return iced::Task::none();
+            }
+            match lsp_sender_for(state, &menu.path) {
+                Some(sender) => {
+                    let _ = sender.try_send(LspCommand::RunCodeAction { action });
+                }
+                None => push_toast(state, ToastKind::Warning, "The language server stopped before the fix could run"),
+            }
+        }
+        Message::FormatSaveTimeout { path, edit_seq } => format_save_timed_out(state, &path, edit_seq),
+        Message::ToggleFold { line, pane } => {
+            if let Some(path) = pane_file_path(state, pane)
+                && find_editor_mut(state, &path).is_some_and(|editor| editor.toggle_fold(line))
+            {
+                return scroll_cursor_into_view(state, pane);
+            }
+        }
+        Message::FoldAtCursor { pane } => {
+            if let Some(path) = pane_file_path(state, pane)
+                && find_editor_mut(state, &path).is_some_and(EditorState::fold_at_cursor)
+            {
+                return scroll_cursor_into_view(state, pane);
+            }
+        }
+        Message::UnfoldAtCursor { pane } => {
+            if let Some(path) = pane_file_path(state, pane) {
+                find_editor_mut(state, &path).map(EditorState::unfold_at_cursor);
+            }
+        }
+        Message::FoldAll | Message::UnfoldAll => {
+            if let Some(path) = active_file_path(state)
+                && let Some(editor) = find_editor_mut(state, &path)
+            {
+                if matches!(message, Message::FoldAll) {
+                    editor.fold_all();
+                } else {
+                    editor.unfold_all();
+                }
+                return scroll_cursor_into_view(state, Pane::Primary);
+            }
+        }
+        Message::ToggleSmoothScrolling => {
+            state.smooth_scrolling = !state.smooth_scrolling;
+            persist_settings(state);
+        }
+        Message::ToggleSmoothCaret => {
+            state.smooth_caret = !state.smooth_caret;
+            persist_settings(state);
+        }
+        Message::EditorWheel { pane, dx, dy } => begin_wheel_scroll(state, pane, dx, dy),
+        Message::ScrollFrame(now) => return advance_scroll_animations(state, now),
+        Message::ToggleSemanticHighlighting => {
+            state.semantic_highlighting = !state.semantic_highlighting;
+            persist_settings(state);
+            if state.semantic_highlighting {
+                for path in open_file_paths(state) {
+                    request_semantic_tokens_for(state, &path);
+                }
+            } else {
+                for tab in state.open_tabs.iter_mut() {
+                    if let OpenTab::File(editor) = tab {
+                        editor.clear_semantic_tokens();
+                    }
+                }
+            }
+        }
+        Message::ToggleFormatOnSave => {
+            state.format_on_save = !state.format_on_save;
+            persist_settings(state);
+        }
         Message::RemoveUnusedImports => {
             if let Some(path) = active_file_path(state) {
                 if !find_editor_mut(state, &path).is_some_and(|e| e.remove_unused_imports()) {
@@ -1797,6 +1966,22 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             // invisible, which reads as the caret lagging behind the actual
             // position instead of tracking it immediately.
             state.caret_visible = true;
+            if !extend
+                && let Some(menu) = state.code_actions.as_mut()
+                && let Some(actions) = menu.actions.as_ref()
+            {
+                match dir {
+                    Direction::Up => {
+                        menu.selected = menu.selected.saturating_sub(1);
+                        return iced::Task::none();
+                    }
+                    Direction::Down => {
+                        menu.selected = (menu.selected + 1).min(actions.len().saturating_sub(1));
+                        return iced::Task::none();
+                    }
+                    _ => state.code_actions = None,
+                }
+            }
             if let Some(path) = pane_file_path(state, pane)
                 && let Some(editor) = find_editor_mut(state, &path)
             {
@@ -1836,6 +2021,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             return scroll_cursor_into_view(state, pane);
         }
         Message::EditorClick { line, col, extend, pane } => {
+            state.code_actions = None;
             state.active_pane = pane;
             if let Some(path) = pane_file_path(state, pane)
                 && let Some(editor) = find_editor_mut(state, &path)
@@ -2028,6 +2214,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 && let Some(editor) = find_editor_mut(state, &path)
             {
                 editor.scroll_offset = offset;
+                editor.scroll_anim = None;
                 let offset_x = editor.scroll_offset_x;
                 let scroll_id = match pane {
                     Pane::Primary => editor_scroll_id(),
@@ -2054,6 +2241,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     if let Some(path) = uri.to_file_path().ok()
                         && let Some(editor) = find_editor_mut(state, &path)
                     {
+                        editor.lsp_diagnostics = diagnostics.clone();
                         editor.diagnostics =
                             Rc::new(convert_diagnostics(&editor.document, diagnostics));
                     }
@@ -2100,6 +2288,22 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                         editor.apply_signature_help_response(line, character, signatures, active_signature, active_parameter);
                     }
                 }
+                LspEvent::Definition { uri, line, character, locations }
+                    if uri.to_file_path().ok().is_some_and(|path| {
+                        state.peek_definition_request.as_ref() == Some(&(path, line, character))
+                    }) =>
+                {
+                    state.peek_definition_request = None;
+                    let anchor = uri.to_file_path().ok();
+                    let target = locations.first().and_then(|loc| location_entry(state, loc));
+                    return match (anchor, target) {
+                        (Some(anchor), Some(target)) => open_peek(state, anchor, line as usize, target),
+                        _ => {
+                            push_toast(state, ToastKind::Warning, "No definition found");
+                            iced::Task::none()
+                        }
+                    };
+                }
                 LspEvent::Definition { uri, line, character, locations } => {
                     // A reply riding this exact shape can be either an explicit
                     // F12/"Go to Definition" or the passive hover-driven "quick
@@ -2128,6 +2332,40 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     return apply_locations(state, locations, "References");
                 }
                 LspEvent::RenameResult { edits, .. } => apply_rename(state, edits),
+                LspEvent::CodeActions { uri, line, character, actions } => {
+                    let Ok(path) = uri.to_file_path() else {
+                        return iced::Task::none();
+                    };
+                    if let Some(menu) = state.code_actions.as_mut()
+                        && menu.path == path
+                        && (menu.line, menu.character) == (line, character)
+                        && menu.actions.is_none()
+                    {
+                        let actions = sort_code_actions(actions);
+                        if actions.is_empty() {
+                            state.code_actions = None;
+                            push_toast(state, ToastKind::Warning, "No quick fixes here");
+                        } else {
+                            menu.actions = Some(actions);
+                            menu.selected = 0;
+                        }
+                    }
+                }
+                LspEvent::SemanticTokens { uri, tokens } => {
+                    if state.semantic_highlighting
+                        && let Ok(path) = uri.to_file_path()
+                        && let Some(editor) = find_editor_mut(state, &path)
+                        && editor.semantic_request == Some(editor.edit_seq())
+                    {
+                        editor.set_semantic_tokens(&tokens);
+                    }
+                }
+                LspEvent::ApplyEdit { label, edits } => apply_workspace_edit(state, &label, edits),
+                LspEvent::Formatted { uri, edits } => {
+                    if let Ok(path) = uri.to_file_path() {
+                        apply_formatting(state, &path, edits);
+                    }
+                }
                 LspEvent::WorkspaceSymbols { query, symbols } => {
                     // Drops a response for a query the user has since typed past
                     // — same staleness guard `SearchCompleted` uses for the
@@ -2961,6 +3199,13 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::EscapePressed if state.leader.is_some() => state.leader = None,
         Message::EscapePressed => {
+            if state.code_actions.take().is_some() {
+                return iced::Task::none();
+            }
+            if state.peek.is_some() {
+                close_peek(state);
+                return iced::Task::none();
+            }
             let completions_open = active_file_path(state)
                 .and_then(|ref path| find_editor(state, path))
                 .is_some_and(|e| e.completions.is_some());
@@ -3060,6 +3305,12 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::LspIdleTick => prune_idle_lsp_servers(state),
+        Message::HighlightsReady(result) => {
+            let path = result.path.clone();
+            if let Some(editor) = find_editor_mut(state, &path) {
+                editor.apply_highlights(*result);
+            }
+        }
         Message::CompletionSelect => {
             if let Some(path) = active_file_path(state) {
                 let selected = find_editor(state, &path).and_then(|editor| {
@@ -3159,6 +3410,25 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 }
             }
         }
+        Message::PeekDefinition { line, col } => {
+            state.editor_ctx_menu = None;
+            if let Some(path) = active_file_path(state)
+                && lsp_ready_for(state, &path)
+                && let Some(uri) = lsp_uri(&path)
+            {
+                let line_text = find_editor(state, &path).map(|e| e.document.line_text(line)).unwrap_or_default();
+                let character = char_col_to_utf16_col(&line_text, col);
+                if let Some(editor) = find_editor_mut(state, &path) {
+                    editor.clear_peek();
+                }
+                state.peek_definition_request = Some((path.clone(), line as u32, character));
+                if let Some(sender) = lsp_sender_for(state, &path) {
+                    let _ = sender.try_send(LspCommand::GotoDefinition { uri, line: line as u32, character });
+                }
+            }
+        }
+        Message::ClosePeek => close_peek(state),
+        Message::OpenPeekedDefinition => return open_peeked_definition(state),
         Message::GoToDefinition { line, col } => {
             if let Some(path) = active_file_path(state)
                 && lsp_ready_for(state, &path)

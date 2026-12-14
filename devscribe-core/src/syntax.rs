@@ -1,9 +1,8 @@
-//! Tree-sitter-backed syntax highlighting. Reparses the whole document on
-//! every edit rather than feeding `tree_sitter::Tree::edit` incrementally —
-//! tree-sitter is fast enough that this is invisible at the file sizes an
-//! editor actually opens, and it avoids the extra bookkeeping of tracking
-//! `InputEdit`s alongside every `Document` mutation. True incremental
-//! reparsing is a well-scoped follow-up if profiling ever shows this matters.
+//! Tree-sitter-backed syntax highlighting. Highlighting re-parses the whole
+//! document (`tree-sitter-highlight` can't reuse a previous tree), so the app
+//! runs it off the UI thread: see `highlight_rope` and the editor's
+//! `HighlightJob`. The outline tree, which is needed on the UI thread, is
+//! re-parsed incrementally instead (`outline::IncrementalParser`).
 // Unused only in a build with every `lang-*` grammar feature turned off.
 #[allow(unused_imports)]
 use std::sync::OnceLock;
@@ -142,6 +141,37 @@ pub struct Span {
     pub start: usize,
     pub end: usize,
     pub kind: HighlightKind,
+}
+
+/// `base` with `overlay` laid over it: wherever an overlay span sits, it
+/// replaces whatever `base` had there. Both must be sorted and
+/// non-overlapping, and so is the result. `base` is tree-sitter's spans,
+/// which cover the whole text, so the result does too. Used to lay a
+/// language server's semantic tokens over tree-sitter's colours.
+pub fn overlay_spans(base: &[Span], overlay: &[Span]) -> Vec<Span> {
+    let mut out = Vec::with_capacity(base.len() + overlay.len());
+    let mut first = 0;
+    for span in base {
+        let mut cursor = span.start;
+        while first < overlay.len() && overlay[first].end <= cursor {
+            first += 1;
+        }
+        for over in overlay[first..].iter().take_while(|o| o.start < span.end) {
+            if over.start > cursor {
+                out.push(Span { start: cursor, end: over.start, kind: span.kind });
+            }
+            cursor = cursor.max(over.end);
+            if cursor >= span.end {
+                break;
+            }
+        }
+        if cursor < span.end {
+            out.push(Span { start: cursor, end: span.end, kind: span.kind });
+        }
+    }
+    out.extend_from_slice(overlay);
+    out.sort_by_key(|span| span.start);
+    out
 }
 
 /// The capture names every `HighlightConfiguration` below is `configure`d
@@ -655,6 +685,20 @@ fn injection_config(name: &str) -> Option<&'static HighlightConfiguration> {
     }
     let _ = name;
     None
+}
+
+/// Highlights the whole of `rope` and finds its bracket nesting depths: the
+/// expensive half of a settle, as one call that can run on a background
+/// thread (the rope is a cheap, immutable clone). Each thread keeps its own
+/// `Highlighter`.
+pub fn highlight_rope(language: Language, rope: &ropey::Rope) -> (Vec<Span>, Vec<crate::bracket::BracketDepth>) {
+    thread_local! {
+        static HIGHLIGHTER: std::cell::RefCell<Highlighter> = std::cell::RefCell::new(Highlighter::new());
+    }
+    let text = rope.to_string();
+    let spans = HIGHLIGHTER.with(|h| h.borrow_mut().highlight(language, &text));
+    let depths = crate::bracket::bracket_depths(rope, &spans);
+    (spans, depths)
 }
 
 /// Wraps a `tree-sitter-highlight` highlighter. Reused across calls (the

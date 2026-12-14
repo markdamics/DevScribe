@@ -217,11 +217,24 @@ pub fn editor_menu_view(state: &State, p: Palette) -> Option<Element<'static, Me
             p,
         ));
         rows.push(menu_row(
+            "Peek Definition",
+            "\u{2325}F12",
+            Message::PeekDefinition { line: menu.line, col: menu.col },
+            p,
+        ));
+        rows.push(menu_row(
             "Find All References",
             "\u{21e7}F12",
             Message::FindReferences { line: menu.line, col: menu.col },
             p,
         ));
+        rows.push(menu_row(
+            "Quick Fix\u{2026}",
+            "Ctrl+.",
+            Message::ShowCodeActions { line: menu.line, col: menu.col },
+            p,
+        ));
+        rows.push(menu_row("Format Document", "\u{21e7}\u{2325}F", Message::FormatDocument, p));
         rows.push(widgets::hline(color(p.border_hairline)));
     }
     // Roadmap item 14 — a pure client-side text operation, so this doesn't

@@ -237,3 +237,27 @@ fn highlights_swift_keywords_types_and_strings() {
         .iter()
         .any(|s| source[s.start..s.end].contains("hi") && s.kind == HighlightKind::String));
 }
+
+#[test]
+fn overlay_spans_replace_what_they_cover_and_keep_the_rest() {
+    let span = |start, end, kind| Span { start, end, kind };
+    let base = vec![
+        span(0, 2, HighlightKind::Keyword),
+        span(2, 10, HighlightKind::Default),
+        span(10, 12, HighlightKind::Punctuation),
+    ];
+    let overlay = vec![span(3, 5, HighlightKind::Macro), span(8, 11, HighlightKind::Type)];
+
+    assert_eq!(
+        overlay_spans(&base, &overlay),
+        vec![
+            span(0, 2, HighlightKind::Keyword),
+            span(2, 3, HighlightKind::Default),
+            span(3, 5, HighlightKind::Macro),
+            span(5, 8, HighlightKind::Default),
+            span(8, 11, HighlightKind::Type),
+            span(11, 12, HighlightKind::Punctuation),
+        ]
+    );
+    assert_eq!(overlay_spans(&base, &[]), base);
+}

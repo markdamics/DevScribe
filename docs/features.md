@@ -3,8 +3,11 @@
 ## Editor
 - Canvas-based text editor (custom-drawn, not a native textarea)
 - Multi-tab editing
+- Large files stay responsive while typing: syntax highlighting runs in the background and the syntax tree is re-parsed incrementally
 - Multi-language syntax highlighting (Rust, JSON, TOML, Java, Python, JavaScript, TypeScript, C++)
 - Line numbers
+- Code folding: gutter chevrons, `Ctrl+Shift+[` / `Ctrl+Shift+]`, Fold All / Unfold All in the command palette; jumping into a fold opens it
+- Smooth mouse-wheel scrolling and a gliding caret (both switchable in Settings)
 - Block indent / dedent
 - Toggle line comment
 - Find in file
@@ -29,6 +32,7 @@
 - Problem lens (inline diagnostic messages)
 - Hover popups
 - Go to Definition
+- Peek Definition (`Alt+F12` or right-click): the definition in an editable inline editor under the line; `Open` jumps there, `Esc` closes
 - Find All References
 - References/Locations panel
 - Dot-completion popup
@@ -37,6 +41,9 @@
 - Language servers stay running per project and language while you switch tabs; one unused for 10 minutes is stopped
 - Rename Symbol (editor right-click menu)
 - Search Symbol in Project (editor right-click menu, or `#query` in the command palette)
+- Format Document (`Shift+Alt+F`, right-click menu, command palette) and optional format on save
+- Quick fixes and refactors (`Ctrl+.`, the gutter lightbulb on a line with a problem, or right-click → Quick Fix)
+- Semantic highlighting from the language server (macros, traits, constants; mutable variables underlined), switchable in Settings
 
 ## AI Assist
 - AI chat panel
@@ -68,7 +75,7 @@
 - Working tree diff view
 
 ## Search
-- Project-wide search
+- Project-wide search (multi-threaded; skips what `.gitignore` excludes)
 - Fuzzy file/command matching
 
 ## UI / UX

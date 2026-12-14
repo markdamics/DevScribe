@@ -14,6 +14,7 @@ pub mod markdown_view;
 pub mod modifier_icon;
 pub mod open_project_prompt;
 pub mod overview_ruler;
+pub mod peek_view;
 pub mod quick_open;
 pub mod references_panel;
 pub mod run_icon;

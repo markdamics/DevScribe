@@ -61,3 +61,4 @@ serde_json = { version = "1.0.151", features = ["preserve_order"] }
 notify = "8.2.0"
 uuid = { version = "1.26.0", features = ["v4"] }
 memchr = "2"
+ignore = "0.4"

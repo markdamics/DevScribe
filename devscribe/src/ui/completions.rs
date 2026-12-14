@@ -19,7 +19,7 @@ use crate::widgets;
 /// Height of the title bar + tab bar combined — used to offset the popup
 /// from the top of the window to the top of the editor content area.
 /// Approximate; exact values depend on density/font-scale settings.
-const HEADER_HEIGHT: f32 = 78.0;
+pub(crate) const HEADER_HEIGHT: f32 = 78.0;
 
 /// Short, fixed-width tag for a completion item's kind — VS Code-style
 /// single/double-letter glyphs rather than an icon font this app doesn't
@@ -234,6 +234,7 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     let (x, y) = editor_canvas::cursor_pixel_pos_wrapped(
         &editor.document,
         state.word_wrap,
+        &editor.hidden,
         editor.completion_anchor.line,
         editor.completion_anchor.col,
         font_size,
@@ -311,6 +312,7 @@ pub fn signature_help_view(state: &State, p: Palette) -> Option<Element<'static,
     let (x, y) = editor_canvas::cursor_pixel_pos_wrapped(
         &editor.document,
         state.word_wrap,
+        &editor.hidden,
         help.anchor.line,
         help.anchor.col,
         font_size,
@@ -379,4 +381,114 @@ pub fn signature_help_view(state: &State, p: Palette) -> Option<Element<'static,
         .height(Length::Fill);
 
     Some(positioned.into())
+}
+
+/// The quick-fix menu (`Ctrl+.`, the gutter lightbulb): the code actions
+/// the language server offered at the caret, anchored there like the
+/// completion list, navigable with the arrow keys and run with Enter or a
+/// click. Hidden until the reply arrives — see `State::code_actions`.
+pub fn code_actions_view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    let menu = state.code_actions.as_ref()?;
+    let actions = menu.actions.as_ref()?;
+    if crate::state::active_file_path(state).as_deref() != Some(menu.path.as_path()) {
+        return None;
+    }
+    let editor = crate::state::find_editor(state, &menu.path)?;
+    let font_size = state.editor_font_size;
+    let (x, y) = editor_canvas::cursor_pixel_pos_wrapped(
+        &editor.document,
+        state.word_wrap,
+        &editor.hidden,
+        menu.at.line,
+        menu.at.col,
+        font_size,
+        editor.scroll_offset,
+        editor.scroll_offset_x,
+        HEADER_HEIGHT,
+        if editor.viewport_width > 0.0 { editor.viewport_width } else { crate::state::ASSUMED_VIEWPORT_WIDTH },
+    );
+
+    let selected = menu.selected.min(actions.len().saturating_sub(1));
+    let rows: Vec<Element<'static, Message>> = actions
+        .iter()
+        .enumerate()
+        .map(|(i, action)| code_action_row(i, action, i == selected, p))
+        .collect();
+    let list = scrollable(column(rows))
+        .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
+        .style(widgets::scrollbar_style(p));
+    let hint = container(
+        text("\u{2191}\u{2193} navigate  \u{00b7}  Enter apply  \u{00b7}  Esc close")
+            .font(fonts::mono(Weight::Medium))
+            .size(crate::text_scale::px(11.0))
+            .color(color(p.text_muted)),
+    )
+    .padding(Padding { top: 4.0, right: 10.0, bottom: 5.0, left: 10.0 });
+    let popup = container(column![list, widgets::hline(color(p.border_hairline)), hint])
+        .max_height(LIST_HEIGHT + 30.0)
+        .width(Length::Fixed(380.0))
+        .style(move |_theme| container::Style {
+            background: Some(color(p.popup_bg).into()),
+            border: Border { color: color(p.popup_border), width: 1.0, radius: p.popup_radius.into() },
+            ..container::Style::default()
+        });
+    let shielded = mouse_area(popup).on_press(Message::Noop);
+    Some(
+        container(shielded)
+            .padding(Padding { top: y.max(0.0), left: x.max(0.0), right: 0.0, bottom: 0.0 })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    )
+}
+
+fn code_action_row(index: usize, action: &lsp::CodeActionOrCommand, is_selected: bool, p: Palette) -> Element<'static, Message> {
+    let (preferred, disabled, is_fix) = match action {
+        lsp::CodeActionOrCommand::CodeAction(action) => (
+            action.is_preferred == Some(true),
+            action.disabled.is_some(),
+            action.kind.as_ref().is_some_and(|kind| kind.as_str().starts_with("quickfix")),
+        ),
+        lsp::CodeActionOrCommand::Command(_) => (false, false, false),
+    };
+    let tag_color = if is_fix { p.status_warning } else { p.accent_solid };
+    let tag = container(
+        text(if is_fix { "fix" } else { "act" })
+            .font(fonts::mono(Weight::Bold))
+            .size(crate::text_scale::px(10.5))
+            .color(color(tag_color)),
+    )
+    .width(Length::Fixed(28.0))
+    .align_x(iced::Alignment::Center)
+    .padding([1.0, 0.0])
+    .style(move |_theme| container::Style {
+        background: Some(color(devscribe_core::theme::Rgba { a: 0.16, ..tag_color }).into()),
+        border: Border { radius: 3.0.into(), ..Border::default() },
+        ..container::Style::default()
+    });
+    let title = text(crate::state::code_action_title(action).to_string())
+        .font(fonts::sans(if preferred { Weight::Semibold } else { Weight::Normal }))
+        .size(crate::text_scale::px(13.0))
+        .color(color(if disabled {
+            p.text_muted
+        } else if is_selected {
+            p.text_strong
+        } else {
+            p.text_body
+        }));
+    button(row![tag, title].spacing(8.0).align_y(iced::Alignment::Center))
+        .width(Length::Fill)
+        .padding(Padding { top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 })
+        .on_press(Message::RunCodeAction(index))
+        .style(move |_theme, status| button::Style {
+            background: (is_selected || status == button::Status::Hovered).then(|| color(p.surface_hover).into()),
+            text_color: color(p.text_strong),
+            border: if is_selected {
+                Border { color: color(p.border_focus), width: 1.5, radius: 0.0.into() }
+            } else {
+                Border::default()
+            },
+            ..button::Style::default()
+        })
+        .into()
 }

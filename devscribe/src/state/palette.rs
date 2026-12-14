@@ -68,6 +68,9 @@ pub enum PaletteAction {
     JumpToSymbolLocation { path: PathBuf, line: usize, col: usize },
     /// Roadmap item 14 — see `EditorState::organize_imports`.
     OrganizeImports,
+    FormatDocument,
+    FoldAll,
+    UnfoldAll,
     /// Roadmap item 14's quick-fix — see `EditorState::remove_unused_imports`.
     RemoveUnusedImports,
 }
@@ -181,6 +184,9 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
             return scroll_cursor_into_view(state, Pane::Primary);
         }
         PaletteAction::OrganizeImports => return update(state, Message::OrganizeImports),
+        PaletteAction::FormatDocument => return update(state, Message::FormatDocument),
+        PaletteAction::FoldAll => return update(state, Message::FoldAll),
+        PaletteAction::UnfoldAll => return update(state, Message::UnfoldAll),
         PaletteAction::RemoveUnusedImports => return update(state, Message::RemoveUnusedImports),
     }
     iced::Task::none()
@@ -315,6 +321,18 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
                 label: "Toggle Bookmark at Cursor Line".to_string(),
                 action: PaletteAction::ToggleBookmarkAtCursor,
             });
+            if !editor.fold_ranges.is_empty() {
+                entries.push(PaletteEntry { label: "Fold All".to_string(), action: PaletteAction::FoldAll });
+            }
+            if !editor.folded.is_empty() {
+                entries.push(PaletteEntry { label: "Unfold All".to_string(), action: PaletteAction::UnfoldAll });
+            }
+            if lsp_ready_for(state, &path) {
+                entries.push(PaletteEntry {
+                    label: "Format Document".to_string(),
+                    action: PaletteAction::FormatDocument,
+                });
+            }
             if editor.language.is_some_and(language_supports_imports) {
                 entries.push(PaletteEntry {
                     label: "Organize Imports".to_string(),

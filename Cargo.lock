@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "devscribe"
-version = "1.2.1"
+version = "1.2.10"
 dependencies = [
  "devscribe-core",
  "dirs 6.0.0",
@@ -1088,6 +1088,7 @@ dependencies = [
  "opener",
  "pulldown-cmark",
  "rfd",
+ "ropey",
  "serde",
  "serde_json",
  "tar",
@@ -1097,13 +1098,14 @@ dependencies = [
 
 [[package]]
 name = "devscribe-core"
-version = "1.2.1"
+version = "1.2.10"
 dependencies = [
  "async-lsp",
  "async-process",
  "dirs 5.0.1",
  "futures",
  "gix",
+ "ignore",
  "memchr",
  "notify",
  "ropey",
@@ -2692,6 +2694,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
 
 [[package]]
+name = "globset"
+version = "0.4.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
+dependencies = [
+ "aho-corasick",
+ "bstr",
+ "log",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "glow"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3210,6 +3225,22 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df0a7d5f105e76bda602bed0a44af048542d3c9af12ec35aaf16f106c6f34270"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]

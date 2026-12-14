@@ -50,6 +50,7 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     let (x, y) = editor_canvas::cursor_pixel_pos_wrapped(
         &editor.document,
         state.word_wrap,
+        &editor.hidden,
         pos.line,
         pos.col,
         font_size,

@@ -1,13 +1,15 @@
 //! A real (non-hardcoded) walk of a project directory for the sidebar's
 //! file tree. Directories that are never useful to browse in an editor
-//! (`.git`, `target`, build/dependency dirs, dotfiles) are skipped.
+//! (`.git`, `target`, build/dependency dirs) and whatever the project's
+//! `.gitignore` files exclude are skipped.
 use devscribe_core::theme::{Palette, Rgba};
 use iced::Color;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::color::color;
 
-use devscribe_core::watcher::SKIP_DIRS;
+use devscribe_core::project_walk::{self, WalkEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
@@ -102,61 +104,47 @@ pub enum Node {
     File { name: String, path: PathBuf, lang: Lang },
 }
 
-fn is_hidden(name: &str) -> bool {
-    name.starts_with('.')
-}
-
 /// Walks `root` and builds a `Node` tree: directories first (alphabetical),
 /// then files (alphabetical). Returns an empty vec if `root` can't be read.
-/// `show_hidden` — the sidebar's "Show hidden files" setting — lets dotfiles
-/// and the `SKIP_DIRS` build/dependency directories (`.git`, `target`,
-/// `node_modules`, …) through when `true`; otherwise both are skipped as
-/// before.
+///
+/// With `show_hidden` (the sidebar's "Show hidden files" setting) off, the
+/// `SKIP_DIRS` build/dependency directories and everything `.gitignore` (and
+/// friends) exclude are left out, and ignored directories are never even
+/// read; dotfiles git doesn't ignore are shown. With it on, everything shows
+/// except `.git`. See
+/// `devscribe_core::project_walk`, which does the (multi-threaded) walk.
 pub fn walk(root: &Path, show_hidden: bool) -> Vec<Node> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !show_hidden && (is_hidden(name) || SKIP_DIRS.contains(&name)) {
-            continue;
-        }
-
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-
-        if file_type.is_dir() {
-            dirs.push((name.to_string(), path));
-        } else if file_type.is_file() {
-            files.push((name.to_string(), path));
+    let mut children: HashMap<PathBuf, Vec<WalkEntry>> = HashMap::new();
+    for entry in project_walk::walk(root, show_hidden) {
+        if let Some(parent) = entry.path.parent() {
+            children.entry(parent.to_path_buf()).or_default().push(entry);
         }
     }
+    build(root, &mut children)
+}
 
+fn build(dir: &Path, children: &mut HashMap<PathBuf, Vec<WalkEntry>>) -> Vec<Node> {
+    let Some(entries) = children.remove(dir) else {
+        return Vec::new();
+    };
+    let named = |entry: WalkEntry| {
+        let name = entry.path.file_name().and_then(|n| n.to_str()).map(str::to_string);
+        name.map(|name| (name, entry.path))
+    };
+    let (dirs, files): (Vec<WalkEntry>, Vec<WalkEntry>) = entries.into_iter().partition(|e| e.is_dir);
+    let mut dirs: Vec<(String, PathBuf)> = dirs.into_iter().filter_map(named).collect();
+    let mut files: Vec<(String, PathBuf)> = files.into_iter().filter_map(named).collect();
     dirs.sort_by_key(|a| a.0.to_ascii_lowercase());
     files.sort_by_key(|a| a.0.to_ascii_lowercase());
 
     let mut nodes: Vec<Node> = dirs
         .into_iter()
-        .map(|(name, path)| Node::Dir {
-            children: walk(&path, show_hidden),
-            name,
-            path,
-        })
+        .map(|(name, path)| Node::Dir { children: build(&path, children), name, path })
         .collect();
-
     nodes.extend(files.into_iter().map(|(name, path)| {
         let lang = Lang::from_path(&path);
         Node::File { name, path, lang }
     }));
-
     nodes
 }
 

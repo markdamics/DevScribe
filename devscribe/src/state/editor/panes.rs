@@ -187,3 +187,118 @@ pub fn exit_solo_view(state: &mut State, id: iced::window::Id, path: PathBuf, st
         window.view = produced;
     }
 }
+
+/// `State::peek` — "Peek Definition" (`Alt+F12`): the definition shown in a
+/// real, editable editor inline under the line it was asked from. It's a
+/// solo view (`Pane::Solo(id)`) with no OS window behind it, so it gets its
+/// own cursor, selection and scroll over the target file's shared buffer,
+/// exactly like a "Open in New Window" window, and every edit lands in that
+/// file's tab.
+#[derive(Debug, Clone)]
+pub struct PeekEditor {
+    /// The solo-view id its canvas is tagged with.
+    pub id: iced::window::Id,
+    /// The file being peeked at.
+    pub path: PathBuf,
+    /// The file and line the peek hangs under.
+    pub anchor_path: PathBuf,
+    pub anchor_line: usize,
+    /// The target file wasn't open before the peek, so its tab goes away
+    /// with the peek (unless it was edited meanwhile).
+    opened_tab: bool,
+}
+
+/// How many lines of the target file the peek shows.
+pub const PEEK_ROWS: usize = 12;
+
+/// Opens the peek for `target`, under `anchor_line` of `anchor_path`, and
+/// gives it the keyboard.
+pub fn open_peek(state: &mut State, anchor_path: PathBuf, anchor_line: usize, target: LocationEntry) -> iced::Task<Message> {
+    close_peek(state);
+    let key = TabKey::File(target.path.clone());
+    let opened_tab = !state.open_tabs.iter().any(|t| t.key() == key);
+    ensure_file_open(state, &target.path);
+    let font_size = state.editor_font_size;
+    let word_wrap = state.word_wrap;
+    let width = find_editor(state, &anchor_path).map(|e| e.viewport_width).filter(|w| *w > 0.0).unwrap_or(ASSUMED_VIEWPORT_WIDTH);
+    let Some(editor) = find_editor_mut(state, &target.path) else {
+        push_toast(state, ToastKind::Warning, "Couldn't open the definition's file");
+        return iced::Task::none();
+    };
+    editor.reveal_line(target.line);
+    // A couple of lines of context above the definition.
+    let scroll_offset = (row_top_in(editor, font_size, word_wrap, target.line.saturating_sub(2), 0)
+        - editor_canvas::line_top(0, font_size))
+    .max(0.0);
+    let view = ViewSnapshot {
+        cursor: CursorPos { line: target.line, col: target.col },
+        selection_anchor: None,
+        scroll_offset,
+        scroll_offset_x: 0.0,
+        viewport_height: PEEK_ROWS as f32 * editor_canvas::line_height_px(font_size),
+        viewport_width: width,
+        goal_col: None,
+    };
+    let id = iced::window::Id::unique();
+    state.solo_windows.insert(id, SoloWindow { path: target.path.clone(), view });
+    state.peek = Some(PeekEditor { id, path: target.path, anchor_path, anchor_line, opened_tab });
+    request_pane_focus(state, Pane::Solo(id));
+    iced::widget::operation::scroll_to(
+        solo_editor_scroll_id(id),
+        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: scroll_offset },
+    )
+}
+
+/// Closes the peek, handing the keyboard back to the main editor. A tab
+/// the peek opened goes too, unless it has unsaved edits or has since
+/// become a tab the user is looking at.
+pub fn close_peek(state: &mut State) {
+    let Some(peek) = state.peek.take() else {
+        return;
+    };
+    state.solo_windows.remove(&peek.id);
+    let key = TabKey::File(peek.path.clone());
+    let in_view = state.active_tab.as_ref() == Some(&key) || state.split_tab.as_ref() == Some(&key);
+    let dirty = find_editor(state, &peek.path).is_some_and(|e| e.document.is_dirty());
+    if peek.opened_tab && !in_view && !dirty {
+        close_tab(state, &key);
+        // Not something the user closed, so not one to reopen.
+        state.closed_tabs.retain(|k| k != &key);
+    }
+    if state.active_pane == Pane::Solo(peek.id) {
+        request_pane_focus(state, Pane::Primary);
+    }
+}
+
+/// The peek's "Open" button: the definition becomes the active tab, with
+/// the caret wherever it was in the peek, and the peek closes.
+pub fn open_peeked_definition(state: &mut State) -> iced::Task<Message> {
+    let Some(peek) = state.peek.clone() else {
+        return iced::Task::none();
+    };
+    let cursor = state.solo_windows.get(&peek.id).map(|w| w.view.cursor).unwrap_or_default();
+    // Keeps its tab: it's about to be the active one.
+    if let Some(open) = state.peek.as_mut() {
+        open.opened_tab = false;
+    }
+    close_peek(state);
+    open_or_focus_file(state, peek.path.clone());
+    if let Some(editor) = find_editor_mut(state, &peek.path) {
+        editor.click(cursor.line, cursor.col, false);
+    }
+    request_pane_focus(state, Pane::Primary);
+    scroll_cursor_into_view(state, Pane::Primary)
+}
+
+/// Keeps the peek tied to where it was opened: switching to another tab,
+/// or closing the peeked file's tab, closes it.
+pub fn close_stale_peek(state: &mut State) {
+    let Some(peek) = state.peek.as_ref() else {
+        return;
+    };
+    let anchor_active = active_file_path(state).as_deref() == Some(peek.anchor_path.as_path());
+    let target_open = find_editor(state, &peek.path).is_some();
+    if !anchor_active || !target_open {
+        close_peek(state);
+    }
+}

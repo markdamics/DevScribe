@@ -63,6 +63,18 @@ impl EditorState {
                 self.cursor = self.document.line_col(self.word_right(idx)).into();
             }
         }
+
+        // Step over folded lines rather than into them.
+        let forward = matches!(dir, Direction::Right | Direction::Down | Direction::WordRight);
+        if let Some(line) = self.skip_hidden_line(self.cursor.line, forward) {
+            let goal = self.goal_col.unwrap_or(self.cursor.col);
+            self.cursor.line = line;
+            self.cursor.col = match dir {
+                Direction::Up | Direction::Down => goal.min(self.document.line_len_chars(line)),
+                _ if forward => 0,
+                _ => self.document.line_len_chars(line),
+            };
+        }
     }
 
     /// The absolute char index `Ctrl`/`Cmd`+`Left` lands on from `idx`: back

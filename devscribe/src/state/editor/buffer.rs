@@ -17,10 +17,8 @@ impl EditorState {
             (Some(lang), Some(text)) => highlighter.highlight(lang, text),
             _ => Vec::new(),
         };
-        let tree = match (language, text.as_deref()) {
-            (Some(lang), Some(text)) => outline::parse(lang, text),
-            _ => None,
-        };
+        let mut parser = language.and_then(outline::IncrementalParser::new);
+        let tree = parser.as_mut().and_then(|parser| parser.reparse(document.text(), None));
         let bracket_depths = bracket::bracket_depths(document.text(), &highlights);
         // A one-time full scan, same cost class as the initial highlight
         // parse above — cheap relative to that (just `len_chars()` per line,
@@ -36,11 +34,22 @@ impl EditorState {
             suppress_undo_boundary: false,
             bookmarks: std::collections::BTreeSet::new(),
             language,
-            highlights: Rc::new(highlights),
+            base_highlights: Rc::new(highlights),
+            highlights: Rc::new(Vec::new()),
+            semantic: Rc::new(SemanticOverlay::default()),
+            semantic_request: None,
+            fold_ranges: Rc::new(Vec::new()),
+            folded: Rc::new(BTreeMap::new()),
+            hidden: Rc::new(Vec::new()),
             bracket_depths: Rc::new(bracket_depths),
             highlighter,
             tree,
+            parser,
+            edit_seq: 0,
+            format_request: None,
+            scroll_anim: None,
             diagnostics: Rc::new(Vec::new()),
+            lsp_diagnostics: Vec::new(),
             inlay_hints: Rc::new(Vec::new()),
             json: None,
             json_collapsed: HashSet::new(),
@@ -93,6 +102,8 @@ impl EditorState {
             saved_revision: 0,
         };
         let text = text.as_deref().unwrap_or("");
+        this.remerge_highlights();
+        this.compute_fold_ranges_now();
         this.reparse_json_with(text);
         this.reparse_markdown_with(text);
         this
@@ -170,9 +181,107 @@ impl EditorState {
         self.rehighlight_with(text);
         self.reparse_json_with(text);
         self.reparse_markdown_with(text);
-        self.tree = self.language.and_then(|lang| outline::parse(lang, text));
+        self.reparse_tree();
+        self.compute_fold_ranges_now();
         self.recompute_max_line_chars();
         self.reparse_text = buf;
+    }
+
+    /// The settle-time reparse the app uses: everything `reparse_now` does,
+    /// except that syntax highlighting and bracket depths, by far the
+    /// slowest part (tens of ms per few thousand lines, all of it a full
+    /// pass), are handed back as a `HighlightJob` to run on another thread
+    /// instead of blocking the UI. The outline tree is re-parsed
+    /// incrementally here, and the JSON/Markdown previews only exist for
+    /// those file types.
+    pub fn reparse_deferred(&mut self) -> Option<HighlightJob> {
+        if !self.needs_reparse {
+            return None;
+        }
+        self.needs_reparse = false;
+        if matches!(self.language, Some(syntax::Language::Json | syntax::Language::Markdown)) {
+            let mut buf = std::mem::take(&mut self.reparse_text);
+            fill_reparse_text(&mut buf, &self.document);
+            self.reparse_json_with(&buf);
+            self.reparse_markdown_with(&buf);
+            self.reparse_text = buf;
+        }
+        self.reparse_tree();
+        self.recompute_max_line_chars();
+        let language = self.language?;
+        Some(HighlightJob {
+            path: self.path.clone(),
+            edit_seq: self.edit_seq,
+            language,
+            rope: self.document.text().clone(),
+            tree: self.tree.clone(),
+        })
+    }
+
+    /// Applies a finished `HighlightJob`, unless the buffer has changed since
+    /// it started: its byte offsets would then point into other text (and
+    /// could land inside a multi-byte char, which panics the renderer). The
+    /// next settle starts a fresh one. `true` if applied.
+    pub fn apply_highlights(&mut self, result: HighlightResult) -> bool {
+        if result.edit_seq != self.edit_seq {
+            return false;
+        }
+        self.base_highlights = Rc::new(result.spans);
+        self.remerge_highlights();
+        self.bracket_depths = Rc::new(result.bracket_depths);
+        self.set_fold_ranges(result.folds);
+        true
+    }
+
+    /// Rebuilds `highlights` from `base_highlights` and `semantic`.
+    pub(super) fn remerge_highlights(&mut self) {
+        self.highlights = if self.semantic.spans.is_empty() {
+            self.base_highlights.clone()
+        } else {
+            Rc::new(syntax::overlay_spans(&self.base_highlights, &self.semantic.spans))
+        };
+    }
+
+    /// Takes a semantic-token reply for the current text, converting its
+    /// UTF-16 line/column positions to byte ranges in the buffer.
+    pub fn set_semantic_tokens(&mut self, tokens: &[lsp::SemanticTokenEntry]) {
+        let rope = self.document.text();
+        let mut overlay = SemanticOverlay::default();
+        let mut cached: Option<(u32, usize, String)> = None;
+        for token in tokens {
+            let line = token.line as usize;
+            if line >= rope.len_lines() {
+                break;
+            }
+            if cached.as_ref().is_none_or(|(cached_line, _, _)| *cached_line != token.line) {
+                cached = Some((token.line, rope.line_to_byte(line), self.document.line_text(line)));
+            }
+            let Some((_, line_start, text)) = cached.as_ref() else { continue };
+            let start = utf16_col_to_byte(text, token.start as usize);
+            let end = utf16_col_to_byte(text, (token.start + token.length) as usize);
+            if start >= end {
+                continue;
+            }
+            let (start, end) = (line_start + start, line_start + end);
+            if let Some(kind) = token.kind
+                && overlay.spans.last().is_none_or(|last| last.end <= start)
+            {
+                overlay.spans.push(Span { start, end, kind });
+            }
+            if token.mutable {
+                overlay.mutable.push((start, end));
+            }
+        }
+        self.semantic = Rc::new(overlay);
+        self.remerge_highlights();
+    }
+
+    /// Drops the semantic tokens (switched off, or the text was replaced).
+    pub fn clear_semantic_tokens(&mut self) {
+        if !self.semantic.is_empty() {
+            self.semantic = Rc::new(SemanticOverlay::default());
+            self.remerge_highlights();
+        }
     }
 
     /// The status bar's "Language Mode" picker (roadmap item 9) — overrides
@@ -286,9 +395,16 @@ impl EditorState {
     /// Inserts at `char_idx`, keeping `highlights` aligned — see
     /// `shift_highlights`.
     pub(super) fn edit_insert(&mut self, char_idx: usize, text: &str) {
+        let line = self.document.text().char_to_line(char_idx);
+        let breaks = ropey::str_utils::char_to_line_idx(text, text.chars().count());
+        if breaks > 0 || !self.folded.is_empty() {
+            self.shift_folds_for_edit(line, line, breaks as isize);
+        }
         let at = self.document.text().char_to_byte(char_idx);
+        self.edit_tree(at, 0, text);
         self.document.insert(char_idx, text);
         self.revision += 1;
+        self.edit_seq += 1;
         self.shift_highlights(at, 0, text.len());
     }
 
@@ -296,11 +412,49 @@ impl EditorState {
     /// `shift_highlights`.
     pub fn edit_remove(&mut self, range: std::ops::Range<usize>) {
         let rope = self.document.text();
+        let (first, last) = (rope.char_to_line(range.start), rope.char_to_line(range.end));
+        if last > first || !self.folded.is_empty() {
+            self.shift_folds_for_edit(first, last, -((last - first) as isize));
+        }
+        let rope = self.document.text();
         let at = rope.char_to_byte(range.start);
         let removed = rope.char_to_byte(range.end) - at;
+        self.edit_tree(at, removed, "");
         self.document.remove(range);
         self.revision += 1;
+        self.edit_seq += 1;
         self.shift_highlights(at, removed, 0);
+    }
+
+    /// Tells `tree` about an edit about to replace `removed` bytes at `at`
+    /// with `inserted`, so the next reparse can reuse everything else.
+    /// Must run *before* the buffer changes: the positions are measured in
+    /// the old text.
+    fn edit_tree(&mut self, at: usize, removed: usize, inserted: &str) {
+        if let Some(tree) = self.tree.as_mut() {
+            tree.edit(&outline::input_edit(self.document.text(), at, removed, inserted));
+        }
+    }
+
+    /// Bumped on every change to the buffer — see `edit_seq`'s field doc.
+    pub fn edit_seq(&self) -> u64 {
+        self.edit_seq
+    }
+
+    /// The buffer was replaced wholesale (undo/redo, line-ending
+    /// conversion): `tree` can't be edited to match, and any background
+    /// highlight still running was computed from other text.
+    pub(super) fn buffer_replaced(&mut self) {
+        self.tree = None;
+        self.edit_seq += 1;
+    }
+
+    /// Brings `tree` up to date with the buffer, reusing its unchanged parts.
+    fn reparse_tree(&mut self) {
+        self.tree = match self.parser.as_mut() {
+            Some(parser) => parser.reparse(self.document.text(), self.tree.as_ref()),
+            None => None,
+        };
     }
 
     /// Slides existing highlight spans across an edit that replaced
@@ -335,7 +489,7 @@ impl EditorState {
                 b.byte_idx = b.byte_idx - removed + inserted;
             }
         }
-        if self.highlights.is_empty() {
+        if self.base_highlights.is_empty() && self.semantic.is_empty() {
             return;
         }
         let shift = |x: usize| {
@@ -348,12 +502,25 @@ impl EditorState {
                 at
             }
         };
-        let spans = Rc::make_mut(&mut self.highlights);
-        for span in spans.iter_mut() {
-            span.start = shift(span.start);
-            span.end = shift(span.end);
+        let shift_spans = |spans: &mut Vec<Span>| {
+            for span in spans.iter_mut() {
+                span.start = shift(span.start);
+                span.end = shift(span.end);
+            }
+            spans.retain(|s| s.start < s.end);
+        };
+        shift_spans(Rc::make_mut(&mut self.base_highlights));
+        if self.semantic.is_empty() {
+            self.highlights = self.base_highlights.clone();
+            return;
         }
-        spans.retain(|s| s.start < s.end);
+        shift_spans(Rc::make_mut(&mut self.highlights));
+        let semantic = Rc::make_mut(&mut self.semantic);
+        shift_spans(&mut semantic.spans);
+        for range in semantic.mutable.iter_mut() {
+            *range = (shift(range.0), shift(range.1));
+        }
+        semantic.mutable.retain(|(start, end)| start < end);
     }
 
     /// Recomputes `highlights` from `text`, which must be the current buffer
@@ -363,7 +530,8 @@ impl EditorState {
     /// reparsing.
     fn rehighlight_with(&mut self, text: &str) {
         if let Some(lang) = self.language {
-            self.highlights = Rc::new(self.highlighter.highlight(lang, text));
+            self.base_highlights = Rc::new(self.highlighter.highlight(lang, text));
+            self.remerge_highlights();
         }
         self.bracket_depths = Rc::new(bracket::bracket_depths(self.document.text(), &self.highlights));
     }
@@ -491,7 +659,14 @@ impl EditorState {
         }
         self.record_undo_boundary(EditKind::Other);
         self.document.convert_eol(target);
+        self.buffer_replaced();
+        // Every line ending changed length, so the byte offsets of both of
+        // these are wrong now (and a bracket offset left pointing into the
+        // middle of a char would panic the renderer).
+        self.base_highlights = Rc::new(Vec::new());
         self.highlights = Rc::new(Vec::new());
+        self.semantic = Rc::new(SemanticOverlay::default());
+        self.bracket_depths = Rc::new(Vec::new());
         self.resync_after_edit();
     }
 

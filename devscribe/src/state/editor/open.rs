@@ -31,7 +31,10 @@ pub fn message_pane(message: &Message) -> Option<Pane> {
         | Message::EditorScrolled { pane, .. }
         | Message::MarkdownToggleTextMode { pane }
         | Message::MarkdownToggleToc { pane }
-        | Message::OpenMarkdownLink { pane, .. } => Some(pane),
+        | Message::OpenMarkdownLink { pane, .. }
+        | Message::ToggleFold { pane, .. }
+        | Message::FoldAtCursor { pane }
+        | Message::UnfoldAtCursor { pane } => Some(pane),
         _ => None,
     }
 }

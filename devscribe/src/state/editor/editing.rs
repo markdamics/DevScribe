@@ -753,10 +753,18 @@ impl EditorState {
     /// undoing back to precisely the saved revision really is clean.
     fn restore(&mut self, snapshot: UndoSnapshot) {
         self.document = snapshot.document;
+        self.buffer_replaced();
         self.cursor = snapshot.cursor;
         self.selection_anchor = snapshot.selection_anchor;
         self.revision = snapshot.revision;
+        // The snapshot's spans already include whatever semantic tokens
+        // were showing then; fresh ones are asked for once this settles.
+        self.base_highlights = snapshot.highlights.clone();
         self.highlights = snapshot.highlights;
+        self.semantic = Rc::new(SemanticOverlay::default());
+        // Line numbers can be anywhere now; the ranges are recomputed when
+        // this settles.
+        self.unfold_all();
         self.bracket_depths = snapshot.bracket_depths;
         self.document.set_dirty(self.revision != self.saved_revision);
         self.last_edit_kind = None;

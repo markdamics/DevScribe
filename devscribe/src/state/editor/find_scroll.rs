@@ -88,15 +88,9 @@ pub fn center_line_in_viewport(
     line: usize,
 ) -> iced::Task<Message> {
     let line_height = editor_canvas::line_height_px(font_size);
-    let line_top = if word_wrap {
-        let wrap_cols = editor_canvas::wrap_cols_for_pane(
-            if editor.viewport_width > 0.0 { editor.viewport_width } else { ASSUMED_VIEWPORT_WIDTH },
-            font_size,
-        );
-        editor_canvas::row_top_wrapped(&editor.document, wrap_cols, line, 0, font_size)
-    } else {
-        editor_canvas::line_top(line, font_size)
-    };
+    editor.reveal_line(line);
+    editor.scroll_anim = None;
+    let line_top = row_top_in(editor, font_size, word_wrap, line, 0);
     let line_bottom = line_top + line_height;
     let viewport_height = if editor.viewport_height > 0.0 {
         editor.viewport_height
@@ -125,6 +119,22 @@ pub fn center_line_in_viewport(
         editor_scroll_id(),
         iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: target_offset },
     )
+}
+
+/// The top of the visual row `(line, col)` is drawn on in `editor`,
+/// through word wrap and folded lines.
+pub(super) fn row_top_in(editor: &EditorState, font_size: f32, word_wrap: bool, line: usize, col: usize) -> f32 {
+    if !word_wrap && editor.hidden.is_empty() {
+        return editor_canvas::line_top(line, font_size);
+    }
+    let wrap_cols = word_wrap.then(|| {
+        editor_canvas::wrap_cols_for_pane(
+            if editor.viewport_width > 0.0 { editor.viewport_width } else { ASSUMED_VIEWPORT_WIDTH },
+            font_size,
+        )
+    });
+    let offsets = editor_canvas::row_offsets(&editor.document, wrap_cols, &editor.hidden);
+    editor_canvas::row_top(&editor.document, &offsets, wrap_cols, line, col, font_size)
 }
 
 /// Assumed editor viewport width (px) when `EditorState::viewport_width`
@@ -161,15 +171,8 @@ pub fn scroll_cursor_into_view(state: &mut State, pane: Pane) -> iced::Task<Mess
         Pane::Solo(id) => solo_editor_scroll_id(id),
     };
 
-    let line_top = if word_wrap {
-        let wrap_cols = editor_canvas::wrap_cols_for_pane(
-            if editor.viewport_width > 0.0 { editor.viewport_width } else { ASSUMED_VIEWPORT_WIDTH },
-            font_size,
-        );
-        editor_canvas::row_top_wrapped(&editor.document, wrap_cols, editor.cursor.line, editor.cursor.col, font_size)
-    } else {
-        editor_canvas::line_top(editor.cursor.line, font_size)
-    };
+    editor.reveal_line(editor.cursor.line);
+    let line_top = row_top_in(editor, font_size, word_wrap, editor.cursor.line, editor.cursor.col);
     let line_bottom = line_top + editor_canvas::line_height_px(font_size);
     let viewport_height = if editor.viewport_height > 0.0 {
         editor.viewport_height
@@ -237,10 +240,93 @@ pub fn scroll_cursor_into_view(state: &mut State, pane: Pane) -> iced::Task<Mess
     // something already visible.
     editor.scroll_offset = target_y;
     editor.scroll_offset_x = target_x;
+    // Following the caret wins over a wheel scroll still gliding.
+    editor.scroll_anim = None;
     iced::widget::operation::scroll_to(
         scroll_id,
         iced::widget::scrollable::AbsoluteOffset { x: target_x, y: target_y },
     )
+}
+
+/// A mouse-wheel notch over `pane`'s editor with smooth scrolling on: moves
+/// the scroll target by (`dx`, `dy`) pixels, clamped to the content, and
+/// lets `advance_scroll_animations` glide the view there frame by frame.
+pub fn begin_wheel_scroll(state: &mut State, pane: Pane, dx: f32, dy: f32) {
+    let font_size = state.editor_font_size;
+    let word_wrap = state.word_wrap;
+    let Some(path) = pane_file_path(state, pane) else {
+        return;
+    };
+    let Some(editor) = find_editor_mut(state, &path) else {
+        return;
+    };
+    let (max_x, max_y) = max_scroll(editor, font_size, word_wrap);
+    let (x, y) = (editor.scroll_offset_x, editor.scroll_offset);
+    let anim = match editor.scroll_anim.as_mut() {
+        Some(anim) if anim.pane == pane => anim,
+        _ => editor.scroll_anim.insert(ScrollAnimation { pane, target_x: x, target_y: y, last_frame: Instant::now() }),
+    };
+    anim.target_x = (anim.target_x + dx).clamp(0.0, max_x);
+    anim.target_y = (anim.target_y + dy).clamp(0.0, max_y);
+}
+
+/// One display frame of every smooth scroll in progress: each view moves
+/// part of the way to its target (closer the longer the frame took, so the
+/// glide takes the same time at any frame rate), and snaps onto it once
+/// within half a pixel.
+pub fn advance_scroll_animations(state: &mut State, now: Instant) -> iced::Task<Message> {
+    let mut tasks = Vec::new();
+    for tab in state.open_tabs.iter_mut() {
+        let OpenTab::File(editor) = tab else { continue };
+        let Some(anim) = editor.scroll_anim.as_mut() else { continue };
+        let dt = now.saturating_duration_since(anim.last_frame).min(Duration::from_millis(100));
+        anim.last_frame = now;
+        let step = 1.0 - (-dt.as_secs_f32() / SCROLL_EASE.as_secs_f32()).exp();
+        let mut x = editor.scroll_offset_x + (anim.target_x - editor.scroll_offset_x) * step;
+        let mut y = editor.scroll_offset + (anim.target_y - editor.scroll_offset) * step;
+        let (pane, target_x, target_y) = (anim.pane, anim.target_x, anim.target_y);
+        if (target_x - x).abs() < 0.5 && (target_y - y).abs() < 0.5 {
+            (x, y) = (target_x, target_y);
+            editor.scroll_anim = None;
+        }
+        editor.scroll_offset = y;
+        editor.scroll_offset_x = x;
+        let scroll_id = match pane {
+            Pane::Primary => editor_scroll_id(),
+            Pane::Split => split_editor_scroll_id(),
+            Pane::Solo(id) => solo_editor_scroll_id(id),
+        };
+        tasks.push(iced::widget::operation::scroll_to(
+            scroll_id,
+            iced::widget::scrollable::AbsoluteOffset { x, y },
+        ));
+    }
+    iced::Task::batch(tasks)
+}
+
+/// Whether any editor has a smooth scroll in progress (and so needs
+/// `Message::ScrollFrame` every frame).
+pub fn scroll_animating(state: &State) -> bool {
+    state.open_tabs.iter().any(|tab| matches!(tab, OpenTab::File(editor) if editor.scroll_anim.is_some()))
+}
+
+/// How far `editor` can scroll, `(x, y)`, through word wrap and folds —
+/// the same content size `shell.rs` gives the canvas.
+fn max_scroll(editor: &EditorState, font_size: f32, word_wrap: bool) -> (f32, f32) {
+    let viewport_width = if editor.viewport_width > 0.0 { editor.viewport_width } else { ASSUMED_VIEWPORT_WIDTH };
+    let viewport_height = if editor.viewport_height > 0.0 { editor.viewport_height } else { ASSUMED_VIEWPORT_HEIGHT };
+    let wrap_cols = word_wrap.then(|| editor_canvas::wrap_cols_for_pane(viewport_width, font_size));
+    let rows = match editor_canvas::row_offsets(&editor.document, wrap_cols, &editor.hidden).last() {
+        Some(&rows) => rows as usize,
+        None => editor.document.line_count(),
+    };
+    let max_y = editor_canvas::content_height(rows, font_size) - viewport_height;
+    let max_x = if word_wrap {
+        0.0
+    } else {
+        editor_canvas::content_width(editor.max_line_chars(), font_size) - viewport_width
+    };
+    (max_x.max(0.0), max_y.max(0.0))
 }
 
 pub fn hold_scroll_position(editor: &EditorState, pane: Pane) -> iced::Task<Message> {

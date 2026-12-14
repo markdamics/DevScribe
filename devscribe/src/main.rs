@@ -61,11 +61,11 @@ fn boot(project_path: Option<PathBuf>) -> (State, Task<Message>) {
     });
     state.main_window_id = Some(id);
     let mut tasks = vec![opened.map(|_| Message::Noop)];
-    if let Some(path) = project_path {
-        // Discards whatever `State::default()`'s own auto-reopen already
-        // loaded synchronously — the explicit CLI path always wins over the
-        // "last session" guess.
-        state::close_project(&mut state);
+    // The explicit CLI path wins over the "last session" guess. Either way
+    // the project loads in the background: the window opens on the welcome
+    // screen with a loading overlay instead of blank until the walk is done.
+    let reopen = state.startup_reopen.take();
+    if let Some(path) = project_path.or(reopen) {
         tasks.push(state::start_loading_project(&mut state, path, false));
     }
     (state, Task::batch(tasks))
