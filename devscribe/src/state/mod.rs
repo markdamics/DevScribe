@@ -537,7 +537,8 @@ pub struct State {
     /// gets spawned at all while this is `false`. On by default.
     pub lsp_enabled: bool,
     /// Starts rust-analyzer with reduced-memory `initializationOptions`
-    /// (no cache priming, no proc-macro expansion, smaller LRU) — see
+    /// (no cache priming, no proc-macro expansion, smaller LRU, fewer
+    /// threads) on top of the lighter defaults every launch gets — see
     /// `devscribe_core::lsp::initialization_options`. Part of the LSP
     /// subscription key (Rust only), so toggling it respawns a running
     /// rust-analyzer with the new options. Off by default.
@@ -1992,12 +1993,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::OpenDiffFor(path) => open_or_focus_diff(state, path),
         Message::ViewWorkingTreeDiff => view_working_tree_diff(state),
         Message::SelectFile(path) => open_or_focus_file(state, path),
-        Message::OpenImageExternally(path) => {
-            if let Err(err) = sidebar::open_file_externally(&path) {
-                crate::logging::error(format!("failed to open {} externally: {err}", path.display()));
-                push_toast(state, ToastKind::Warning, "Couldn't open the image.");
-            }
-        }
+        Message::OpenImageExternally(path) => return sidebar::open_externally(state, path, "Couldn't open the image."),
         Message::MarkdownToggleTextMode { pane } => {
             if let Some(path) = pane_file_path(state, pane)
                 && let Some(editor) = find_editor_mut(state, &path)
@@ -3540,10 +3536,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::RevealInFileManager(path) => {
             state.ctx_menu = None;
             let dir = target_dir(state, Some(&path));
-            if let Err(err) = sidebar::open_project_in_file_manager(&dir) {
-                crate::logging::error(format!("failed to open {} in the file manager: {err}", dir.display()));
-                push_toast(state, ToastKind::Warning, "Couldn't open the file manager.");
-            }
+            return sidebar::open_externally(state, dir, "Couldn't open the file manager.");
         }
         Message::ToggleCompactFolders => {
             state.compact_folders = !state.compact_folders;
@@ -3602,12 +3595,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 push_toast(state, ToastKind::Warning, "Couldn't open a terminal automatically \u{2014} no known terminal emulator found.");
             }
         }
-        Message::OpenProjectFolder => {
-            if let Err(err) = sidebar::open_project_in_file_manager(&state.root) {
-                crate::logging::error(format!("failed to open project folder externally: {err}"));
-                push_toast(state, ToastKind::Warning, "Couldn't open the project folder.");
-            }
-        }
+        Message::OpenProjectFolder => return sidebar::open_externally(state, state.root.clone(), "Couldn't open the project folder."),
+        Message::ExternalOpenFailed(text) => push_toast(state, ToastKind::Warning, text),
         Message::OpenFolderDialog => {
             state.projects_open = false;
             if state.loading_project.is_some() {

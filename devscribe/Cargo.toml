@@ -53,6 +53,16 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
 opener = "0.7"
+# The window handles `iced::window::run` passes in (`external_open`).
+raw-window-handle = "0.6"
+
+# Wayland xdg-activation tokens, so a file manager that's already open comes
+# to the front when we open a folder in it (`external_open`). These are the
+# versions winit/rfd already build, so they add nothing new to the tree.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [dev-dependencies]
 # Headless software renderer, so preview layout tests can measure real

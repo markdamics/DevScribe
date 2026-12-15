@@ -261,7 +261,7 @@ pub enum Message {
     /// A sidebar click on an image file (`fs_tree::is_image`) — handed to
     /// the OS's default image viewer instead of `SelectFile`'s "open as a
     /// tab," since there's nothing useful `Document::open` could show for
-    /// binary image formats anyway. See `sidebar::open_file_externally`.
+    /// binary image formats anyway. See `sidebar::open_externally`.
     OpenImageExternally(PathBuf),
     /// Every field below tagged `pane: Pane` is published by an
     /// `EditorCanvas` instance (`shell.rs`'s `code_area`, one per pane) —
@@ -787,8 +787,10 @@ pub enum Message {
     OpenTerminal,
     /// The sidebar EXPLORER header's folder button — reveals `State::root`
     /// in the OS's default file manager. See
-    /// `sidebar::open_project_in_file_manager`.
+    /// `sidebar::open_externally`.
     OpenProjectFolder,
+    /// A `sidebar::open_externally` launch failed. Carries the toast text.
+    ExternalOpenFailed(&'static str),
     /// "Open folder…" — welcome screen or the sidebar projects dropdown.
     OpenFolderDialog,
     /// "New project" — same picker as `OpenFolderDialog`, but the result

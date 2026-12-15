@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "devscribe"
-version = "1.4.2"
+version = "1.4.4"
 dependencies = [
  "devscribe-core",
  "dirs 6.0.0",
@@ -1021,18 +1021,22 @@ dependencies = [
  "iced_tiny_skia",
  "opener",
  "pulldown-cmark",
+ "raw-window-handle",
  "rfd",
  "ropey",
  "serde",
  "serde_json",
  "tar",
  "ureq",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "zip",
 ]
 
 [[package]]
 name = "devscribe-core"
-version = "1.4.2"
+version = "1.4.4"
 dependencies = [
  "async-lsp",
  "async-process",

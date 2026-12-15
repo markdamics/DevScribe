@@ -6,6 +6,7 @@
 mod claude_permission_hook;
 mod color;
 mod density;
+mod external_open;
 mod fonts;
 mod fs_tree;
 mod fuzzy;

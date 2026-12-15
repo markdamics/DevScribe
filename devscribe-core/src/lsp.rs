@@ -458,10 +458,24 @@ impl LanguageClient for ClientState {
 }
 
 /// `initializationOptions` sent with the `initialize` request. `None` (the
-/// server's own defaults) for everything except rust-analyzer in
-/// `low_memory` mode, which trades some features for a much smaller
-/// resident set on large dependency trees (iced/wgpu projects easily reach
-/// 3+ GB with the defaults):
+/// server's own defaults) for every server except rust-analyzer, whose
+/// defaults are sized for a machine that runs nothing else. Left alone, it
+/// uses one cache-priming worker per physical core and runs `cargo check`
+/// on save with one rustc job per logical CPU. On an iced/wgpu-sized
+/// dependency tree, that plus a `cargo build`/`cargo run` in a terminal
+/// (or a second editor window with its own rust-analyzer) is enough to fill
+/// RAM and swap. So we always ask for lighter settings
+/// ([`rust_analyzer_options`]) that keep every feature:
+/// - `numThreads` — at most 4 main-loop workers, so fewer requests run in
+///   parallel, each holding its own analysis state.
+/// - `cachePriming.numThreads: 2` — startup indexing still happens, just
+///   with less in flight at once, which lowers the startup peak.
+/// - `check.extraArgs: --jobs N` — on-save `cargo check` uses half the
+///   CPUs, so it leaves room for a build running alongside it.
+///
+/// `low_memory` (Settings → "Low-memory rust-analyzer") goes further and
+/// trades features for a much smaller resident set (the defaults easily
+/// reach 3+ GB here):
 /// - `cachePriming.enable: false` — no up-front indexing of every crate;
 ///   items get analysed lazily as files are opened, which cuts the startup
 ///   peak (at the cost of slower first completions in a not-yet-seen crate).
@@ -470,18 +484,38 @@ impl LanguageClient for ClientState {
 ///   proc macros (`#[derive(Serialize)]` impls, etc.) are invisible to
 ///   completion/type inference.
 /// - `lru.capacity: 64` — half the default parse-tree cache.
+/// - 2 main-loop workers and `cargo check --jobs 2`.
 ///
-/// `checkOnSave` is deliberately left on: `cargo check` runs as a separate,
-/// short-lived process, so it doesn't add to rust-analyzer's own footprint,
-/// and losing on-save diagnostics would hurt far more than it saves.
+/// `checkOnSave` stays on in both modes: losing on-save diagnostics would
+/// hurt far more than capping the job count saves.
 pub fn initialization_options(language: LspLanguage, low_memory: bool) -> Option<serde_json::Value> {
     match language {
-        LspLanguage::Rust if low_memory => Some(serde_json::json!({
+        LspLanguage::Rust => {
+            let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+            Some(rust_analyzer_options(low_memory, cpus))
+        }
+        _ => None,
+    }
+}
+
+/// rust-analyzer's options for a machine with `cpus` logical CPUs. Split
+/// out of [`initialization_options`] so tests can pin the CPU count.
+pub fn rust_analyzer_options(low_memory: bool, cpus: usize) -> serde_json::Value {
+    let half = (cpus / 2).max(1);
+    if low_memory {
+        serde_json::json!({
+            "numThreads": half.min(2),
             "cachePriming": { "enable": false },
             "procMacro": { "enable": false },
             "lru": { "capacity": 64 },
-        })),
-        _ => None,
+            "check": { "extraArgs": ["--jobs", half.min(2).to_string()] },
+        })
+    } else {
+        serde_json::json!({
+            "numThreads": half.min(4),
+            "cachePriming": { "numThreads": half.min(2) },
+            "check": { "extraArgs": ["--jobs", half.to_string()] },
+        })
     }
 }
 

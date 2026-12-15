@@ -1032,7 +1032,7 @@ fn toolchains_content(state: &State, p: Palette) -> Element<'static, Message> {
     ));
     col = col.push(toggle_row(
         "Low-memory rust-analyzer",
-        "Skip cache priming and proc-macro expansion, smaller cache — far less RAM, but derive-generated items lose completions. Restarts rust-analyzer",
+        "Skip cache priming and proc-macro expansion, smaller cache, fewer threads — far less RAM, but derive-generated items lose completions. Restarts rust-analyzer",
         state.rust_analyzer_low_memory,
         Message::ToggleRustAnalyzerLowMemory,
         p,

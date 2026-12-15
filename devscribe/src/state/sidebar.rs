@@ -519,20 +519,29 @@ pub fn launch_terminal_in_dir(dir: &Path) -> bool {
     crate::terminal::launch_in_dir(dir)
 }
 
-/// Opens `dir` in the OS's default file manager via `opener`, which hands
-/// it to `xdg-open` on Linux (honoring the `inode/directory` default from
-/// `mimeapps.list`), `open` on macOS and the shell on Windows.
-pub fn open_project_in_file_manager(dir: &Path) -> Result<(), opener::OpenError> {
-    opener::open(dir)
-}
-
-/// Opens `path` (a single file, e.g. an image the sidebar tree flagged via
-/// `fs_tree::is_image`) in the OS's default application for it — same
-/// `opener::open` call as `open_project_in_file_manager`, just a file
-/// instead of a directory, so it lands in an image viewer rather than a
-/// file manager.
-pub fn open_file_externally(path: &Path) -> Result<(), opener::OpenError> {
-    opener::open(path)
+/// Opens `path` in the OS's default app for it: a folder in the file
+/// manager (`RevealInFileManager`/`OpenProjectFolder`), an image in the
+/// image viewer (`OpenImageExternally`). On Wayland it first gets an
+/// xdg-activation token from `window`, so a single-instance file manager
+/// that's already open (Dolphin, Nautilus) raises its window instead of
+/// quietly adding a tab on another workspace. See `crate::external_open`.
+/// `failure` is the toast to show if the launch fails.
+pub fn open_externally(state: &State, path: PathBuf, failure: &'static str) -> iced::Task<Message> {
+    let app_id = match state.app_mode {
+        AppMode::Code => "devscribe",
+        AppMode::Markdown => "devscribe-notes",
+    };
+    let launch = move |token: Option<String>| match crate::external_open::open_with_token(&path, token) {
+        Ok(()) => iced::Task::none(),
+        Err(err) => {
+            crate::logging::error(format!("failed to open {} externally: {err}", path.display()));
+            iced::Task::done(Message::ExternalOpenFailed(failure))
+        }
+    };
+    match state.main_window_id {
+        Some(id) => iced::window::run(id, move |window| crate::external_open::activation_token(window, app_id)).then(launch),
+        None => launch(None),
+    }
 }
 
 /// Computes the sidebar's "CHANGES" panel contents: every file `repo`

@@ -200,7 +200,7 @@ pub fn open_non_markdown_externally(state: &mut State, path: &Path) {
     #[cfg(test)]
     let result: Result<(), String> = Ok(());
     #[cfg(not(test))]
-    let result = open_file_externally(path);
+    let result = crate::external_open::open_with_token(path, None);
     match result {
         Ok(()) => push_toast(state, ToastKind::Warning, format!("{name} isn't Markdown — opened externally")),
         Err(err) => push_toast(state, ToastKind::Error, format!("Couldn't open {name}: {err}")),

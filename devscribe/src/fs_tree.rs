@@ -89,7 +89,7 @@ fn tint(c: Rgba, alpha: f32) -> Color {
 }
 
 /// Whether `path` names an image file — used by the sidebar to hand a click
-/// off to the OS's default image viewer (`sidebar::open_file_externally`)
+/// off to the OS's default image viewer (`sidebar::open_externally`)
 /// instead of opening a tab, since `Document::open`'s `Rope::from_reader`
 /// can't load binary image formats as text anyway.
 pub fn is_image(path: &Path) -> bool {

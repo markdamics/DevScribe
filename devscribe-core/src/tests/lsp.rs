@@ -70,16 +70,43 @@ fn inlay_hint_to_entry_drops_an_empty_label() {
 }
 
 #[test]
-fn initialization_options_only_set_for_low_memory_rust() {
-    assert_eq!(initialization_options(LspLanguage::Rust, false), None);
+fn initialization_options_only_set_for_rust() {
     assert_eq!(initialization_options(LspLanguage::Python, true), None);
-    assert_eq!(initialization_options(LspLanguage::Cpp, true), None);
+    assert_eq!(initialization_options(LspLanguage::Cpp, false), None);
+    assert!(initialization_options(LspLanguage::Rust, false).is_some());
+    assert!(initialization_options(LspLanguage::Rust, true).is_some());
+}
 
-    let opts = initialization_options(LspLanguage::Rust, true).expect("low-memory rust sets options");
+#[test]
+fn rust_analyzer_default_options_are_lighter_but_keep_features() {
+    let opts = rust_analyzer_options(false, 16);
+    assert_eq!(opts["numThreads"], 4);
+    assert_eq!(opts["cachePriming"]["numThreads"], 2);
+    assert_eq!(opts["check"]["extraArgs"], serde_json::json!(["--jobs", "8"]));
+    assert!(opts["cachePriming"].get("enable").is_none(), "startup indexing stays on");
+    assert!(opts.get("procMacro").is_none(), "derive completions stay on");
+    assert!(opts.get("lru").is_none());
+    assert!(opts.get("checkOnSave").is_none(), "on-save diagnostics stay on");
+}
+
+#[test]
+fn rust_analyzer_low_memory_options_trade_features_for_ram() {
+    let opts = rust_analyzer_options(true, 16);
+    assert_eq!(opts["numThreads"], 2);
     assert_eq!(opts["cachePriming"]["enable"], false);
     assert_eq!(opts["procMacro"]["enable"], false);
     assert_eq!(opts["lru"]["capacity"], 64);
+    assert_eq!(opts["check"]["extraArgs"], serde_json::json!(["--jobs", "2"]));
     assert!(opts.get("checkOnSave").is_none(), "on-save diagnostics stay on");
+}
+
+#[test]
+fn rust_analyzer_options_never_ask_for_zero_threads() {
+    for low_memory in [false, true] {
+        let opts = rust_analyzer_options(low_memory, 1);
+        assert_eq!(opts["numThreads"], 1);
+        assert_eq!(opts["check"]["extraArgs"], serde_json::json!(["--jobs", "1"]));
+    }
 }
 
 #[test]
