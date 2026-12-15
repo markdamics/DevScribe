@@ -100,6 +100,7 @@ fn sample_settings() -> Settings {
         smooth_scrolling: false,
         smooth_caret: false,
         autosave_interval_secs: 60,
+        tab_limit: 12,
         lsp_enabled: false,
         rust_analyzer_low_memory: true,
         copilot_inline_enabled: true,

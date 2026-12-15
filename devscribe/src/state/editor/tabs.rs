@@ -36,6 +36,86 @@ pub fn complete_save_as(state: &mut State, old_path: PathBuf, new_path: PathBuf)
     }
 }
 
+/// Whether `key` is currently on screen somewhere — the primary pane, the
+/// split pane, or a solo window. A `File` tab also counts as visible when
+/// its `Diff` tab is, since closing the file would take the diff with it.
+fn tab_is_visible(state: &State, key: &TabKey) -> bool {
+    let shown = |k: &TabKey| state.active_tab.as_ref() == Some(k) || state.split_tab.as_ref() == Some(k);
+    if shown(key) {
+        return true;
+    }
+    match key {
+        TabKey::File(path) => {
+            shown(&TabKey::Diff(path.clone())) || state.solo_windows.values().any(|w| &w.path == path)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `enforce_tab_limit` may close a tab on its own: not pinned, not on screen, no unsaved changes.
+fn tab_is_auto_closable(state: &State, tab: &OpenTab) -> bool {
+    let key = tab.key();
+    let dirty = matches!(tab, OpenTab::File(editor) if editor.document.is_dirty());
+    !dirty && !is_tab_pinned(state, &key) && !tab_is_visible(state, &key)
+}
+
+/// Keeps `open_tabs` within `State::tab_limit` (`0` = no limit) by closing
+/// the least-recently-activated tabs that `tab_is_auto_closable` allows.
+/// Closed tabs go on the reopen stack like any other close. If nothing
+/// qualifies (everything dirty/pinned/visible), the limit is exceeded
+/// rather than losing work.
+pub fn enforce_tab_limit(state: &mut State) {
+    let limit = state.tab_limit as usize;
+    if limit == 0 || state.restoring_session {
+        return;
+    }
+    while state.open_tabs.len() > limit {
+        let victim = state
+            .open_tabs
+            .iter()
+            .filter(|t| tab_is_auto_closable(state, t))
+            .map(|t| t.key())
+            .min_by_key(|k| state.tab_last_activated.get(k).copied().unwrap_or(0));
+        let Some(victim) = victim else {
+            return;
+        };
+        close_tab(state, &victim);
+    }
+}
+
+/// Closes every tab to the right of `key` in the tab bar (pinned ones
+/// excepted, same as `close_other_tabs`).
+pub fn close_tabs_to_right(state: &mut State, key: &TabKey) {
+    let Some(pos) = state.open_tabs.iter().position(|t| &t.key() == key) else {
+        return;
+    };
+    let right: Vec<TabKey> = state.open_tabs[pos + 1..]
+        .iter()
+        .map(|t| t.key())
+        .filter(|k| !is_tab_pinned(state, k))
+        .collect();
+    for k in right {
+        close_tab(state, &k);
+    }
+}
+
+/// Moves the tab `from` so it sits where `to` currently is (dragging a tab
+/// onto another one). A no-op if either isn't an open tab.
+pub fn move_tab(state: &mut State, from: &TabKey, to: &TabKey) {
+    if from == to {
+        return;
+    }
+    let Some(src) = state.open_tabs.iter().position(|t| &t.key() == from) else {
+        return;
+    };
+    let Some(dst) = state.open_tabs.iter().position(|t| &t.key() == to) else {
+        return;
+    };
+    let tab = state.open_tabs.remove(src);
+    state.open_tabs.insert(dst, tab);
+    persist_session(state);
+}
+
 pub fn close_other_tabs(state: &mut State) {
     let Some(active) = state.active_tab.clone() else {
         return;
@@ -91,6 +171,7 @@ pub fn open_or_focus_diff(state: &mut State, path: PathBuf) {
     }
     state.active_tab = Some(key.clone());
     touch_tab_mru(state, &key);
+    enforce_tab_limit(state);
     persist_session(state);
 }
 
@@ -118,6 +199,7 @@ pub fn begin_untitled_buffer(state: &mut State) {
     state.tab_opening.insert(key.clone(), Instant::now());
     state.active_tab = Some(key.clone());
     touch_tab_mru(state, &key);
+    enforce_tab_limit(state);
 }
 
 /// The global `⇧⌘D` / palette "Diff: open working tree changes" handler:
@@ -258,7 +340,7 @@ pub fn tab_switcher_entries(state: &State) -> Vec<TabKey> {
 }
 
 /// Actually switches to `key` — shared by `ConfirmTabSwitcher` and a direct
-/// click on a switcher entry. Mirrors `Message::SelectOpenTab`'s and
+/// click on a switcher entry. Mirrors `Message::TabPressed`'s and
 /// `Message::ChatOpenTab`'s own handling rather than calling them
 /// recursively (`update()` isn't set up for that), so any change to either
 /// needs to stay in sync with this.

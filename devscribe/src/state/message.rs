@@ -26,7 +26,6 @@ pub enum Message {
     /// The mouse left the swatch/slider being previewed, or the settings
     /// panel closed — reverts to the committed theme.
     ClearThemePreview,
-    SelectOpenTab(TabKey),
     CloseTab(TabKey),
     CloseActiveTab,
     /// Pins/unpins a `File` tab (see `State::pinned_tabs`) — a no-op for
@@ -504,6 +503,9 @@ pub enum Message {
     /// (roadmap item 20's "or on timer") — settings-panel stepper only, no
     /// keybinding.
     SetAutosaveInterval(u32),
+    /// Steps `State::tab_limit` through the settings panel's presets
+    /// (`0` = no limit).
+    SetTabLimit(u32),
     /// A recurring tick (see `subscription`, gated on `autosave_interval_secs`
     /// being nonzero) that saves every dirty open file, same action
     /// `WindowUnfocused` takes for `save_on_focus_loss`.
@@ -576,6 +578,26 @@ pub enum Message {
     /// `EditorHoverMove`/`EditorHoverLeave`'s shape.
     TabHoverStart(TabKey),
     TabHoverEnd(TabKey),
+    /// Left press on a tab: selects it and starts a possible drag
+    /// (`State::tab_drag`), ended by `TabDragEnded` on any button release.
+    TabPressed(TabKey),
+    TabDragEnded,
+    /// A vertical mouse wheel over the tab strip, already converted into a
+    /// horizontal pixel delta — see `tab_bar::view`.
+    TabBarWheel(f32),
+    /// The user scrolled the tab strip; keeps `State::tab_bar_viewport` in
+    /// step for the edge fades.
+    TabBarScrolled(crate::state::TabBarViewport),
+    /// `tab_bar::measure`'s result: the strip's extent, plus the offset to
+    /// scroll to so the active tab is fully visible (`None` = already is,
+    /// or no reveal was asked for).
+    TabBarMeasured(crate::state::TabBarViewport, Option<f32>),
+    /// Right-click on a tab — opens its context menu at the cursor.
+    OpenTabContext(TabKey),
+    CloseTabContext,
+    TabMenu(crate::state::TabMenuAction),
+    /// Double-click on empty tab-bar space: a new untitled buffer.
+    NewUntitledTab,
     /// Ticks while `State::tab_hover` is pending, purely to force a `view()`
     /// rebuild once the dwell elapses — same shape as `HoverDebounceTick`.
     TabPreviewTick,

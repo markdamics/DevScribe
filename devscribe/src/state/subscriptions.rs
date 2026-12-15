@@ -222,6 +222,15 @@ fn references_panel_resize_events(event: iced::Event, _status: iced::event::Stat
     }
 }
 
+/// Ends a tab drag (`State::tab_drag`) on a release anywhere in the window,
+/// not just over the tab bar. Only subscribed while a drag is in progress.
+fn tab_drag_events(event: iced::Event, _status: iced::event::Status, _window: iced::window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::TabDragEnded),
+        _ => None,
+    }
+}
+
 pub fn subscription(state: &State) -> iced::Subscription<Message> {
     let mut subs = vec![
         iced::keyboard::listen().map(global_keys),
@@ -345,6 +354,9 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     }
     if state.split_resizing {
         subs.push(iced::event::listen_with(split_resize_events));
+    }
+    if state.tab_drag.is_some() {
+        subs.push(iced::event::listen_with(tab_drag_events));
     }
     if state.problems_panel_resizing {
         subs.push(iced::event::listen_with(problems_panel_resize_events));

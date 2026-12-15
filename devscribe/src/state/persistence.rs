@@ -34,6 +34,7 @@ pub(super) fn persist_settings(state: &State) {
         semantic_highlighting: state.semantic_highlighting,
         format_on_save: state.format_on_save,
         autosave_interval_secs: state.autosave_interval_secs,
+        tab_limit: state.tab_limit,
         lsp_enabled: state.lsp_enabled,
         rust_analyzer_low_memory: state.rust_analyzer_low_memory,
         copilot_inline_enabled: state.copilot_inline_enabled,

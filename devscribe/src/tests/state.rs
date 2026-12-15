@@ -149,17 +149,18 @@ fn tab_switcher_entries_falls_back_to_tab_bar_order_for_never_activated_tabs() {
 }
 
 #[test]
-fn switch_to_tab_and_select_open_tab_both_update_mru_like_open_or_focus_file() {
+fn switch_to_tab_and_tab_press_both_update_mru_like_open_or_focus_file() {
     let files = TempFiles::new("mru-switch");
     let mut state = State::default();
     open_or_focus_file(&mut state, files.a.clone());
     open_or_focus_file(&mut state, files.b.clone());
 
-    // `SelectOpenTab`'s handler and `switch_to_tab` both mirror
+    // `TabPressed`'s handler and `switch_to_tab` both mirror
     // `open_or_focus_file`'s "just activated" bookkeeping (see their own
     // doc comments) — a direct tab-bar click on `a` should reorder the
     // switcher exactly the same as reopening it would.
-    let _ = update(&mut state, Message::SelectOpenTab(TabKey::File(files.a.clone())));
+    let _ = update(&mut state, Message::TabPressed(TabKey::File(files.a.clone())));
+    let _ = update(&mut state, Message::TabDragEnded);
     assert_eq!(
         tab_switcher_entries(&state),
         vec![TabKey::File(files.a.clone()), TabKey::File(files.b.clone())]
@@ -5129,6 +5130,109 @@ fn markdown_tables_agree_with_iceds_own_table_items() {
     assert_eq!(ours, iced_shapes);
 }
 
+#[test]
+fn code_fence_language_maps_names_and_extensions() {
+    use devscribe_core::syntax::Language;
+    assert_eq!(code_fence_language("rust"), Some(Language::Rust));
+    assert_eq!(code_fence_language("rs"), Some(Language::Rust));
+    assert_eq!(code_fence_language("Python title=\"x.py\""), Some(Language::Python));
+    assert_eq!(code_fence_language("ts,linenos"), Some(Language::TypeScript));
+    assert_eq!(code_fence_language("json"), Some(Language::Json));
+    assert_eq!(code_fence_language("bash"), None);
+    assert_eq!(code_fence_language(""), None);
+}
+
+#[test]
+fn split_highlighted_lines_fills_gaps_and_splits_on_newlines() {
+    use devscribe_core::syntax::{HighlightKind as K, Span};
+    let code = "let x = 1;\n\nfoo\n";
+    let spans = [Span { start: 0, end: 3, kind: K::Keyword }, Span { start: 8, end: 9, kind: K::Number }];
+    let lines = split_highlighted_lines(code, &spans);
+    assert_eq!(
+        lines,
+        vec![
+            vec![("let".to_owned(), K::Keyword), (" x = ".to_owned(), K::Default), ("1".to_owned(), K::Number), (";".to_owned(), K::Default)],
+            vec![],
+            vec![("foo".to_owned(), K::Default)],
+        ],
+        "gaps become Default runs, the blank line survives, the trailing newline adds no line"
+    );
+}
+
+#[test]
+fn markdown_code_highlights_covers_nested_blocks_and_reuses_previous() {
+    use devscribe_core::syntax::HighlightKind;
+    let text = "```rust\nfn main() {}\n```\n\n- item\n\n  ```py\n  x = 1\n  ```\n\n```bash\necho hi\n```\n";
+    let content = iced::widget::markdown::Content::parse(text);
+    let first = markdown_code_highlights(&content, MarkdownCodeHighlights::new());
+    assert_eq!(first.len(), 2, "rust + the nested python block; bash isn't highlightable");
+    let rust = first.iter().find(|((lang, _), _)| lang.as_deref() == Some("rust")).expect("rust block").1;
+    assert_eq!(rust.len(), 1);
+    assert!(rust[0].iter().any(|(t, k)| t == "fn" && *k == HighlightKind::Keyword), "{rust:?}");
+
+    // Reuse: a previous entry for the same block is carried over as-is,
+    // stale entries are dropped.
+    let mut previous = first.clone();
+    let key = previous.keys().find(|(lang, _)| lang.as_deref() == Some("rust")).unwrap().clone();
+    previous.insert(key.clone(), vec![vec![("sentinel".to_owned(), HighlightKind::Default)]]);
+    previous.insert((Some("rust".into()), "gone".into()), Vec::new());
+    let second = markdown_code_highlights(&content, previous);
+    assert_eq!(second.len(), 2);
+    assert_eq!(second[&key][0][0].0, "sentinel");
+}
+
+#[test]
+fn markdown_html_to_md_turns_readme_html_into_markdown() {
+    let text = "<div align=\"center\">\n\n# Title\n\n[![A](https://x/a.svg)](https://a)\n<br>\n[![B](https://x/b.svg)](https://b)\n\n</div>\n\n<p align=\"center\">\n  <img src=\"docs/shot one.png\" alt=\"Main view\" width=\"100%\">\n</p>\n\n<table>\n<tr>\n<td>\n<img src=\"docs/a.png\" alt=\"AI\"><br>\n<b>AI assist</b><br>\n<sub>See <a href=\"https://x\">here</a></sub>\n</td>\n</tr>\n</table>\n";
+    let md = markdown_html_to_md(text);
+    assert!(!md.contains('<') || md.contains("(<docs/"), "every tag rewritten: {md}");
+    assert!(md.contains("![Main view](<docs/shot one.png>)"), "{md}");
+    assert!(md.contains("**AI assist**"), "{md}");
+    assert!(md.contains("[here](<https://x>)"), "{md}");
+
+    use iced::widget::markdown::Item;
+    let content = iced::widget::markdown::Content::parse(&md);
+    let images: Vec<&str> = content
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Image { url, .. } => Some(url.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images, vec!["https://x/a.svg", "https://x/b.svg", "docs/shot one.png", "docs/a.png"]);
+    assert!(content.items().iter().any(|i| matches!(i, Item::Heading(..))), "markdown inside the div still parses");
+
+    // The `<br>` between badges is a hard break, which iced leaves at the
+    // start of the next image's alt text — what starts a new badge row.
+    let style = iced::widget::markdown::Style::from(iced::Theme::Light);
+    let second = content.items().iter().filter(|i| matches!(i, Item::Image { .. })).nth(1).unwrap();
+    let Item::Image { alt, .. } = second else { unreachable!() };
+    assert!(alt.spans(style).iter().any(|s| s.text.contains('\n')), "hard break survives");
+    assert_eq!(alt.spans(style).iter().find_map(|s| s.link.clone()).as_deref(), Some("https://b"), "badge link kept");
+}
+
+#[test]
+fn markdown_html_to_md_leaves_plain_markdown_alone() {
+    assert!(matches!(markdown_html_to_md("# Hi\n\nplain `<b>` text\n"), std::borrow::Cow::Borrowed(_)));
+}
+
+#[test]
+fn shields_badge_decodes_static_badge_urls() {
+    let b = shields_badge("https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square").unwrap();
+    assert_eq!((b.label.as_deref(), b.message.as_str(), b.color, b.rounded), (Some("built with"), "Rust", (0xDE, 0xA5, 0x84), false));
+    let b = shields_badge("https://img.shields.io/badge/syntax-tree--sitter-1f6feb").unwrap();
+    assert_eq!((b.label.as_deref(), b.message.as_str(), b.rounded), (Some("syntax"), "tree-sitter", true));
+    let b = shields_badge("https://img.shields.io/badge/AI-Claude%20%7C%20Copilot-d97757").unwrap();
+    assert_eq!(b.message, "Claude | Copilot");
+    let b = shields_badge("https://img.shields.io/badge/edition-2024-informational").unwrap();
+    assert_eq!(b.color, (0x00, 0x7E, 0xC6));
+    let b = shields_badge("https://img.shields.io/badge/just_a__message-red.svg").unwrap();
+    assert_eq!((b.label, b.message.as_str()), (None, "just a_message"));
+    assert!(shields_badge("https://img.shields.io/crates/v/serde").is_none(), "dynamic badges aren't decodable");
+    assert!(shields_badge("https://example.com/badge/a-b-c").is_none());
+}
+
 /// A wallpaper scheme with recognizably distinct roles per mode, built
 /// directly rather than parsed (parsing is `devscribe_core::wallpaper`'s
 /// own tests' job).
@@ -6181,4 +6285,196 @@ fn switching_tabs_closes_the_peek_and_plain_go_to_definition_still_navigates() {
 
     assert_eq!(active_file_path(&state), Some(lib));
     assert!(state.peek.is_none(), "closed once its file isn't the one showing");
+}
+
+/// `n` files `f0.txt..` in a fresh temp dir, removed on drop.
+struct ManyFiles {
+    dir: PathBuf,
+    paths: Vec<PathBuf>,
+}
+
+impl ManyFiles {
+    fn new(tag: &str, n: usize) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "devscribe-many-test-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = (0..n)
+            .map(|i| {
+                let path = dir.join(format!("f{i}.txt"));
+                std::fs::write(&path, format!("{i}")).unwrap();
+                path
+            })
+            .collect();
+        Self { dir, paths }
+    }
+
+    fn key(&self, i: usize) -> TabKey {
+        TabKey::File(self.paths[i].clone())
+    }
+}
+
+impl Drop for ManyFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn tab_order(state: &State) -> Vec<TabKey> {
+    state.open_tabs.iter().map(|t| t.key()).collect()
+}
+
+#[test]
+fn dragging_a_tab_onto_another_moves_it_there() {
+    let files = ManyFiles::new("drag", 3);
+    let mut state = State::default();
+    for path in &files.paths {
+        open_or_focus_file(&mut state, path.clone());
+    }
+
+    let _ = update(&mut state, Message::TabPressed(files.key(0)));
+    assert_eq!(state.active_tab, Some(files.key(0)), "a press selects the tab");
+    let _ = update(&mut state, Message::TabHoverStart(files.key(2)));
+    assert_eq!(tab_order(&state), vec![files.key(1), files.key(2), files.key(0)]);
+    assert!(state.tab_hover.is_none(), "no hover preview while dragging");
+
+    // The tab that slid under the cursor after the move doesn't bounce it back.
+    let _ = update(&mut state, Message::TabHoverStart(files.key(2)));
+    assert_eq!(tab_order(&state), vec![files.key(1), files.key(2), files.key(0)]);
+
+    let _ = update(&mut state, Message::TabDragEnded);
+    let _ = update(&mut state, Message::TabHoverStart(files.key(1)));
+    assert_eq!(
+        tab_order(&state),
+        vec![files.key(1), files.key(2), files.key(0)],
+        "hovering after the release moves nothing"
+    );
+}
+
+#[test]
+fn dragging_back_over_a_tab_after_returning_to_the_dragged_one_moves_it_again() {
+    let files = ManyFiles::new("drag-back", 2);
+    let mut state = State::default();
+    for path in &files.paths {
+        open_or_focus_file(&mut state, path.clone());
+    }
+    let _ = update(&mut state, Message::TabPressed(files.key(0)));
+    let _ = update(&mut state, Message::TabHoverStart(files.key(1)));
+    assert_eq!(tab_order(&state), vec![files.key(1), files.key(0)]);
+    let _ = update(&mut state, Message::TabHoverStart(files.key(0)));
+    let _ = update(&mut state, Message::TabHoverStart(files.key(1)));
+    assert_eq!(tab_order(&state), vec![files.key(0), files.key(1)]);
+}
+
+#[test]
+fn close_tabs_to_right_skips_pinned_tabs() {
+    let files = ManyFiles::new("close-right", 4);
+    let mut state = State::default();
+    for path in &files.paths {
+        open_or_focus_file(&mut state, path.clone());
+    }
+    state.pinned_tabs.insert(files.paths[3].clone());
+    close_tabs_to_right(&mut state, &files.key(1));
+    assert_eq!(tab_order(&state), vec![files.key(0), files.key(1), files.key(3)]);
+}
+
+#[test]
+fn tab_limit_closes_the_least_recently_used_saved_unpinned_tab() {
+    let files = ManyFiles::new("limit", 4);
+    let mut state = State::default();
+    state.tab_limit = 3;
+    for path in &files.paths[..3] {
+        open_or_focus_file(&mut state, path.clone());
+    }
+    // f0 is the oldest, but pinned; f1 is next, but dirty.
+    state.pinned_tabs.insert(files.paths[0].clone());
+    find_editor_mut(&mut state, &files.paths[1]).unwrap().insert_text("x");
+
+    open_or_focus_file(&mut state, files.paths[3].clone());
+    assert_eq!(tab_order(&state), vec![files.key(0), files.key(1), files.key(3)]);
+    assert_eq!(state.closed_tabs.last(), Some(&files.key(2)), "reopenable like any other close");
+}
+
+#[test]
+fn tab_limit_is_exceeded_rather_than_closing_unsaved_work() {
+    let files = ManyFiles::new("limit-dirty", 3);
+    let mut state = State::default();
+    state.tab_limit = 2;
+    for path in &files.paths[..2] {
+        open_or_focus_file(&mut state, path.clone());
+        find_editor_mut(&mut state, path).unwrap().insert_text("x");
+    }
+    open_or_focus_file(&mut state, files.paths[2].clone());
+    assert_eq!(state.open_tabs.len(), 3);
+}
+
+#[test]
+fn lowering_the_tab_limit_closes_extra_tabs_right_away() {
+    let files = ManyFiles::new("limit-lower", 4);
+    let mut state = State::default();
+    for path in &files.paths {
+        open_or_focus_file(&mut state, path.clone());
+    }
+    let _ = update(&mut state, Message::SetTabLimit(2));
+    assert_eq!(tab_order(&state), vec![files.key(2), files.key(3)]);
+}
+
+#[test]
+fn tab_context_menu_opens_at_the_cursor_and_acts_on_its_own_tab() {
+    let files = ManyFiles::new("tab-menu", 3);
+    let mut state = State::default();
+    for path in &files.paths {
+        open_or_focus_file(&mut state, path.clone());
+    }
+    state.mouse_pos = iced::Point::new(120.0, 30.0);
+    let _ = update(&mut state, Message::OpenTabContext(files.key(0)));
+    let menu = state.tab_ctx_menu.clone().unwrap();
+    assert_eq!((menu.key, menu.x, menu.y), (files.key(0), 120.0, 30.0));
+
+    let _ = update(&mut state, Message::TabMenu(TabMenuAction::CloseToRight));
+    assert!(state.tab_ctx_menu.is_none(), "running a row closes the menu");
+    assert_eq!(tab_order(&state), vec![files.key(0)]);
+}
+
+#[test]
+fn tab_context_menu_close_others_keeps_the_clicked_tab_and_focuses_it() {
+    let files = ManyFiles::new("tab-menu-others", 3);
+    let mut state = State::default();
+    for path in &files.paths {
+        open_or_focus_file(&mut state, path.clone());
+    }
+    let _ = update(&mut state, Message::OpenTabContext(files.key(1)));
+    let _ = update(&mut state, Message::TabMenu(TabMenuAction::CloseOthers));
+    assert_eq!(tab_order(&state), vec![files.key(1)]);
+    assert_eq!(state.active_tab, Some(files.key(1)));
+}
+
+#[test]
+fn escape_closes_the_tab_context_menu() {
+    let files = ManyFiles::new("tab-menu-esc", 1);
+    let mut state = State::default();
+    open_or_focus_file(&mut state, files.paths[0].clone());
+    let _ = update(&mut state, Message::OpenTabContext(files.key(0)));
+    let _ = update(&mut state, Message::EscapePressed);
+    assert!(state.tab_ctx_menu.is_none());
+}
+
+#[test]
+fn double_click_on_empty_tab_bar_opens_an_untitled_tab() {
+    let mut state = State::default();
+    let _ = update(&mut state, Message::NewUntitledTab);
+    assert_eq!(state.open_tabs.len(), 1);
+    assert!(matches!(&state.active_tab, Some(TabKey::File(p)) if p.to_string_lossy().starts_with("Untitled-")));
+}
+
+#[test]
+fn tab_bar_viewport_reports_which_ends_hide_tabs() {
+    let vp = TabBarViewport { offset: 0.0, width: 300.0, content_width: 300.0 };
+    assert!(!vp.hidden_left() && !vp.hidden_right());
+    let vp = TabBarViewport { offset: 0.0, width: 300.0, content_width: 500.0 };
+    assert!(!vp.hidden_left() && vp.hidden_right());
+    let vp = TabBarViewport { offset: 200.0, width: 300.0, content_width: 500.0 };
+    assert!(vp.hidden_left() && !vp.hidden_right());
 }

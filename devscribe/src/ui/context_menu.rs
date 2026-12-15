@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::color::color;
 use crate::fonts;
-use crate::state::{self, DraftKind, Message, State};
+use crate::state::{self, DraftKind, Message, State, TabKey, TabMenuAction};
 use crate::widgets;
 
 fn menu_row(label: &'static str, shortcut: &'static str, message: Message, p: Palette) -> Element<'static, Message> {
@@ -372,4 +372,90 @@ pub fn rename_prompt_view(state: &State, p: Palette) -> Option<Element<'static, 
     .on_press(Message::CancelRenameSymbol);
 
     Some(iced::widget::stack![backdrop, centered].into())
+}
+
+const TAB_MENU_WIDTH: f32 = 230.0;
+
+/// A tab's right-click menu (`State::tab_ctx_menu`), opened at the click.
+/// Rows that need a file on disk (copy path, reveal, new window) are left
+/// out for an untitled buffer and the chat tab; "Open in Split" only shows
+/// for a file tab that isn't already the primary pane's.
+pub fn tab_menu_view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    let menu = state.tab_ctx_menu.as_ref()?;
+    let key = &menu.key;
+    let act = |action| Message::TabMenu(action);
+    let file_path = match key {
+        TabKey::File(path) => Some(path),
+        _ => None,
+    };
+    let on_disk = match key {
+        TabKey::File(path) | TabKey::Diff(path) => {
+            state::find_editor(state, path).is_some_and(|e| e.document.path().is_some())
+        }
+        TabKey::Search | TabKey::Chat => false,
+    };
+    let is_last = state.open_tabs.last().is_some_and(|t| &t.key() == key);
+
+    let mut rows: Vec<Element<'static, Message>> = vec![
+        menu_row("Close", "\u{2318}W", act(TabMenuAction::Close), p),
+        menu_row("Close Others", "", act(TabMenuAction::CloseOthers), p),
+    ];
+    if !is_last {
+        rows.push(menu_row("Close to the Right", "", act(TabMenuAction::CloseToRight), p));
+    }
+    rows.push(menu_row("Close Saved", "", act(TabMenuAction::CloseSaved), p));
+    if file_path.is_some() {
+        rows.push(widgets::hline(color(p.border_hairline)));
+        let pin = if state::is_tab_pinned(state, key) { "Unpin" } else { "Pin" };
+        rows.push(menu_row(pin, "", act(TabMenuAction::TogglePin), p));
+        if state.active_tab.as_ref() != Some(key) {
+            rows.push(menu_row("Open in Split", "", act(TabMenuAction::OpenInSplit), p));
+        }
+    }
+    if on_disk {
+        rows.push(widgets::hline(color(p.border_hairline)));
+        rows.push(menu_row("Copy Path", "", act(TabMenuAction::CopyPath), p));
+        rows.push(menu_row("Copy Relative Path", "", act(TabMenuAction::CopyRelativePath), p));
+        rows.push(menu_row("Reveal in Tree", "", act(TabMenuAction::RevealInTree), p));
+        rows.push(menu_row("Open in New Window", "", act(TabMenuAction::OpenInNewWindow), p));
+    }
+    let row_count = rows.len();
+
+    let menu_box = container(column(rows).spacing(2.0).padding(6.0))
+        .width(Length::Fixed(TAB_MENU_WIDTH))
+        .style(move |_theme| container::Style {
+            background: Some(color(p.surface_raised).into()),
+            border: Border {
+                color: color(p.border_hairline),
+                width: 1.5,
+                radius: 3.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+    let estimated_height = 12.0 + row_count as f32 * MENU_ROW_HEIGHT;
+    let (left, top) = clamp_menu_origin(
+        menu.x,
+        menu.y,
+        TAB_MENU_WIDTH,
+        estimated_height,
+        state.window_width,
+        state.window_height,
+    );
+    let positioned = container(menu_box).width(Length::Fill).height(Length::Fill).padding(Padding {
+        top,
+        right: 0.0,
+        bottom: 0.0,
+        left,
+    });
+
+    let backdrop = mouse_area(
+        container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::CloseTabContext)
+    .on_right_press(Message::CloseTabContext);
+
+    Some(iced::widget::stack![backdrop, positioned].into())
 }

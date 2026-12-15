@@ -633,6 +633,7 @@ pub fn view(state: &State, window: iced::window::Id) -> Element<'_, Message> {
     layers.extend(open_project_prompt::view(state, p));
     layers.extend(context_menu::view(state, p));
     layers.extend(context_menu::editor_menu_view(state, p));
+    layers.extend(context_menu::tab_menu_view(state, p));
     layers.extend(context_menu::rename_prompt_view(state, p));
     layers.extend(chat_panel::view_menu(state, p));
     layers.extend(chat_panel::actions_menu(state, p));

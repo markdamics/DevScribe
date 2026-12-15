@@ -58,6 +58,7 @@ pub fn open_or_focus_file_in_split(state: &mut State, path: PathBuf) {
         recompute_diff_for(state, &path);
     }
     state.split_tab = Some(key);
+    enforce_tab_limit(state);
     persist_session(state);
 }
 

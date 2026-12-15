@@ -79,6 +79,10 @@ pub struct Settings {
     /// of seconds between auto-saves of every dirty open file — see
     /// `State::autosave_interval_secs`'s own doc comment.
     pub autosave_interval_secs: u32,
+    /// `0` (the default) means no limit; otherwise the most tabs kept open
+    /// before the least-recently-used saved, unpinned one is closed — see
+    /// `State::tab_limit`.
+    pub tab_limit: u32,
     pub lsp_enabled: bool,
     /// See `State::rust_analyzer_low_memory`.
     pub rust_analyzer_low_memory: bool,
@@ -135,6 +139,7 @@ impl Default for Settings {
             semantic_highlighting: true,
             format_on_save: false,
             autosave_interval_secs: 0,
+            tab_limit: 0,
             lsp_enabled: true,
             rust_analyzer_low_memory: false,
             // Off by default, unlike `lsp_enabled`: inline completions need
@@ -221,6 +226,8 @@ struct SettingsFile {
     format_on_save: bool,
     #[serde(default)]
     autosave_interval_secs: u32,
+    #[serde(default)]
+    tab_limit: u32,
     #[serde(default = "default_true")]
     lsp_enabled: bool,
     #[serde(default)]
@@ -385,6 +392,7 @@ fn load_from(path: &Path) -> Option<Settings> {
         semantic_highlighting: file.semantic_highlighting,
         format_on_save: file.format_on_save,
         autosave_interval_secs: file.autosave_interval_secs,
+        tab_limit: file.tab_limit,
         lsp_enabled: file.lsp_enabled,
         rust_analyzer_low_memory: file.rust_analyzer_low_memory,
         copilot_inline_enabled: file.copilot_inline_enabled,
@@ -452,6 +460,7 @@ fn save_to(path: &Path, settings: &Settings) {
         semantic_highlighting: settings.semantic_highlighting,
         format_on_save: settings.format_on_save,
         autosave_interval_secs: settings.autosave_interval_secs,
+        tab_limit: settings.tab_limit,
         lsp_enabled: settings.lsp_enabled,
         rust_analyzer_low_memory: settings.rust_analyzer_low_memory,
         copilot_inline_enabled: settings.copilot_inline_enabled,

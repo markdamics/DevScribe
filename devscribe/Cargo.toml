@@ -50,3 +50,8 @@ zip = "2"
 flate2 = "1"
 tar = "0.4"
 opener = "0.7"
+
+[dev-dependencies]
+# Headless software renderer, so preview layout tests can measure real
+# widget trees without a GPU or window.
+iced_tiny_skia = "0.14"

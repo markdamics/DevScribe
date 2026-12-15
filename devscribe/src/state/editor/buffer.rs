@@ -62,6 +62,7 @@ impl EditorState {
             json_text_mode: true,
             markdown: None,
             markdown_tables: Vec::new(),
+            markdown_code: MarkdownCodeHighlights::new(),
             markdown_text_mode: false,
             markdown_headings: Vec::new(),
             markdown_toc_open: false,
@@ -548,11 +549,19 @@ impl EditorState {
     /// `text` (the current buffer contents), for `.md`/`.markdown` files.
     /// Mirrors `reparse_json_with`.
     fn reparse_markdown_with(&mut self, text: &str) {
-        self.markdown = (self.language == Some(syntax::Language::Markdown))
-            .then(|| iced::widget::markdown::Content::parse(text));
+        let is_markdown = self.language == Some(syntax::Language::Markdown);
+        // Raw HTML (`<img>`, `<div align=center>`, ...) rewritten into
+        // Markdown first: iced's parser drops HTML, so a README's HTML-only
+        // screenshots would otherwise never show.
+        let source = if is_markdown { markdown_html_to_md(text) } else { std::borrow::Cow::Borrowed(text) };
+        let text = source.as_ref();
+        self.markdown = is_markdown.then(|| iced::widget::markdown::Content::parse(text));
         self.markdown_headings =
             self.markdown.as_ref().map(markdown_headings).unwrap_or_default();
         self.markdown_tables = if self.markdown.is_some() { markdown_tables(text) } else { Vec::new() };
+        let previous = std::mem::take(&mut self.markdown_code);
+        self.markdown_code =
+            self.markdown.as_ref().map(|content| markdown_code_highlights(content, previous)).unwrap_or_default();
     }
 
     /// `refind_with`, materializing the buffer itself. For the two callers

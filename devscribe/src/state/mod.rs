@@ -103,6 +103,62 @@ impl OpenTab {
     }
 }
 
+/// A tab being dragged to a new position — see `State::tab_drag`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabDrag {
+    pub key: TabKey,
+    /// The tab the dragged one was last moved onto. After a move, a tab of
+    /// a different width can end up under the cursor; ignoring repeat
+    /// enters of that same tab stops it from swapping straight back. Cleared
+    /// when the cursor comes back over the dragged tab itself.
+    pub last_target: Option<TabKey>,
+    /// Whether the drag has moved the tab at least once — only then is the
+    /// tab drawn as "being dragged".
+    pub moved: bool,
+}
+
+/// The tab bar's right-click menu — see `State::tab_ctx_menu`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabContextMenu {
+    pub key: TabKey,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// One row of the tab context menu; it acts on `TabContextMenu::key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabMenuAction {
+    Close,
+    CloseOthers,
+    CloseToRight,
+    CloseSaved,
+    CopyPath,
+    CopyRelativePath,
+    RevealInTree,
+    TogglePin,
+    OpenInSplit,
+    OpenInNewWindow,
+}
+
+/// The tab strip's scroll state as last measured (`ui::tab_bar::measure`)
+/// or scrolled: drives the edge fades that show more tabs are off-screen.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TabBarViewport {
+    pub offset: f32,
+    pub width: f32,
+    pub content_width: f32,
+}
+
+impl TabBarViewport {
+    pub fn hidden_left(&self) -> bool {
+        self.offset > 0.5
+    }
+
+    pub fn hidden_right(&self) -> bool {
+        self.offset + self.width < self.content_width - 0.5
+    }
+}
+
 /// See `State::tab_closing_ghosts`.
 #[derive(Debug, Clone)]
 pub struct ClosingTabGhost {
@@ -680,6 +736,11 @@ pub struct State {
     /// in `subscription()` on this being nonzero). Independent of
     /// `save_on_focus_loss`: either, both, or neither can be on.
     pub autosave_interval_secs: u32,
+    /// The most tabs kept open at once — `0` (the default) means no limit.
+    /// Opening one past it closes the least-recently-activated tab that is
+    /// saved, unpinned and not on screen (see `enforce_tab_limit`); when no
+    /// tab qualifies, the bar is simply allowed to grow past the limit.
+    pub tab_limit: u32,
     pub editor_font_size: f32,
     /// Multiplies every chrome text size (sidebar, tabs, status bar, title
     /// bar, palette, settings, toasts). Independent of `editor_font_size` —
@@ -785,6 +846,19 @@ pub struct State {
     /// shape as `EditorState::hover_pending`. `None` whenever the mouse
     /// isn't currently resting on a tab.
     pub tab_hover: Option<(TabKey, Instant)>,
+    /// Non-`None` from a left press on a tab until the button is released
+    /// anywhere: entering another tab meanwhile moves the pressed one there
+    /// (`move_tab`). See `TabDrag`.
+    pub tab_drag: Option<TabDrag>,
+    /// The tab the mouse is over, for hover styling (the close button only
+    /// shows on hover or on the active tab). Unlike `tab_hover`, which the
+    /// preview popup owns and a click clears, this lasts until the mouse
+    /// actually leaves the tab.
+    pub tab_under_cursor: Option<TabKey>,
+    /// Non-`None` while a tab's right-click menu is open.
+    pub tab_ctx_menu: Option<TabContextMenu>,
+    /// See `TabBarViewport`.
+    pub tab_bar_viewport: TabBarViewport,
     /// Non-`None` while the Ctrl+Tab quick switcher overlay (roadmap item 2)
     /// is showing.
     pub tab_switcher: Option<TabSwitcherState>,
@@ -1014,6 +1088,7 @@ impl Default for State {
             semantic_highlighting: settings.semantic_highlighting,
             format_on_save: settings.format_on_save,
             autosave_interval_secs: settings.autosave_interval_secs,
+            tab_limit: settings.tab_limit,
             density: settings.density,
             problem_lens_enabled: settings.problem_lens_enabled,
             diff_ignore_whitespace: false,
@@ -1044,6 +1119,10 @@ impl Default for State {
             tab_closing_ghosts: Vec::new(),
             next_untitled_id: 0,
             tab_hover: None,
+            tab_drag: None,
+            tab_under_cursor: None,
+            tab_ctx_menu: None,
+            tab_bar_viewport: TabBarViewport::default(),
             tab_switcher: None,
             breadcrumb_hover: None,
             main_window_id: None,
@@ -1080,6 +1159,7 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
         _ => None,
     };
     let chat_was_visible = chat_thread_visible(state);
+    let tab_layout_before = tab_bar_layout_signature(state);
     let mut task = update_impl(state, message);
     touch_active_lsp(state);
     close_stale_peek(state);
@@ -1106,6 +1186,13 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     if let Some((id, path, stashed)) = solo {
         exit_solo_view(state, id, path, stashed);
     }
+    // Anything that can move tabs around or resize the strip re-measures it
+    // (for the edge fades); a change of active tab also scrolls it into view.
+    let tab_layout_after = tab_bar_layout_signature(state);
+    if tab_layout_after != tab_layout_before {
+        let reveal = tab_layout_after.0 != tab_layout_before.0;
+        task = iced::Task::batch([task, crate::ui::tab_bar::measure(reveal)]);
+    }
     if state.active_tab.is_none() && state.split_tab.is_some() {
         state.active_tab = state.split_tab.take();
     } else if state.split_tab.is_some() && state.split_tab == state.active_tab {
@@ -1116,6 +1203,98 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
         state.split_tab = None;
     }
     task
+}
+
+/// What the tab strip's scroll extent depends on — compared before and
+/// after each `update` to decide whether to re-measure it. The active tab
+/// comes first: `update` reveals it when (only) that part changes.
+type TabBarLayoutSignature = (Option<TabKey>, Vec<TabKey>, bool, u32, u32, bool, u32, bool, bool);
+
+fn tab_bar_layout_signature(state: &State) -> TabBarLayoutSignature {
+    (
+        state.active_tab.clone(),
+        state.open_tabs.iter().map(OpenTab::key).collect(),
+        state.chat_tab_open,
+        state.window_width.to_bits(),
+        state.sidebar_width.to_bits(),
+        state.sidebar_collapsed,
+        state.chat_panel_width.to_bits(),
+        state.tab_opening.is_empty(),
+        state.tab_closing_ghosts.is_empty(),
+    )
+}
+
+/// Carries out a tab context-menu row on the tab the menu was opened for.
+fn run_tab_menu_action(state: &mut State, action: TabMenuAction) -> iced::Task<Message> {
+    let Some(menu) = state.tab_ctx_menu.take() else {
+        return iced::Task::none();
+    };
+    let key = menu.key;
+    // The file behind the tab, when it has a real one on disk (not an
+    // untitled buffer, not the chat tab).
+    let disk_path = match &key {
+        TabKey::File(path) | TabKey::Diff(path) => {
+            find_editor(state, path).filter(|e| e.document.path().is_some()).map(|_| path.clone())
+        }
+        TabKey::Search | TabKey::Chat => None,
+    };
+    match action {
+        TabMenuAction::Close => {
+            if key == TabKey::Chat {
+                return iced::Task::done(Message::ChatCloseTab);
+            }
+            close_tab_unless_pinned(state, &key);
+        }
+        TabMenuAction::CloseOthers => {
+            let task = switch_to_tab(state, &key);
+            close_other_tabs(state);
+            return task;
+        }
+        TabMenuAction::CloseToRight => {
+            if key == TabKey::Chat {
+                // Chat always sits first, so everything is to its right.
+                let all: Vec<TabKey> =
+                    state.open_tabs.iter().map(OpenTab::key).filter(|k| !is_tab_pinned(state, k)).collect();
+                for k in all {
+                    close_tab(state, &k);
+                }
+            } else {
+                close_tabs_to_right(state, &key);
+            }
+        }
+        TabMenuAction::CloseSaved => close_saved_tabs(state),
+        TabMenuAction::CopyPath => {
+            if let Some(path) = disk_path {
+                return iced::Task::done(Message::CopyPath(path));
+            }
+        }
+        TabMenuAction::CopyRelativePath => {
+            if let Some(path) = disk_path {
+                let rel = path.strip_prefix(&state.root).unwrap_or(&path).display().to_string();
+                push_flash(state, format!("RELATIVE PATH COPIED // {rel}"));
+                return iced::clipboard::write(rel);
+            }
+        }
+        TabMenuAction::RevealInTree => {
+            if let Some(path) = disk_path {
+                let task = switch_to_tab(state, &TabKey::File(path));
+                reveal_active_in_tree(state);
+                return task;
+            }
+        }
+        TabMenuAction::TogglePin => return iced::Task::done(Message::ToggleTabPinned(key)),
+        TabMenuAction::OpenInSplit => {
+            if let TabKey::File(path) = key {
+                open_or_focus_file_in_split(state, path);
+            }
+        }
+        TabMenuAction::OpenInNewWindow => {
+            if let Some(path) = disk_path {
+                return iced::Task::done(Message::OpenInNewWindow(path));
+            }
+        }
+    }
+    iced::Task::none()
 }
 
 /// Starts every queued `HighlightJob` on its own background thread; each
@@ -1175,13 +1354,6 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::ClearThemePreview => {
             state.theme_preview = None;
         }
-        Message::SelectOpenTab(key) => {
-            if state.open_tabs.iter().any(|t| t.key() == key) {
-                state.active_tab = Some(key.clone());
-                touch_tab_mru(state, &key);
-                persist_session(state);
-            }
-        }
         Message::CloseTab(key) => close_tab_unless_pinned(state, &key),
         Message::CloseActiveTab => {
             if let Some(key) = state.active_tab.clone() {
@@ -1197,9 +1369,68 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::TabHoverStart(key) => {
+            state.tab_under_cursor = Some(key.clone());
+            // Mid-drag, entering a tab means "put the dragged tab here" —
+            // and no hover preview pops up while dragging.
+            if let Some(drag) = state.tab_drag.as_mut() {
+                if drag.key == key {
+                    drag.last_target = None;
+                } else if drag.last_target.as_ref() != Some(&key) {
+                    drag.last_target = Some(key.clone());
+                    drag.moved = true;
+                    let from = drag.key.clone();
+                    move_tab(state, &from, &key);
+                }
+                return iced::Task::none();
+            }
             state.tab_hover = Some((key, Instant::now()));
         }
+        Message::TabPressed(key) => {
+            state.tab_hover = None;
+            state.tab_ctx_menu = None;
+            if state.open_tabs.iter().any(|t| t.key() == key) {
+                state.active_tab = Some(key.clone());
+                touch_tab_mru(state, &key);
+                persist_session(state);
+                state.tab_drag = Some(TabDrag { key, last_target: None, moved: false });
+            }
+        }
+        Message::TabDragEnded => state.tab_drag = None,
+        Message::TabBarWheel(dx) => {
+            return iced::widget::operation::scroll_by(
+                crate::ui::tab_bar::scroll_id(),
+                iced::widget::operation::AbsoluteOffset { x: dx, y: 0.0 },
+            );
+        }
+        Message::TabBarScrolled(viewport) => state.tab_bar_viewport = viewport,
+        Message::TabBarMeasured(mut viewport, reveal) => {
+            if let Some(offset) = reveal {
+                viewport.offset = offset;
+                state.tab_bar_viewport = viewport;
+                return iced::widget::operation::scroll_to(
+                    crate::ui::tab_bar::scroll_id(),
+                    iced::widget::operation::AbsoluteOffset { x: Some(offset), y: None },
+                );
+            }
+            state.tab_bar_viewport = viewport;
+        }
+        Message::OpenTabContext(key) => {
+            state.ctx_menu = None;
+            state.editor_ctx_menu = None;
+            state.overflow_open = false;
+            state.tab_hover = None;
+            state.tab_ctx_menu = Some(TabContextMenu { key, x: state.mouse_pos.x, y: state.mouse_pos.y });
+        }
+        Message::CloseTabContext => state.tab_ctx_menu = None,
+        Message::TabMenu(action) => return run_tab_menu_action(state, action),
+        Message::NewUntitledTab => {
+            begin_untitled_buffer(state);
+            persist_session(state);
+        }
         Message::TabHoverEnd(key) => {
+            if state.tab_under_cursor.as_ref() == Some(&key) {
+                state.tab_under_cursor = None;
+            }
             if state.tab_hover.as_ref().is_some_and(|(k, _)| *k == key) {
                 state.tab_hover = None;
             }
@@ -2712,6 +2943,11 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.autosave_interval_secs = secs;
             persist_settings(state);
         }
+        Message::SetTabLimit(limit) => {
+            state.tab_limit = limit;
+            enforce_tab_limit(state);
+            persist_settings(state);
+        }
         Message::AutosaveTick => save_all_dirty_files(state),
         Message::ToggleLspEnabled => {
             state.lsp_enabled = !state.lsp_enabled;
@@ -3279,6 +3515,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 state.editor_ctx_menu = None;
             } else if state.ctx_menu.is_some() {
                 state.ctx_menu = None;
+            } else if state.tab_ctx_menu.is_some() {
+                state.tab_ctx_menu = None;
             } else if state.pending_project_open.is_some() {
                 state.pending_project_open = None;
             } else if state.overflow_open {

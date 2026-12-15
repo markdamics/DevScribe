@@ -429,6 +429,12 @@ pub struct EditorState {
     /// pane's width with wrapping cells instead of iced's horizontally
     /// scrolling default.
     pub markdown_tables: Vec<MarkdownTable>,
+    /// Every fenced code block in `markdown` whose language the editor's
+    /// own tree-sitter highlighter knows, already split into colored lines
+    /// — see `markdown_code_highlights`. The preview paints these with the
+    /// active theme's `syntax_*` colors instead of iced's fixed dark
+    /// Base16 Ocean scheme.
+    pub markdown_code: MarkdownCodeHighlights,
     pub markdown_text_mode: bool,
     pub markdown_headings: Vec<MarkdownHeading>,
     pub markdown_toc_open: bool,

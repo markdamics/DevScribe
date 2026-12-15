@@ -30,6 +30,9 @@ pub struct MarkdownHeading {
 /// CommonMark rarely (blockquotes aside) nests one inside those anyway.
 fn markdown_item_weight(item: &iced::widget::markdown::Item) -> f32 {
     use iced::widget::markdown::{Bullet, Item};
+    if layout_marker(item).is_some() {
+        return 0.0;
+    }
     match item {
         Item::Heading(_, _) => 2.0,
         Item::Paragraph(_) => 1.5,
@@ -98,6 +101,388 @@ pub fn markdown_tables(text: &str) -> Vec<MarkdownTable> {
         }
     }
     tables
+}
+
+/// Rewrites the raw HTML GitHub READMEs lean on into plain Markdown, which
+/// is all iced's parser renders (it drops HTML events entirely): `<img>`
+/// becomes `![alt](src)`, `<a href>` a link, `<b>`/`<i>`/`<code>` their
+/// Markdown marks, `<br>` a line break, headings `#`s, and layout-only
+/// wrappers (`<div align=center>`, `<p>`, `<table>`/`<td>`, `<sub>`, ...)
+/// are dropped, their contents kept. Returns `text` untouched (borrowed)
+/// when there's no HTML at all.
+///
+/// Layout the Markdown can't express — `align="center"` regions and HTML
+/// table rows/cells (the README "two columns side by side" idiom) — is kept
+/// as `LayoutMarker` paragraphs (see `layout_marker`), which the preview
+/// turns back into centered blocks and side-by-side cells.
+pub fn markdown_html_to_md(text: &str) -> std::borrow::Cow<'_, str> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    // Byte ranges of HTML to rewrite, each flagged block-level or inline.
+    let mut chunks: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut block_start = None;
+    for (event, range) in Parser::new_ext(text, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::HtmlBlock) => block_start = Some(range.start),
+            Event::End(TagEnd::HtmlBlock) => {
+                if let Some(start) = block_start.take() {
+                    chunks.push((start..range.end, true));
+                }
+            }
+            Event::InlineHtml(_) => chunks.push((range, false)),
+            _ => {}
+        }
+    }
+    if chunks.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut html = HtmlState::default();
+    let mut pos = 0;
+    for (range, block) in chunks {
+        if range.start < pos {
+            continue;
+        }
+        out.push_str(&text[pos..range.start]);
+        let next_is_newline = text[range.end..].starts_with('\n');
+        let converted = html_chunk_to_md(&text[range.clone()], block, next_is_newline, &mut html);
+        if block {
+            // Unindent, so nested HTML's indentation doesn't turn into
+            // indented code blocks once the tags are gone.
+            out.push_str("\n\n");
+            for line in converted.lines() {
+                out.push_str(line.trim_start());
+                out.push('\n');
+            }
+            out.push('\n');
+        } else {
+            out.push_str(&converted);
+        }
+        pos = range.end;
+    }
+    out.push_str(&text[pos..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// The value of `name="..."` (or `'...'`, or unquoted) in a tag's attribute
+/// source, if present.
+fn html_attr(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let mut search = 0;
+    while let Some(found) = lower[search..].find(name) {
+        let at = search + found;
+        search = at + name.len();
+        let boundary_before = at == 0 || !lower.as_bytes()[at - 1].is_ascii_alphanumeric() && lower.as_bytes()[at - 1] != b'-';
+        let rest = attrs[search..].trim_start();
+        if !boundary_before || !rest.starts_with('=') {
+            continue;
+        }
+        let value = rest[1..].trim_start();
+        return Some(match value.chars().next() {
+            Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or("").to_owned(),
+            _ => value.split(|c: char| c.is_whitespace() || c == '>').next().unwrap_or("").to_owned(),
+        });
+    }
+    None
+}
+
+/// `markdown_html_to_md`'s per-chunk worker: rewrites every tag in `html`, keeping
+/// the text between tags as-is. `state` carries open tags across chunks (an
+/// inline `<a href>` and its `</a>`, or a `<div align=center>` and its
+/// `</div>`, arrive as separate events).
+fn html_chunk_to_md(html: &str, block: bool, next_is_newline: bool, state: &mut HtmlState) -> String {
+    let hrefs = &mut state.hrefs;
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let tail = &rest[lt..];
+        if let Some(comment) = tail.strip_prefix("<!--") {
+            rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+            continue;
+        }
+        let Some(gt) = tail.find('>') else {
+            out.push_str(tail);
+            rest = "";
+            break;
+        };
+        let inner = &tail[1..gt];
+        rest = &tail[gt + 1..];
+        let closing = inner.starts_with('/');
+        let inner = inner.trim_start_matches('/').trim_end_matches('/');
+        let name_end = inner.find(|c: char| c.is_whitespace()).unwrap_or(inner.len());
+        let (name, attrs) = (inner[..name_end].to_ascii_lowercase(), &inner[name_end..]);
+        let block_break = if block { "\n\n" } else { " " };
+        match (name.as_str(), closing) {
+            ("img", _) => {
+                if let Some(src) = html_attr(attrs, "src") {
+                    let alt = html_attr(attrs, "alt").unwrap_or_default().replace(['[', ']'], "");
+                    out.push_str(&format!("![{alt}](<{src}>)"));
+                }
+            }
+            ("a", false) => {
+                let href = html_attr(attrs, "href");
+                if href.is_some() {
+                    out.push('[');
+                }
+                hrefs.push(href);
+            }
+            ("a", true) => {
+                if let Some(Some(href)) = hrefs.pop() {
+                    out.push_str(&format!("](<{href}>)"));
+                }
+            }
+            ("b" | "strong", _) => out.push_str("**"),
+            ("i" | "em", _) => out.push('*'),
+            ("code" | "kbd", _) => out.push('`'),
+            ("s" | "del" | "strike", _) => out.push_str("~~"),
+            ("br", _) => {
+                if block {
+                    out.push_str("\n\n");
+                } else if rest.is_empty() && next_is_newline {
+                    out.push('\\');
+                } else {
+                    out.push_str("\\\n");
+                }
+            }
+            ("hr", _) => out.push_str(if block { "\n\n---\n\n" } else { " " }),
+            (h, false) if block && h.len() == 2 && h.starts_with('h') && h.as_bytes()[1].is_ascii_digit() => {
+                let level = usize::from(h.as_bytes()[1] - b'0').clamp(1, 6);
+                out.push_str("\n\n");
+                out.push_str(&"#".repeat(level));
+                out.push(' ');
+            }
+            ("li", false) if block => out.push_str("\n- "),
+            ("p" | "div" | "center" | "table" | "tr" | "td" | "th", false) if block => {
+                let align = html_attr(attrs, "align").unwrap_or_default().to_ascii_lowercase();
+                let centered = name == "center" || align == "center";
+                let (open, close) = match name.as_str() {
+                    "table" => (Some("table".to_owned()), Some("/table")),
+                    "tr" => (Some("tr".to_owned()), Some("/tr")),
+                    "td" | "th" => {
+                        let colspan = html_attr(attrs, "colspan").and_then(|c| c.parse::<u16>().ok()).unwrap_or(1).max(1);
+                        (Some(format!("td:{}:{colspan}", if centered { "center" } else { "left" })), Some("/td"))
+                    }
+                    _ if centered => (Some("center".to_owned()), Some("/center")),
+                    _ => (None, None),
+                };
+                out.push_str("\n\n");
+                if let Some(open) = open {
+                    out.push_str(&layout_marker_text(&open));
+                }
+                state.open.push((name.clone(), close));
+            }
+            ("p" | "div" | "center" | "table" | "tr" | "td" | "th", true) if block => {
+                out.push_str("\n\n");
+                // Close back to the matching open tag, also closing anything
+                // left unclosed inside it (sloppy HTML is common in READMEs).
+                if let Some(at) = state.open.iter().rposition(|(open, _)| *open == name) {
+                    for (_, close) in state.open.drain(at..).rev() {
+                        if let Some(close) = close {
+                            out.push_str(&layout_marker_text(close));
+                        }
+                    }
+                }
+            }
+            (
+                "p" | "div" | "table" | "thead" | "tbody" | "tr" | "td" | "th" | "center" | "details" | "summary"
+                | "ul" | "ol" | "li" | "blockquote" | "section" | "article" | "figure" | "figcaption" | "h1" | "h2"
+                | "h3" | "h4" | "h5" | "h6",
+                _,
+            ) => out.push_str(block_break),
+            // `<sub>`, `<sup>`, `<span>`, `<picture>`, unknown tags: drop the
+            // tag, keep what's inside.
+            _ => {}
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Tags left open across `html_chunk_to_md` calls.
+#[derive(Default)]
+struct HtmlState {
+    /// Open `<a>`s — `Some(href)` when the opening tag emitted a `[`.
+    hrefs: Vec<Option<String>>,
+    /// Open layout tags (`div`/`p`/`center`/`table`/`tr`/`td`/`th`), each
+    /// with the closing `LayoutMarker` text its end tag must emit, if any.
+    open: Vec<(String, Option<&'static str>)>,
+}
+
+/// Starts a `LayoutMarker` paragraph's text — a Private Use Area code
+/// point no real document starts a paragraph with.
+const LAYOUT_MARKER_PREFIX: char = '\u{E000}';
+
+fn layout_marker_text(marker: &str) -> String {
+    format!("{LAYOUT_MARKER_PREFIX}{marker}\n\n")
+}
+
+/// Layout from raw HTML that Markdown has no syntax for, carried through
+/// iced's parser as single-line marker paragraphs (`markdown_html_to_md`)
+/// and rebuilt by the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMarker {
+    /// `<div align="center">`, `<p align="center">`, `<center>`.
+    CenterStart,
+    CenterEnd,
+    TableStart,
+    TableEnd,
+    RowStart,
+    RowEnd,
+    /// `<td>`/`<th>`: whether it's `align="center"`, and its `colspan`.
+    CellStart { center: bool, colspan: u16 },
+    CellEnd,
+}
+
+/// The `LayoutMarker` `item` stands for, if it's one of
+/// `markdown_html_to_md`'s marker paragraphs.
+pub fn layout_marker(item: &iced::widget::markdown::Item) -> Option<LayoutMarker> {
+    // Styling doesn't matter, only the spans' text.
+    layout_marker_with(item, iced::widget::markdown::Style::from(iced::Theme::Light))
+}
+
+/// `layout_marker`, reading the paragraph's spans with `style` — pass the
+/// style the preview renders with, so this hits `Text::spans`' cache
+/// instead of restyling every paragraph twice per frame.
+pub fn layout_marker_with(item: &iced::widget::markdown::Item, style: iced::widget::markdown::Style) -> Option<LayoutMarker> {
+    let iced::widget::markdown::Item::Paragraph(text) = item else { return None };
+    let spans = text.spans(style);
+    let first = spans.first()?;
+    if !first.text.starts_with(LAYOUT_MARKER_PREFIX) {
+        return None;
+    }
+    let raw: String = spans.iter().map(|s| s.text.as_ref()).collect();
+    let marker = raw.trim().trim_start_matches(LAYOUT_MARKER_PREFIX);
+    Some(match marker {
+        "center" => LayoutMarker::CenterStart,
+        "/center" => LayoutMarker::CenterEnd,
+        "table" => LayoutMarker::TableStart,
+        "/table" => LayoutMarker::TableEnd,
+        "tr" => LayoutMarker::RowStart,
+        "/tr" => LayoutMarker::RowEnd,
+        "/td" => LayoutMarker::CellEnd,
+        cell => {
+            let mut parts = cell.strip_prefix("td:")?.split(':');
+            let center = parts.next()? == "center";
+            let colspan = parts.next().and_then(|c| c.parse().ok()).unwrap_or(1);
+            LayoutMarker::CellStart { center, colspan }
+        }
+    })
+}
+
+/// One highlighted line of a preview code block: `(text, kind)` runs.
+pub type MarkdownCodeLine = Vec<(String, syntax::HighlightKind)>;
+
+/// Highlighted code blocks keyed by `(fence info string, code)` — the two
+/// things the preview's `Viewer::code_block` is handed, so it can look its
+/// block up without depending on visit order.
+pub type MarkdownCodeHighlights = std::collections::HashMap<(Option<String>, String), Vec<MarkdownCodeLine>>;
+
+/// Maps a fence's info string (` ```rust `, ` ```py title="x" `, ...) to
+/// one of the editor's own tree-sitter languages, by its first word —
+/// either a language name or a file extension. `None` for anything the
+/// editor can't highlight (`bash`, `go`, ...).
+pub fn code_fence_language(info: &str) -> Option<syntax::Language> {
+    use syntax::Language as L;
+    let token = info.split(|c: char| c.is_whitespace() || c == ',' || c == '{').next()?.to_ascii_lowercase();
+    match token.as_str() {
+        "rust" => Some(L::Rust),
+        "python" | "python3" => Some(L::Python),
+        "javascript" | "jsx" | "node" => Some(L::JavaScript),
+        "typescript" => Some(L::TypeScript),
+        "c++" | "objc" => Some(L::Cpp),
+        "kotlin" => Some(L::Kotlin),
+        "markdown" => Some(L::Markdown),
+        "jsonc" | "json5" => Some(L::Json),
+        "html" | "svg" => Some(L::Xml),
+        other => L::from_extension(other),
+    }
+}
+
+/// Splits `code` into lines of `(text, kind)` runs from `spans` (byte
+/// ranges, sorted, non-overlapping); gaps between spans count as
+/// `HighlightKind::Default`. A trailing newline doesn't add an empty line.
+pub fn split_highlighted_lines(code: &str, spans: &[Span]) -> Vec<MarkdownCodeLine> {
+    fn push(lines: &mut Vec<MarkdownCodeLine>, text: &str, kind: syntax::HighlightKind) {
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                lines.push(Vec::new());
+            }
+            let part = part.strip_suffix('\r').unwrap_or(part);
+            if !part.is_empty() {
+                lines.last_mut().expect("never empty").push((part.to_owned(), kind));
+            }
+        }
+    }
+
+    let mut lines: Vec<MarkdownCodeLine> = vec![Vec::new()];
+    let mut pos = 0;
+    for span in spans {
+        let (start, end) = (span.start.max(pos).min(code.len()), span.end.min(code.len()));
+        if start >= end || !code.is_char_boundary(start) || !code.is_char_boundary(end) {
+            continue;
+        }
+        if start > pos {
+            push(&mut lines, &code[pos..start], syntax::HighlightKind::Default);
+        }
+        push(&mut lines, &code[start..end], span.kind);
+        pos = end;
+    }
+    if pos < code.len() {
+        push(&mut lines, &code[pos..], syntax::HighlightKind::Default);
+    }
+    if code.ends_with('\n') && lines.len() > 1 {
+        lines.pop();
+    }
+    lines
+}
+
+/// Highlights every fenced code block in `content` (including ones nested
+/// in lists and quotes) whose language `code_fence_language` recognizes, reusing
+/// any entry from `previous` whose source hasn't changed — a keystroke in
+/// prose shouldn't re-highlight every code block in the document.
+pub fn markdown_code_highlights(
+    content: &iced::widget::markdown::Content,
+    mut previous: MarkdownCodeHighlights,
+) -> MarkdownCodeHighlights {
+    use iced::widget::markdown::{Bullet, Item};
+
+    fn walk(
+        items: &[Item],
+        highlighter: &mut Option<syntax::Highlighter>,
+        previous: &mut MarkdownCodeHighlights,
+        out: &mut MarkdownCodeHighlights,
+    ) {
+        for item in items {
+            match item {
+                Item::CodeBlock { language, code, .. } => {
+                    let Some(lang) = language.as_deref().and_then(code_fence_language) else { continue };
+                    let key = (language.clone(), code.clone());
+                    if out.contains_key(&key) {
+                        continue;
+                    }
+                    let lines = previous.remove(&key).unwrap_or_else(|| {
+                        let spans = highlighter.get_or_insert_with(syntax::Highlighter::new).highlight(lang, code);
+                        split_highlighted_lines(code, &spans)
+                    });
+                    out.insert(key, lines);
+                }
+                Item::List { bullets, .. } => {
+                    for bullet in bullets {
+                        let (Bullet::Point { items } | Bullet::Task { items, .. }) = bullet;
+                        walk(items, highlighter, previous, out);
+                    }
+                }
+                Item::Quote(items) => walk(items, highlighter, previous, out),
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = MarkdownCodeHighlights::new();
+    walk(content.items(), &mut None, &mut previous, &mut out);
+    out
 }
 
 /// Extracts `content`'s headings for the table-of-contents panel and
@@ -268,4 +653,107 @@ pub fn resolve_local_markdown_path(base_dir: &Path, path_part: &str) -> Option<P
         return None;
     }
     base_dir.join(path_part).canonicalize().ok().filter(|resolved| resolved.is_file())
+}
+
+/// A static shields.io badge (`https://img.shields.io/badge/<label>-<message>-<color>`),
+/// decoded from its URL so the preview can draw it natively — the URL
+/// already spells out everything the SVG would show, so no network fetch
+/// is needed. Dynamic shields endpoints (`/github/...`, `/crates/v/...`)
+/// aren't static and don't decode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShieldsBadge {
+    pub label: Option<String>,
+    pub message: String,
+    pub color: (u8, u8, u8),
+    /// `style=flat-square`/`for-the-badge` are square; the default `flat`
+    /// (and `plastic`) have 3px rounded corners.
+    pub rounded: bool,
+}
+
+pub fn shields_badge(url: &str) -> Option<ShieldsBadge> {
+    let rest = url
+        .strip_prefix("https://img.shields.io/badge/")
+        .or_else(|| url.strip_prefix("http://img.shields.io/badge/"))?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path = path.split('#').next().unwrap_or(path);
+    let path = path.strip_suffix(".svg").unwrap_or(path);
+
+    // Split on single dashes; `--` is a literal dash.
+    let mut parts = vec![String::new()];
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '-' {
+            if chars.peek() == Some(&'-') {
+                chars.next();
+                parts.last_mut().expect("never empty").push('-');
+            } else {
+                parts.push(String::new());
+            }
+        } else {
+            parts.last_mut().expect("never empty").push(c);
+        }
+    }
+    // `__` is a literal underscore and `_` a space; percent-escapes decode last
+    // so an encoded `%5F` stays an underscore.
+    let decode = |s: &str| percent_decode(&s.replace("__", "\u{0}").replace('_', " ").replace('\u{0}', "_"));
+    let (label, message, color) = match parts.as_slice() {
+        [message, color] => (None, decode(message), color.as_str()),
+        [label, message, color] => (Some(decode(label)).filter(|l| !l.is_empty()), decode(message), color.as_str()),
+        _ => return None,
+    };
+    let style = query.split('&').find_map(|kv| kv.strip_prefix("style=")).unwrap_or("flat");
+    Some(ShieldsBadge {
+        label,
+        message,
+        color: shields_color(color),
+        rounded: !matches!(style, "flat-square" | "for-the-badge"),
+    })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = s.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// shields.io's named colors (and their semantic aliases), or a 3/6-digit
+/// hex value; anything else gets shields' own fallback gray.
+fn shields_color(name: &str) -> (u8, u8, u8) {
+    let hex = |h: u32| ((h >> 16) as u8, (h >> 8) as u8, h as u8);
+    match name.to_ascii_lowercase().as_str() {
+        "brightgreen" | "success" => hex(0x44CC11),
+        "green" => hex(0x97CA00),
+        "yellowgreen" => hex(0xA4A61D),
+        "yellow" => hex(0xDFB317),
+        "orange" | "important" => hex(0xFE7D37),
+        "red" | "critical" => hex(0xE05D44),
+        "blue" | "informational" => hex(0x007EC6),
+        "blueviolet" => hex(0x8A2BE2),
+        "grey" | "gray" => hex(0x555555),
+        "lightgrey" | "lightgray" | "inactive" => hex(0x9F9F9F),
+        other => {
+            let digits = other.trim_start_matches('#');
+            match digits.len() {
+                6 => u32::from_str_radix(digits, 16).ok().map(hex),
+                3 => u32::from_str_radix(digits, 16).ok().map(|v| {
+                    let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
+                    hex((r * 17) << 16 | (g * 17) << 8 | b * 17)
+                }),
+                _ => None,
+            }
+            .unwrap_or(hex(0x9F9F9F))
+        }
+    }
 }

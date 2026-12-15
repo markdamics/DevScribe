@@ -119,6 +119,28 @@ fn tab_size_row(state: &State, p: Palette) -> Element<'static, Message> {
     )
 }
 
+/// Presets `tab_limit_row`'s stepper cycles through — `0` is "Off" (no
+/// limit), the default.
+const TAB_LIMIT_PRESETS: [u32; 6] = [0, 5, 8, 12, 20, 30];
+
+/// The open-tab limit (`State::tab_limit`): past it, opening a tab closes
+/// the least-recently-used saved, unpinned one.
+fn tab_limit_row(state: &State, p: Palette) -> Element<'static, Message> {
+    let limit = state.tab_limit;
+    let idx = TAB_LIMIT_PRESETS.iter().position(|&l| l == limit).unwrap_or(0);
+    let dec = TAB_LIMIT_PRESETS[idx.saturating_sub(1)];
+    let inc = TAB_LIMIT_PRESETS[(idx + 1).min(TAB_LIMIT_PRESETS.len() - 1)];
+    let label = if limit == 0 { "Off".to_string() } else { limit.to_string() };
+    stepper_row(
+        label,
+        Message::SetTabLimit(dec),
+        Message::SetTabLimit(inc),
+        idx > 0,
+        idx + 1 < TAB_LIMIT_PRESETS.len(),
+        p,
+    )
+}
+
 fn ui_scale_row(state: &State, p: Palette) -> Element<'static, Message> {
     let scale = state.ui_font_scale;
     stepper_row(
@@ -813,6 +835,7 @@ fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
         .spacing(8.0),
         column![section_label("FONT SIZE", p), font_size_row(state, p)].spacing(8.0),
         column![section_label("TAB SIZE", p), tab_size_row(state, p)].spacing(8.0),
+        column![section_label("MAX OPEN TABS", p), tab_limit_row(state, p)].spacing(8.0),
         column![section_label("MARKDOWN PREVIEW ZOOM", p), markdown_zoom_row(state, p)].spacing(8.0),
         column![
             section_label("GUTTER", p),

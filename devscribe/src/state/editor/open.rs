@@ -241,6 +241,7 @@ pub fn open_or_focus_file(state: &mut State, path: PathBuf) {
         send_did_open_for(state, &path);
         send_copilot_did_open_for(state, &path);
         recompute_diff_for(state, &path);
+        enforce_tab_limit(state);
         persist_session(state);
     }
 }

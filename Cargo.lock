@@ -1078,13 +1078,14 @@ dependencies = [
 
 [[package]]
 name = "devscribe"
-version = "1.2.11"
+version = "1.2.18"
 dependencies = [
  "devscribe-core",
  "dirs 6.0.0",
  "flate2",
  "iced",
  "iced_runtime",
+ "iced_tiny_skia",
  "opener",
  "pulldown-cmark",
  "rfd",
@@ -1098,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "devscribe-core"
-version = "1.2.11"
+version = "1.2.18"
 dependencies = [
  "async-lsp",
  "async-process",
