@@ -25,6 +25,7 @@ pub(super) fn persist_settings(state: &State) {
         ui_font_scale: state.ui_font_scale,
         editor_font_size: state.editor_font_size,
         markdown_preview_zoom: state.markdown_preview_zoom,
+        notes_layout: state.md_layout,
         git_status_in_tree: state.git_status_in_tree,
         show_hidden_files: state.show_hidden_files,
         problem_lens_enabled: state.problem_lens_enabled,

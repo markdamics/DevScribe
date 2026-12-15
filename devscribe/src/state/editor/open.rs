@@ -220,6 +220,11 @@ pub fn open_file_paths(state: &State) -> Vec<PathBuf> {
 /// — this is what makes opening a second file additive instead of a
 /// replace.
 pub fn open_or_focus_file(state: &mut State, path: PathBuf) {
+    // The Notes window keeps Markdown tabs only.
+    if state.app_mode == AppMode::Markdown && !is_markdown_path(&path) {
+        open_non_markdown_externally(state, &path);
+        return;
+    }
     let key = TabKey::File(path.clone());
     if state.open_tabs.iter().any(|t| t.key() == key) {
         state.active_tab = Some(key.clone());

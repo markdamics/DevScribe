@@ -91,6 +91,7 @@ fn sample_settings() -> Settings {
         ui_font_scale: 1.2,
         editor_font_size: 16.0,
         markdown_preview_zoom: 1.3,
+        notes_layout: crate::state::MdLayout::Split,
         git_status_in_tree: true,
         show_hidden_files: true,
         problem_lens_enabled: false,

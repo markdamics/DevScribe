@@ -32,6 +32,7 @@ mod chat;
 mod editor;
 mod leader;
 mod lsp_pool;
+mod notes;
 mod sidebar;
 mod message;
 mod palette;
@@ -41,6 +42,7 @@ pub use chat::*;
 pub use editor::*;
 pub use leader::*;
 pub use lsp_pool::*;
+pub use notes::*;
 pub use sidebar::*;
 pub use message::*;
 pub use palette::*;
@@ -751,6 +753,13 @@ pub struct State {
     /// (the plain-text `code_area` the preview replaces) and `ui_font_scale`
     /// (chrome only, never the previewed document).
     pub markdown_preview_zoom: f32,
+    /// Whether this process is the full code editor or the standalone
+    /// Markdown Notes window — fixed at startup (`main::boot`), never
+    /// switched at runtime. See `state::notes`.
+    pub app_mode: AppMode,
+    /// Edit/Split/Preview for the Notes window's content area. Persisted
+    /// (`Settings::notes_layout`); unused in `AppMode::Code`.
+    pub md_layout: MdLayout,
     /// Spaces inserted per `Tab`/removed per `Shift+Tab` — see
     /// `EditorState::indent`/`dedent`.
     pub tab_size: u8,
@@ -1096,6 +1105,8 @@ impl Default for State {
             editor_font_size: settings.editor_font_size,
             ui_font_scale: settings.ui_font_scale,
             markdown_preview_zoom: settings.markdown_preview_zoom,
+            app_mode: AppMode::Code,
+            md_layout: settings.notes_layout,
             tab_size: settings.tab_size,
             show_line_numbers: settings.show_line_numbers,
             word_wrap: settings.word_wrap,
@@ -1322,7 +1333,44 @@ fn chat_thread_visible(state: &State) -> bool {
 }
 
 fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
+    let message = match route(state, message) {
+        Ok(message) => message,
+        Err(task) => return task,
+    };
     match message {
+        Message::MdOpenResult(paths) => {
+            open_notes(state, paths);
+            persist_session(state);
+        }
+        Message::MdOpenPaths(paths) => return receive_handoff(state, paths),
+        Message::MdNew => new_note(state),
+        // Ctrl+O in the code editor: the welcome screen's advertised
+        // "⌘O Open folder", or "open file" once a project is open.
+        Message::MdOpen if state.app_mode == AppMode::Code => {
+            let next = if state.welcome_open { Message::OpenFolderDialog } else { Message::OpenFileDialog };
+            return update_impl(state, next);
+        }
+        Message::MdOpen => {
+            let dir = notes_dialog_dir(state);
+            return iced::Task::perform(pick_markdown_files(dir), Message::MdOpenResult);
+        }
+        Message::MdSaveAs => {
+            flush_pending_edits(state);
+            let Some(path) = active_file_path(state) else { return iced::Task::none() };
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let dir = notes_dialog_dir(state).unwrap_or_default();
+            return iced::Task::perform(save_file_dialog(dir, name), move |chosen| Message::SaveAsResult(path, chosen));
+        }
+        Message::SetMdLayout(layout) => set_md_layout(state, layout),
+        Message::OpenInNotes(path) => {
+            state.tab_ctx_menu = None;
+            state.palette_open = false;
+            spawn_notes_window(state, path);
+        }
+        Message::OpenFolderInEditor(path) => {
+            state.tab_ctx_menu = None;
+            spawn_project_window(state, path);
+        }
         Message::SetThemeMode(mode) => set_theme_mode(state, mode),
         Message::SetAccent(accent) => set_accent(state, accent),
         Message::SetCustomAccent(r, g, b) => {
@@ -3029,6 +3077,13 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::WindowClosed(id) => {
             state.solo_windows.remove(&id);
             if state.main_window_id == Some(id) {
+                if state.app_mode == AppMode::Markdown {
+                    // Notes are prose people expect to survive a closed
+                    // window: write every dirty note that has a file.
+                    save_all_dirty_files(state);
+                    persist_session(state);
+                    crate::md_instance::cleanup();
+                }
                 return iced::exit();
             }
         }

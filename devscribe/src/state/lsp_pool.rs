@@ -326,7 +326,7 @@ pub(super) fn handle_lsp_lifecycle(state: &mut State, key: &LspKey, event: LspEv
 /// if `touch_active_lsp` hasn't created its entry yet (the very first frame),
 /// and a slow tick to expire idle ones.
 pub(super) fn lsp_subscriptions(state: &State) -> Vec<iced::Subscription<Message>> {
-    if state.welcome_open || !state.lsp_enabled {
+    if state.welcome_open || !state.lsp_enabled || state.app_mode == AppMode::Markdown {
         return Vec::new();
     }
     let mut keys: Vec<(LspKey, u64)> =

@@ -11,6 +11,7 @@ mod fs_tree;
 mod fuzzy;
 mod keymap;
 mod logging;
+mod md_instance;
 mod recent_projects;
 mod server_install;
 mod session;
@@ -21,12 +22,12 @@ mod text_scale;
 mod ui;
 mod widgets;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use iced::font::Weight;
 use iced::window;
 use iced::{Element, Task};
-use state::{Message, State};
+use state::{AppMode, LaunchMode, Message, State};
 
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icons/devscribe-icon-64.rgba");
 const ICON_SIZE: u32 = 64;
@@ -46,21 +47,48 @@ const ICON_SIZE: u32 = 64;
 /// `devscribe.desktop` (dock icon, grouping). On Wayland this sets the
 /// `app_id`, on X11 the `WM_CLASS` — iced leaves both empty by default, which
 /// makes docks show a generic "unknown" icon.
+///
+/// The Markdown Notes window gets its own `devscribe-notes` id (matching
+/// `devscribe-notes.desktop`), so docks and Hyprland rules tell it apart
+/// from the code editor.
 pub fn platform_specific() -> window::settings::PlatformSpecific {
+    platform_specific_for(APP_MODE.get().copied().unwrap_or_default())
+}
+
+pub fn platform_specific_for(mode: AppMode) -> window::settings::PlatformSpecific {
+    #[cfg(not(target_os = "linux"))]
+    let _ = mode;
     #[allow(clippy::needless_update)]
     window::settings::PlatformSpecific {
         #[cfg(target_os = "linux")]
-        application_id: "devscribe".to_string(),
+        application_id: match mode {
+            AppMode::Code => "devscribe",
+            AppMode::Markdown => "devscribe-notes",
+        }
+        .to_string(),
         ..Default::default()
     }
 }
 
-fn boot(project_path: Option<PathBuf>) -> (State, Task<Message>) {
+/// This process's mode, for `platform_specific` (called from places with no
+/// `State` at hand, like `open_in_new_window`).
+static APP_MODE: std::sync::OnceLock<AppMode> = std::sync::OnceLock::new();
+
+fn boot(launch: LaunchMode) -> (State, Task<Message>) {
     let mut state = State::default();
+    let project_path = match launch {
+        LaunchMode::Code(path) => path,
+        LaunchMode::Markdown(files) => {
+            state::enter_markdown_mode(&mut state, files);
+            None
+        }
+    };
     let (id, opened) = window::open(window::Settings {
         icon: Some(window_icon()),
-        maximized: true,
-        size: (1280.0, 800.0).into(),
+        // The Notes window is a document window, not an IDE: a comfortable
+        // reading size rather than maximized.
+        maximized: state.app_mode == AppMode::Code,
+        size: if state.app_mode == AppMode::Code { (1280.0, 800.0) } else { (1100.0, 820.0) }.into(),
         platform_specific: platform_specific(),
         ..window::Settings::default()
     });
@@ -70,7 +98,9 @@ fn boot(project_path: Option<PathBuf>) -> (State, Task<Message>) {
     // the project loads in the background: the window opens on the welcome
     // screen with a loading overlay instead of blank until the walk is done.
     let reopen = state.startup_reopen.take();
-    if let Some(path) = project_path.or(reopen) {
+    if state.app_mode == AppMode::Code
+        && let Some(path) = project_path.or(reopen)
+    {
         tasks.push(state::start_loading_project(&mut state, path, false));
     }
     (state, Task::batch(tasks))
@@ -81,6 +111,16 @@ fn view(state: &State, window: window::Id) -> Element<'_, Message> {
 }
 
 fn title(state: &State, window: window::Id) -> String {
+    if state.app_mode == AppMode::Markdown {
+        let active = state::active_file_path(state).and_then(|p| state::find_editor(state, &p).map(|e| (p, e.document.is_dirty())));
+        return match active {
+            Some((path, dirty)) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                format!("{}{name} \u{2014} DevScribe Notes", if dirty { "\u{25cf} " } else { "" })
+            }
+            None => "DevScribe Notes".into(),
+        };
+    }
     match state.solo_windows.get(&window) {
         Some(solo) => solo.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "DevScribe".into()),
         None => "DevScribe".into(),
@@ -109,12 +149,20 @@ pub fn main() -> iced::Result {
 
     logging::init();
 
-    // A single positional argument, `devscribe <path>` — the only way this
-    // binary is ever invoked with one (see `--claude-permission-hook`
-    // above, handled and returned from already): `spawn_project_window`
-    // relaunching itself for "Open in New Window." Not a general CLI, just
-    // enough for `boot` to bypass its own auto-reopened project.
-    let project_path = args.get(1).map(PathBuf::from).filter(|p| p.is_dir());
+    // `devscribe <folder>` opens a project (also how `spawn_project_window`
+    // relaunches itself for "Open in New Window"); `devscribe notes.md` or
+    // `devscribe --markdown [files]` opens the Markdown Notes window. See
+    // `state::parse_launch_args`.
+    let launch = state::parse_launch_args(&args[1..]);
+
+    // Markdown Notes is single-instance: if a Notes window is already
+    // running, hand it these files and exit before creating any window.
+    if let LaunchMode::Markdown(files) = &launch {
+        if md_instance::try_hand_off(&md_instance::socket_path(), files) {
+            return Ok(());
+        }
+        let _ = APP_MODE.set(AppMode::Markdown);
+    }
 
     // `daemon` rather than `application`: `Message::OpenInNewWindow` needs a
     // second, independently-titled OS window (see `ui::solo_window`), and
@@ -123,7 +171,7 @@ pub fn main() -> iced::Result {
     // opens the main window itself, and `Message::WindowClosed` calls
     // `iced::exit()` when it goes away, since a `Daemon` otherwise keeps
     // running once every window has closed.
-    let mut app = iced::daemon(move || boot(project_path.clone()), state::update, view)
+    let mut app = iced::daemon(move || boot(launch.clone()), state::update, view)
         .title(title)
         .default_font(fonts::sans(Weight::Normal))
         // Off by default in iced; on for the smoother glyph/vector edges

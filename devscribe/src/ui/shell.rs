@@ -521,7 +521,7 @@ fn split_pane_view(state: &State, p: Palette) -> Option<Element<'_, Message>> {
 /// itself always fills whatever's left) via the same window-wide
 /// cursor-tracking subscription pattern (`Message::SplitResizeStarted`,
 /// then `state::split_resize_events` while `state.split_resizing`).
-fn split_resize_handle(p: Palette) -> Element<'static, Message> {
+pub(crate) fn split_resize_handle(p: Palette) -> Element<'static, Message> {
     mouse_area(
         container(Space::new().width(Length::Fixed(4.0)).height(Length::Fill))
             .width(Length::Fixed(4.0))
@@ -568,6 +568,10 @@ pub fn view(state: &State, window: iced::window::Id) -> Element<'_, Message> {
     // confirmed in `main.rs`, so this doesn't lose window-move/close
     // controls), matching the mockup's own full-window
     // `position:fixed;inset:0` welcome overlay.
+    if state.app_mode == state::AppMode::Markdown {
+        return crate::ui::markdown_shell::view(state, p);
+    }
+
     if state.welcome_open {
         return welcome::view(state, p);
     }

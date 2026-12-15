@@ -95,7 +95,10 @@ fn global_keys(event: keyboard::Event) -> Message {
                 return Message::TogglePalette;
             }
             if c.eq_ignore_ascii_case("s") {
-                return Message::EditorSave;
+                return if modifiers.shift() { Message::MdSaveAs } else { Message::EditorSave };
+            }
+            if c.eq_ignore_ascii_case("o") {
+                return Message::MdOpen;
             }
             if c.eq_ignore_ascii_case("f") {
                 return if modifiers.shift() {
@@ -261,7 +264,7 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     subs.extend(lsp_subscriptions(state));
     // No inline-completion worker with no project open, or while the
     // settings toggle is off — see `copilot_completion_worker`.
-    if !state.welcome_open && state.copilot_inline_enabled {
+    if !state.welcome_open && state.app_mode == AppMode::Code && state.copilot_inline_enabled {
         let key = (state.root.clone(), state.copilot_completion_restart_token);
         subs.push(iced::Subscription::run_with(key, copilot_completion_worker).map(Message::CopilotCompletion));
     }
@@ -274,7 +277,7 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     }
     // No file watcher with no project open — keyed on `root` so switching
     // projects tears down and respawns it on the new one (see `file_watcher`).
-    if !state.welcome_open {
+    if !state.welcome_open && state.app_mode == AppMode::Code {
         subs.push(iced::Subscription::run_with(state.root.clone(), file_watcher).map(Message::FilesChanged));
     }
     // No chat worker with no project open, and none while the panel is
@@ -282,7 +285,12 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     // and respawned (see `chat_worker`'s own doc comment for exactly when)
     // whenever this becomes true again, the project changes, the target
     // session changes, or `chat_restart_token` is bumped.
-    if !state.welcome_open && chat_is_active(state) {
+    // The Notes window's single-instance socket: later `devscribe --markdown`
+    // launches hand their files to this one (`md_instance`).
+    if state.app_mode == AppMode::Markdown {
+        subs.push(iced::Subscription::run_with(crate::md_instance::socket_path(), crate::md_instance::listen).map(Message::MdOpenPaths));
+    }
+    if !state.welcome_open && state.app_mode == AppMode::Code && chat_is_active(state) {
         let key = (
             state.root.clone(),
             state.chat_session_id.clone(),

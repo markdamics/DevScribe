@@ -40,6 +40,11 @@ pub enum PaletteAction {
     /// a deliberately different thing (Phase 5's "New file" writes straight
     /// to disk; this doesn't, until Save As gives it a real location).
     NewUntitledFile,
+    /// Opens the active Markdown file in the standalone Notes window
+    /// (`Message::OpenInNotes`). Code editor only.
+    OpenInNotes(PathBuf),
+    /// Markdown Notes: switch the Edit/Split/Preview layout.
+    SetMdLayout(MdLayout),
     /// The palette's `:N` syntax — see `filtered_palette_entries`. `N` is
     /// 1-based, matching the gutter's own line numbers.
     GoToLine(usize),
@@ -161,6 +166,8 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
         PaletteAction::OpenSettings => state.settings_open = true,
         PaletteAction::SaveFile => return save_current_file(state),
         PaletteAction::NewUntitledFile => begin_untitled_buffer(state),
+        PaletteAction::OpenInNotes(path) => spawn_notes_window(state, Some(path)),
+        PaletteAction::SetMdLayout(layout) => set_md_layout(state, layout),
         PaletteAction::GoToLine(line) => return goto_line(state, line),
         PaletteAction::ToggleBookmarkAtCursor => {
             if let Some(path) = active_file_path(state)
@@ -429,9 +436,22 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
         });
     }
     entries.push(PaletteEntry {
-        label: "New untitled file".to_string(),
+        label: if state.app_mode == AppMode::Markdown { "New note" } else { "New untitled file" }.to_string(),
         action: PaletteAction::NewUntitledFile,
     });
+    if state.app_mode == AppMode::Markdown {
+        for layout in MdLayout::ALL {
+            entries.push(PaletteEntry {
+                label: format!("Notes: {} layout", layout.label()),
+                action: PaletteAction::SetMdLayout(layout),
+            });
+        }
+    } else if let Some(path) = active_file_path(state).filter(|p| is_markdown_path(p) && p.is_absolute()) {
+        entries.push(PaletteEntry {
+            label: "Open in Markdown Notes".to_string(),
+            action: PaletteAction::OpenInNotes(path),
+        });
+    }
 
     entries
 }

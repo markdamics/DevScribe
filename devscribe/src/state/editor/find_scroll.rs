@@ -364,6 +364,8 @@ pub fn active_file_path(state: &State) -> Option<PathBuf> {
 pub fn pane_file_path(state: &State, pane: Pane) -> Option<PathBuf> {
     match pane {
         Pane::Primary => active_file_path(state),
+        // The Notes window's side-by-side preview shows the active tab.
+        Pane::Split if state.app_mode == AppMode::Markdown => active_file_path(state),
         Pane::Split => match state.split_tab.as_ref()? {
             TabKey::File(path) => Some(path.clone()),
             _ => None,

@@ -63,6 +63,9 @@ pub struct Settings {
     /// the preview replaces) and `ui_font_scale` (chrome only, never the
     /// previewed document itself).
     pub markdown_preview_zoom: f32,
+    /// Which of Edit/Split/Preview the Markdown Notes window shows — see
+    /// `state::MdLayout`.
+    pub notes_layout: crate::state::MdLayout,
     pub git_status_in_tree: bool,
     pub show_hidden_files: bool,
     pub problem_lens_enabled: bool,
@@ -130,6 +133,7 @@ impl Default for Settings {
             ui_font_scale: crate::state::UI_FONT_SCALE_DEFAULT,
             editor_font_size: crate::state::EDITOR_FONT_SIZE_DEFAULT,
             markdown_preview_zoom: crate::state::MARKDOWN_PREVIEW_ZOOM_DEFAULT,
+            notes_layout: crate::state::MdLayout::Preview,
             git_status_in_tree: true,
             show_hidden_files: false,
             problem_lens_enabled: true,
@@ -208,6 +212,8 @@ struct SettingsFile {
     editor_font_size: f32,
     #[serde(default = "default_markdown_preview_zoom")]
     markdown_preview_zoom: f32,
+    #[serde(default)]
+    notes_layout: String,
     #[serde(default = "default_true")]
     git_status_in_tree: bool,
     #[serde(default)]
@@ -383,6 +389,7 @@ fn load_from(path: &Path) -> Option<Settings> {
         ui_font_scale: file.ui_font_scale,
         editor_font_size: file.editor_font_size,
         markdown_preview_zoom: file.markdown_preview_zoom,
+        notes_layout: crate::state::MdLayout::from_key(&file.notes_layout).unwrap_or(defaults.notes_layout),
         git_status_in_tree: file.git_status_in_tree,
         show_hidden_files: file.show_hidden_files,
         problem_lens_enabled: file.problem_lens_enabled,
@@ -451,6 +458,7 @@ fn save_to(path: &Path, settings: &Settings) {
         ui_font_scale: settings.ui_font_scale,
         editor_font_size: settings.editor_font_size,
         markdown_preview_zoom: settings.markdown_preview_zoom,
+        notes_layout: settings.notes_layout.key().to_string(),
         git_status_in_tree: settings.git_status_in_tree,
         show_hidden_files: settings.show_hidden_files,
         problem_lens_enabled: settings.problem_lens_enabled,

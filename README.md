@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.2.19-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.3.0-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -103,6 +103,18 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 </td>
 </tr>
 </table>
+
+### Markdown Notes
+
+A separate, distraction-free window just for Markdown: no project, sidebar, git or chat.
+
+- Opens when you open a `.md` file (`devscribe notes.md`, or a double-click once installed), or with `devscribe --markdown`
+- One window collects every Markdown file you open as a tab, and non-Markdown files go to your default app
+- **Preview** (the default), **Edit**, or **Split** with a live preview next to the editor (`Ctrl+E` cycles, `Ctrl+\` toggles Split)
+- New, Open, Save and Save As (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`), an outline, zoom, and find
+- Status bar with cursor position, word count and reading time
+- Reopens your last notes, and saves notes that have a file when you close the window
+- Get there from the code editor with "Open in Markdown Notes" (tab menu or palette), or with "Markdown notes" on the welcome screen
 
 ### Supported languages
 

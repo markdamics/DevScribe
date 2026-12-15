@@ -755,6 +755,24 @@ pub enum Message {
     /// `open_in_new_window`); from the welcome screen, see
     /// `pending_solo_open`.
     OpenFileDialog,
+    /// Markdown Notes: the multi-file Open dialog's result (empty when
+    /// cancelled). See `state::notes`.
+    MdOpenResult(Vec<PathBuf>),
+    /// Markdown Notes: paths handed over by another `devscribe --markdown`
+    /// launch (`md_instance`); empty means "just come to the front".
+    MdOpenPaths(Vec<PathBuf>),
+    /// Markdown Notes toolbar: New / Open / Save As.
+    MdNew,
+    MdOpen,
+    MdSaveAs,
+    /// Markdown Notes: switch the content area's Edit/Split/Preview layout.
+    SetMdLayout(MdLayout),
+    /// Code editor: open this Markdown file (or, with `None`, an empty
+    /// session) in the standalone Notes window.
+    OpenInNotes(Option<PathBuf>),
+    /// Markdown Notes: open this folder as a project in the code editor
+    /// (a new DevScribe process, `spawn_project_window`).
+    OpenFolderInEditor(PathBuf),
     /// The async file-picker dialog finished. `None` means the user
     /// cancelled it.
     FileDialogResult(Option<PathBuf>),

@@ -428,13 +428,17 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
     let is_primary = |key: &TabKey| state.active_tab.as_ref() == Some(key);
 
     let search_active = state.active_tab.as_ref() == Some(&TabKey::Search);
-    let mut tab_elements: Vec<Element<'static, Message>> = vec![search_icon_tab(search_active, p, density)];
+    // The Markdown Notes window has no project search or chat: its strip is
+    // Markdown file tabs only.
+    let notes = state.app_mode == state::AppMode::Markdown;
+    let mut tab_elements: Vec<Element<'static, Message>> =
+        if notes { Vec::new() } else { vec![search_icon_tab(search_active, p, density)] };
     // Chat, when opened in tab view, is pinned immediately after the search
     // icon rather than appended after every file tab — keeping it visible
     // near the fixed search entry point instead of drifting off past
     // however many file tabs happen to be scrolled open. Never pinnable
     // (see `State::pinned_tabs`) and never dragged.
-    if state.chat_tab_open {
+    if state.chat_tab_open && !notes {
         let key = TabKey::Chat;
         let spec = TabSpec {
             select: Message::ChatOpenTab,

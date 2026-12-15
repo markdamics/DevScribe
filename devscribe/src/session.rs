@@ -125,6 +125,15 @@ fn save_to(path: &Path, session: &Session) {
     }
 }
 
+/// Deletes `root`'s stored session — tests that persist one (Notes mode
+/// uses a throwaway per-test root) clean up after themselves with this.
+#[cfg(test)]
+pub fn forget(root: &Path) {
+    if let Some(path) = store_path(root) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/session.rs"]
 mod tests;

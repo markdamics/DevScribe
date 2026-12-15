@@ -594,6 +594,9 @@ pub fn handle_markdown_link(state: &mut State, pane: Pane, url: &str) -> iced::T
 
     match pane {
         Pane::Primary => open_or_focus_file(state, resolved.clone()),
+        // The Notes window has a single tab strip; its side-by-side
+        // preview is `Pane::Split` only for scrolling.
+        Pane::Split if state.app_mode == AppMode::Markdown => open_or_focus_file(state, resolved.clone()),
         Pane::Split => open_or_focus_file_in_split(state, resolved.clone()),
         // Retargets the same solo window to the linked file rather than
         // opening a new tab/window — a solo window is one pane, same as

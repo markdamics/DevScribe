@@ -69,7 +69,7 @@ jobs:
           else
             cp "target/${{ matrix.target }}/release/devscribe" "dist/$name/"
             if [[ "${{ matrix.target }}" == *linux* ]]; then
-              cp packaging/linux/devscribe.desktop packaging/linux/install.sh "dist/$name/"
+              cp packaging/linux/devscribe.desktop packaging/linux/devscribe-notes.desktop packaging/linux/install.sh "dist/$name/"
               cp devscribe/assets/icons/devscribe-icon-256.png "dist/$name/devscribe.png"
               chmod +x "dist/$name/install.sh"
             fi

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=DevScribe Notes
+GenericName=Markdown Editor
+Comment=View and edit Markdown files
+Exec=devscribe --markdown %F
+Icon=devscribe
+Terminal=false
+Categories=Office;TextEditor;Utility;
+MimeType=text/markdown;text/x-markdown;
+StartupWMClass=devscribe-notes
+Keywords=markdown;notes;md;preview;

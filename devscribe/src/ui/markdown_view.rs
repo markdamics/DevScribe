@@ -1020,6 +1020,13 @@ impl<'a> markdown::Viewer<'a, PreviewMsg> for PreviewViewer<'a> {
 /// given, even though every span it builds is already an owned `String`
 /// underneath.
 pub fn view(editor: &EditorState, pane: Pane, zoom: f32, p: Palette) -> Element<'_, Message> {
+    view_with(editor, pane, zoom, true, p)
+}
+
+/// `view`, optionally without its own PREVIEW/zoom/Outline/Copy/Edit header
+/// row — the Markdown Notes window (`markdown_shell`) has those in its own
+/// toolbar instead. The outline panel still follows `markdown_toc_open`.
+pub fn view_with(editor: &EditorState, pane: Pane, zoom: f32, header: bool, p: Palette) -> Element<'_, Message> {
     let Some(content) = editor.markdown.as_ref() else {
         return widgets::placeholder(format!("{} isn't a Markdown file", editor.path.display()), p);
     };
@@ -1074,7 +1081,8 @@ pub fn view(editor: &EditorState, pane: Pane, zoom: f32, p: Palette) -> Element<
         preview.into()
     };
 
-    container(column![badge, body])
+    let page: Element<'_, Message> = if header { column![badge, body].into() } else { body };
+    container(page)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_theme| container::Style {

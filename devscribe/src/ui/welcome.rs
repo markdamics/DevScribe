@@ -226,6 +226,7 @@ fn right_pane(state: &State, p: Palette) -> Element<'static, Message> {
         action_button("+", "Open folder", Message::OpenFolderDialog, p),
         action_button("\u{2726}", "New project", Message::NewProjectDialog, p),
         action_button("\u{25a3}", "Open file", Message::OpenFileDialog, p),
+        action_button("\u{270e}", "Markdown notes", Message::OpenInNotes(None), p),
     ]
     .spacing(12.0);
 

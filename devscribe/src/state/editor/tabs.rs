@@ -192,7 +192,8 @@ pub fn open_or_focus_diff(state: &mut State, path: PathBuf) {
 /// inapplicable to a buffer with no disk identity yet.
 pub fn begin_untitled_buffer(state: &mut State) {
     state.next_untitled_id += 1;
-    let name = format!("Untitled-{}", state.next_untitled_id);
+    let extension = if state.app_mode == AppMode::Markdown { ".md" } else { "" };
+    let name = format!("Untitled-{}{extension}", state.next_untitled_id);
     let path = PathBuf::from(name);
     let key = TabKey::File(path.clone());
     state.open_tabs.push(OpenTab::File(Box::new(EditorState::new(Document::empty(), path))));

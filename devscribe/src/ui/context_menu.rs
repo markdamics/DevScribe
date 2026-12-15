@@ -408,16 +408,25 @@ pub fn tab_menu_view(state: &State, p: Palette) -> Option<Element<'static, Messa
         rows.push(widgets::hline(color(p.border_hairline)));
         let pin = if state::is_tab_pinned(state, key) { "Unpin" } else { "Pin" };
         rows.push(menu_row(pin, "", act(TabMenuAction::TogglePin), p));
-        if state.active_tab.as_ref() != Some(key) {
+        if state.active_tab.as_ref() != Some(key) && state.app_mode == state::AppMode::Code {
             rows.push(menu_row("Open in Split", "", act(TabMenuAction::OpenInSplit), p));
         }
     }
-    if on_disk {
+    if on_disk && state.app_mode == state::AppMode::Markdown {
+        rows.push(widgets::hline(color(p.border_hairline)));
+        rows.push(menu_row("Copy Path", "", act(TabMenuAction::CopyPath), p));
+        if let Some(dir) = file_path.and_then(|f| f.parent()) {
+            rows.push(menu_row("Open Folder in DevScribe", "", Message::OpenFolderInEditor(dir.to_path_buf()), p));
+        }
+    } else if on_disk {
         rows.push(widgets::hline(color(p.border_hairline)));
         rows.push(menu_row("Copy Path", "", act(TabMenuAction::CopyPath), p));
         rows.push(menu_row("Copy Relative Path", "", act(TabMenuAction::CopyRelativePath), p));
         rows.push(menu_row("Reveal in Tree", "", act(TabMenuAction::RevealInTree), p));
         rows.push(menu_row("Open in New Window", "", act(TabMenuAction::OpenInNewWindow), p));
+        if file_path.is_some_and(|f| state::is_markdown_path(f)) {
+            rows.push(menu_row("Open in Markdown Notes", "", Message::OpenInNotes(file_path.cloned()), p));
+        }
     }
     let row_count = rows.len();
 

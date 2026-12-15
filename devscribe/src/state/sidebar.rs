@@ -311,6 +311,10 @@ pub fn draft_input_id() -> iced::widget::Id {
 /// keyed by absolute path, so existing collapse state for untouched
 /// directories survives a re-walk unchanged.
 pub fn refresh_tree(state: &mut State) {
+    // No project tree in the Notes window (`state.root` is only a session key there).
+    if state.app_mode == AppMode::Markdown {
+        return;
+    }
     state.tree = fs_tree::walk(&state.root, state.show_hidden_files);
 }
 

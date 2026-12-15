@@ -10,6 +10,7 @@ pub mod flash;
 pub mod hover_popup;
 pub mod json_view;
 pub mod logo_mark;
+pub mod markdown_shell;
 pub mod markdown_view;
 pub mod modifier_icon;
 pub mod open_project_prompt;

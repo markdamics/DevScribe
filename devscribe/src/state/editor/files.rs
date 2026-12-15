@@ -166,7 +166,11 @@ fn indents_with_tabs(document: &Document) -> bool {
 /// welcome-screen work's folder picker.
 pub fn save_file_as(state: &State, old_path: PathBuf) -> iced::Task<Message> {
     let name = old_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let dir = state.root.clone();
+    let dir = if state.app_mode == AppMode::Markdown {
+        notes_dialog_dir(state).unwrap_or_default()
+    } else {
+        state.root.clone()
+    };
     iced::Task::perform(save_file_dialog(dir, name), move |chosen| Message::SaveAsResult(old_path, chosen))
 }
 
