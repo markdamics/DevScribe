@@ -170,6 +170,13 @@ fn palette_contrast_meets_wcag_thresholds_in_every_mode_and_accent() {
             assert_contrast(p.accent_on, p.accent_solid, AA_TEXT, &format!("{tag} accent_on/accent_solid"));
             assert_contrast(p.accent_solid, p.bg_base, UI_COMPONENT, &format!("{tag} accent_solid/bg_base"));
 
+            // The title-bar fold mark: both chevrons must read on the
+            // mode's background, whatever the accent.
+            assert_contrast(p.logo_left, p.bg_base, UI_COMPONENT, &format!("{tag} logo_left/bg_base"));
+            assert_contrast(p.logo_right, p.bg_base, UI_COMPONENT, &format!("{tag} logo_right/bg_base"));
+            assert_contrast(p.logo_left, p.bg_canvas, UI_COMPONENT, &format!("{tag} logo_left/bg_canvas"));
+            assert_contrast(p.logo_right, p.bg_canvas, UI_COMPONENT, &format!("{tag} logo_right/bg_canvas"));
+
             assert_contrast(p.status_success, p.bg_base, UI_COMPONENT, &format!("{tag} status_success/bg_base"));
             assert_contrast(p.status_warning, p.bg_base, UI_COMPONENT, &format!("{tag} status_warning/bg_base"));
             assert_contrast(p.status_danger, p.bg_base, UI_COMPONENT, &format!("{tag} status_danger/bg_base"));

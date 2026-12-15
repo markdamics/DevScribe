@@ -1,6 +1,6 @@
 //! The DevScribe "fold mark": two outward-facing chevrons (`devscribe-mark-2a-fold.svg`),
-//! one per theme accent token (`--accent`, `--accent-2`) so the whole mark visibly
-//! shifts with every theme, not just half of it. Drawn on a canvas rather than
+//! colored from the palette's `logo_left`/`logo_right` tokens so both halves shift
+//! with the theme, accent and dark/light mode (and the wallpaper scheme). Drawn on a canvas rather than
 //! loaded as an SVG asset so it recolors live, the same way every other piece of
 //! chrome in the shell does.
 use iced::widget::canvas::{self, Frame, Geometry, LineCap, Path, Stroke, Style};

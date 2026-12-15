@@ -25,8 +25,8 @@ fn pipe_sep(p: Palette) -> Element<'static, Message> {
 
 pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
     let logo = canvas(LogoMark {
-        left: color(p.accent_solid),
-        right: color(p.seal_solid),
+        left: color(p.logo_left),
+        right: color(p.logo_right),
     })
     .width(Length::Fixed(22.0))
     .height(Length::Fixed(22.0));

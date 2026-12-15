@@ -111,6 +111,8 @@ fn chrome_and_editor_surface_follow_the_material_roles() {
 
     assert_eq!(p.accent_solid, r.primary);
     assert_eq!(p.accent_on, r.on_primary);
+    assert_eq!(p.logo_left, r.primary);
+    assert_eq!(p.logo_right, r.tertiary);
     assert_eq!(p.text_strong, r.on_surface);
     assert_eq!(p.text_muted, r.on_surface_variant);
     assert_eq!(p.editor_bg, r.surface);

@@ -204,6 +204,11 @@ pub fn apply_wallpaper(mut p: Palette, r: &MaterialRoles, mode: ThemeMode) -> Pa
     p.accent_solid_hover = r.primary.lerp(r.on_surface, 0.2);
     p.accent_on = r.on_primary;
 
+    // Material's own mode-tuned roles (tone ~80 on dark, ~40 on light), so
+    // both chevrons sit legibly on either background.
+    p.logo_left = r.primary;
+    p.logo_right = r.tertiary;
+
     p.status_danger = r.error;
     p.status_info = r.primary;
     p.todo_colors[0] = r.error;

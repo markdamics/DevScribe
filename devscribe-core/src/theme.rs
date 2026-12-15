@@ -386,6 +386,14 @@ pub struct Palette {
     pub accent_on: Rgba,
     pub seal_solid: Rgba,
 
+    /// The title-bar / welcome "fold mark" chevrons (`<` and `>`). Their own
+    /// tokens rather than `accent_solid`/`seal_solid` so each mode can pick
+    /// the shade that reads on its background: the lighter accent step and
+    /// brighter seal on dark, the deeper ones on light. A wallpaper scheme
+    /// maps them to Material `primary`/`tertiary`.
+    pub logo_left: Rgba,
+    pub logo_right: Rgba,
+
     pub status_success: Rgba,
     pub status_warning: Rgba,
     pub status_danger: Rgba,
@@ -534,6 +542,9 @@ const fn palette_from_ramp(mode: ThemeMode, r: Ramp) -> Palette {
             accent_on: Rgba::hex(0x070A0F),
             seal_solid: Rgba::hex(0xCF5533),
 
+            logo_left: Rgba::hex(r.a400),
+            logo_right: Rgba::hex(0xE4714D),
+
             status_success: Rgba::hex(0x6E9E7F),
             status_warning: Rgba::hex(0xC4963F),
             status_danger: Rgba::hex(0xE4714D),
@@ -619,6 +630,9 @@ const fn palette_from_ramp(mode: ThemeMode, r: Ramp) -> Palette {
             accent_quiet: Rgba::hex_a(r.a600, 0.10),
             accent_on: Rgba::hex(0xFFFFFF),
             seal_solid: Rgba::hex(0xCF5533),
+
+            logo_left: Rgba::hex(r.a600),
+            logo_right: Rgba::hex(0xA84124),
 
             status_success: Rgba::hex(0x4E7D5F),
             status_warning: Rgba::hex(0x9C7326),

@@ -39,7 +39,7 @@ fn left_rail(p: Palette) -> Element<'static, Message> {
     // welcome screen is the app's actual front door, so it gets the real
     // logo like the title bar does, just a size up to match this screen's
     // larger wordmark.
-    let mark = canvas(LogoMark { left: color(p.accent_solid), right: color(p.seal_solid) })
+    let mark = canvas(LogoMark { left: color(p.logo_left), right: color(p.logo_right) })
         .width(Length::Fixed(22.0))
         .height(Length::Fixed(22.0));
     let logo = row![
