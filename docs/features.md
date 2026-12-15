@@ -26,6 +26,18 @@
 - Split editor panes (side-by-side file comparison)
 - Open in New Window (minimal per-file window: header + editor/preview, no sidebar/tabs/chat)
 
+## Markdown Notes (standalone window)
+- Separate "DevScribe Notes" window for Markdown only: no project, sidebar, git, chat or LSP
+- Opened by any `.md` / `.markdown` / `.mdx` file on the command line or from the desktop, or by `devscribe --markdown` / `--notes`
+- Single instance: later launches hand their files to the running window as tabs and bring it to the front; non-Markdown files go to the system default app
+- Preview (default), Edit and Split (editor + live preview) layouts, with `Ctrl+E` to cycle and `Ctrl+\` to toggle Split; the layout is remembered
+- New / Open / Save / Save As toolbar (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`)
+- Outline, preview zoom, find, copy Markdown source
+- "Code" button / tab menu entry that opens the note's folder in the code editor
+- Status bar: path, cursor position, word count, reading time, saved state
+- Restores the last open notes; saves changed notes that have a file when the window closes
+- Reached from the code editor via "Open in Markdown Notes" (tab menu, command palette) or "Markdown notes" on the welcome screen
+
 ## Language Intelligence (LSP)
 - rust-analyzer, jdtls, pyright, typescript-language-server, clangd support
 - Inline diagnostics (errors/warnings)

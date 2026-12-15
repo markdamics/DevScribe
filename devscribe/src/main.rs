@@ -146,6 +146,12 @@ pub fn main() -> iced::Result {
         }
         return Ok(());
     }
+    // Also lets the release workflow smoke-test the installed packages in
+    // headless distro containers, where no window can open.
+    if args.get(1).is_some_and(|a| a == "--version" || a == "-V") {
+        println!("devscribe {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
     logging::init();
 

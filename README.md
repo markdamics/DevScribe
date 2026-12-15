@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.3.0-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.3.3-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -17,6 +17,7 @@
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey?style=flat-square)](#getting-started)
 
 [Features](#features) ·
+[Markdown Notes](#markdown-notes) ·
 [Screenshots](#screenshots) ·
 [Install](#install) ·
 [Building from source](#building-from-source) ·
@@ -30,7 +31,7 @@
 DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/iced). The text area is drawn directly on a canvas, syntax highlighting comes from tree-sitter, and real language servers provide code intelligence over LSP. The aim is to stay small and fast while still covering daily work: completion, diagnostics, git, project search and an AI assistant inside the editor.
 
 <p align="center">
-  <img src="docs/main_screen_1.10.png" alt="DevScribe main editor view" width="100%">
+  <img src="docs/code_editor/main_screen_1.3.1.png" alt="DevScribe main editor view" width="100%">
 </p>
 
 ## Features
@@ -106,15 +107,37 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 
 ### Markdown Notes
 
-A separate, distraction-free window just for Markdown: no project, sidebar, git or chat.
+DevScribe also has a separate, distraction-free window just for Markdown, called **DevScribe Notes**. It has no project, sidebar, git, chat or language servers, only your notes.
 
-- Opens when you open a `.md` file (`devscribe notes.md`, or a double-click once installed), or with `devscribe --markdown`
-- One window collects every Markdown file you open as a tab, and non-Markdown files go to your default app
-- **Preview** (the default), **Edit**, or **Split** with a live preview next to the editor (`Ctrl+E` cycles, `Ctrl+\` toggles Split)
-- New, Open, Save and Save As (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`), an outline, zoom, and find
-- Status bar with cursor position, word count and reading time
-- Reopens your last notes, and saves notes that have a file when you close the window
-- Get there from the code editor with "Open in Markdown Notes" (tab menu or palette), or with "Markdown notes" on the welcome screen
+<p align="center">
+  <img src="docs/markdown_notes/notes_preview_1.3.1.png" alt="DevScribe Notes in Preview layout" width="100%">
+</p>
+
+**Opening it**
+
+- Open any `.md`, `.markdown` or `.mdx` file: `devscribe notes.md`, or double-click one once DevScribe is installed
+- `devscribe --markdown` (or `--notes`) opens the window by itself and reopens your last notes
+- From the code editor: "Open in Markdown Notes" in a Markdown tab's menu or the command palette, or "Markdown notes" on the welcome screen
+- Only one Notes window runs at a time. Every Markdown file you open after that becomes a tab in it, and the window comes to the front. Non-Markdown files open in your default app instead.
+
+**Layouts**
+
+| Layout | What you see |
+|---|---|
+| **Preview** (default) | The rendered note only |
+| **Edit** | The plain text editor |
+| **Split** | The editor with a live preview beside it, divider draggable |
+
+`Ctrl+E` cycles Preview → Edit → Split, and `Ctrl+\` toggles Split. You can also use the toolbar switch or the "Notes: … layout" palette commands. Your choice is remembered between sessions.
+
+**In the window**
+
+- New, Open, Save and Save As (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`). New notes start as `Untitled-N.md`, and Open/Save As start in the current note's folder or `~/Documents`
+- The preview has an outline (table of contents), heading-anchor and relative-file links, local images and zoom
+- Find in the note (`Ctrl+F`), plus Copy to copy the Markdown source
+- **Code** opens the note's folder as a project in the DevScribe code editor. The tab menu has the same option, along with Copy Path
+- A status bar with the file path, cursor position, word count, reading time and saved state
+- Your open notes come back next time. When you close the window, every changed note that already has a file is saved
 
 ### Supported languages
 
@@ -135,42 +158,60 @@ All of these have syntax highlighting.
 
 ## Screenshots
 
+### Code editor
+
 <table>
 <tr>
 <td width="50%" align="center">
-<img src="docs/ai_assist_1.1.0.png" alt="AI assist chat panel"><br>
+<img src="docs/code_editor/ai_assist_1.3.1.png" alt="AI assist chat panel"><br>
 <b>AI assist</b><br>
 <sub>Chat about your project, with permission modes for agent edits</sub>
 </td>
 <td width="50%" align="center">
-<img src="docs/search_1.10.png" alt="Project-wide search"><br>
+<img src="docs/code_editor/search_1.3.1.png" alt="Project-wide search"><br>
 <b>Project search</b><br>
 <sub>Matches across the whole project, grouped by file</sub>
 </td>
 </tr>
 <tr>
 <td colspan="2" align="center">
-<img src="docs/settings_1.1.0.png" alt="Settings panel" width="70%"><br>
+<img src="docs/code_editor/settings_1.3.1.png" alt="Settings panel" width="70%"><br>
 <b>Settings</b><br>
 <sub>Themes, accents, wallpaper colors, accessibility, toolchains and shortcuts</sub>
 </td>
 </tr>
 </table>
 
+### Markdown Notes
+
+<table>
+<tr>
+<td width="50%" align="center">
+<img src="docs/markdown_notes/notes_edit_1.3.1.png" alt="DevScribe Notes in Edit layout"><br>
+<b>Edit</b><br>
+<sub>The plain Markdown source, with syntax highlighting</sub>
+</td>
+<td width="50%" align="center">
+<img src="docs/markdown_notes/notes_split_1.3.1.png" alt="DevScribe Notes in Split layout"><br>
+<b>Split</b><br>
+<sub>The editor with a live preview beside it</sub>
+</td>
+</tr>
+</table>
+
 ## Install
 
-Download the archive for your platform from the [latest release](https://github.com/markdamics/DevScribe/releases/latest):
+DevScribe currently ships for Linux (x86_64). Download the file for your distro from the [latest release](https://github.com/markdamics/DevScribe/releases/latest):
 
-| Platform | File |
-| --- | --- |
-| Linux (x86_64) | `devscribe-<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS (Apple silicon) | `devscribe-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS (Intel) | `devscribe-<version>-x86_64-apple-darwin.tar.gz` |
-| Windows (x64) | `devscribe-<version>-x86_64-pc-windows-msvc.zip` |
+| Distro | File | Install |
+| --- | --- | --- |
+| Debian, Ubuntu, Mint, Pop!_OS | `devscribe_<version>-1_amd64.deb` | `sudo apt install ./devscribe_*.deb` |
+| Fedora, RHEL 10, openSUSE | `devscribe-<version>-1.x86_64.rpm` | `sudo dnf install ./devscribe-*.rpm` or `sudo zypper install ./devscribe-*.rpm` |
+| Arch, Manjaro, EndeavourOS | `devscribe-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./devscribe-*.pkg.tar.zst` |
+| Any distro | `DevScribe-<version>-x86_64.AppImage` | `chmod +x DevScribe-*.AppImage` and run it |
+| Any distro | `devscribe-<version>-x86_64-unknown-linux-gnu.tar.gz` | unpack it and run `./install.sh` |
 
-- **Linux:** unpack it and run `./install.sh`. That puts `devscribe` in `~/.local/bin` and adds it to your app menu; `./install.sh --uninstall` removes it.
-- **macOS:** unpack it and run `devscribe`. The binary isn't signed, so the first time run `xattr -d com.apple.quarantine devscribe`, or allow it under System Settings → Privacy & Security.
-- **Windows:** unzip it and run `devscribe.exe`. SmartScreen may warn because the binary isn't signed: choose "More info" → "Run anyway".
+The packages install `devscribe` to `/usr/bin` with menu entries for DevScribe and DevScribe Notes. The tarball's `install.sh` puts it in `~/.local/bin` instead, no root needed; `./install.sh --uninstall` removes it. The binary needs glibc 2.35 or newer.
 
 Each release lists SHA-256 checksums in `SHA256SUMS.txt`.
 

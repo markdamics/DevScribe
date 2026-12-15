@@ -1,0 +1,50 @@
+# nfpm config for the .deb, .rpm and Arch (.pkg.tar.zst) packages that the
+# release workflow builds. Paths are relative to the repository root and the
+# binary is expected at target/release/devscribe. Build one locally with:
+#
+#   VERSION=1.3.1 nfpm pkg --config packaging/linux/nfpm.yaml --packager deb --target dist/
+name: devscribe
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: 1
+section: editors
+priority: optional
+maintainer: Mark Damics
+description: |
+  A fast, native code editor.
+  DevScribe is a GPU-rendered code editor with tree-sitter highlighting,
+  LSP support, a Markdown notes window and AI assist.
+vendor: DevScribe
+homepage: https://github.com/markdamics/DevScribe
+license: MIT
+
+# winit dlopens these at runtime, so they never show up in the binary's
+# NEEDED list. Only xkbcommon is hard-required (keyboard input on both X11
+# and Wayland); the GPU driver stack comes from the desktop itself.
+overrides:
+  deb:
+    depends: [libxkbcommon0]
+    recommends: [libvulkan1, libegl1, libwayland-client0, libxkbcommon-x11-0]
+  rpm:
+    # Soname-based so the same .rpm works on Fedora and openSUSE, which
+    # name the package differently (libxkbcommon vs libxkbcommon0).
+    depends: ["libxkbcommon.so.0()(64bit)"]
+  archlinux:
+    depends: [libxkbcommon]
+
+contents:
+  - src: target/release/devscribe
+    dst: /usr/bin/devscribe
+    file_info: { mode: 0755 }
+  - src: packaging/linux/devscribe.desktop
+    dst: /usr/share/applications/devscribe.desktop
+  - src: packaging/linux/devscribe-notes.desktop
+    dst: /usr/share/applications/devscribe-notes.desktop
+  - src: devscribe/assets/icons/devscribe-icon-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/devscribe.png
+  - src: LICENSE
+    dst: /usr/share/licenses/devscribe/LICENSE
+  - src: README.md
+    dst: /usr/share/doc/devscribe/README.md

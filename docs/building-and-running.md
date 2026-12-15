@@ -46,6 +46,6 @@ Releases are built by [`.github/workflows/release.yml`](../.github/workflows/rel
    git push origin v1.2.11
    ```
 
-The workflow fails early if the tag and `Cargo.toml` disagree. It builds Linux x86_64, macOS (Apple silicon and Intel) and Windows x64 archives, then publishes a GitHub release with notes generated from the merged pull requests and a `SHA256SUMS.txt`. Running the workflow by hand from the Actions tab builds the archives as downloadable artifacts without publishing a release.
+The workflow fails early if the tag and `Cargo.toml` disagree. It builds one Linux x86_64 binary on Ubuntu 22.04 (glibc 2.35) and packages it as a `.tar.gz`, an AppImage, a `.deb`, an `.rpm` and an Arch `.pkg.tar.zst`. The `.deb`, `.rpm` and Arch packages come from [`packaging/linux/nfpm.yaml`](../packaging/linux/nfpm.yaml). Each package is then installed and run (`devscribe --version`) in Ubuntu 22.04/24.04, Debian 12, Fedora, openSUSE Tumbleweed and Arch containers. Only when those pass does it publish a GitHub release, with notes generated from the merged pull requests and a `SHA256SUMS.txt`. Running the workflow by hand from the Actions tab builds and tests the packages as downloadable artifacts without publishing a release. macOS and Windows aren't built for now.
 
 The Linux archive includes `install.sh`, which installs the binary to `~/.local/bin` with a menu entry and icon (`--uninstall` removes them). Packaging files live in `packaging/linux/`.
