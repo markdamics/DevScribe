@@ -30,6 +30,10 @@ use iced::{Element, Task};
 use state::{AppMode, LaunchMode, Message, State};
 
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icons/devscribe-icon-64.rgba");
+/// The Notes window's own icon: the same fold-mark `<` chevron with text
+/// lines in place of the `>` (`devscribe-notes-icon-source.svg`), so the two
+/// modes look related but are told apart in docks and task switchers.
+const NOTES_ICON_RGBA: &[u8] = include_bytes!("../assets/icons/devscribe-notes-icon-64.rgba");
 const ICON_SIZE: u32 = 64;
 
 /// Opens the main window itself, since a `Daemon` (unlike the old
@@ -84,7 +88,7 @@ fn boot(launch: LaunchMode) -> (State, Task<Message>) {
         }
     };
     let (id, opened) = window::open(window::Settings {
-        icon: Some(window_icon()),
+        icon: Some(window_icon(state.app_mode)),
         // The Notes window is a document window, not an IDE: a comfortable
         // reading size rather than maximized.
         maximized: state.app_mode == AppMode::Code,
@@ -127,9 +131,13 @@ fn title(state: &State, window: window::Id) -> String {
     }
 }
 
-fn window_icon() -> window::Icon {
-    window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE)
-        .expect("devscribe-icon-64.rgba must be exactly ICON_SIZE x ICON_SIZE RGBA8 pixels")
+fn window_icon(mode: AppMode) -> window::Icon {
+    let rgba = match mode {
+        AppMode::Code => ICON_RGBA,
+        AppMode::Markdown => NOTES_ICON_RGBA,
+    };
+    window::icon::from_rgba(rgba.to_vec(), ICON_SIZE, ICON_SIZE)
+        .expect("window icon .rgba files must be exactly ICON_SIZE x ICON_SIZE RGBA8 pixels")
 }
 
 pub fn main() -> iced::Result {
@@ -192,3 +200,7 @@ pub fn main() -> iced::Result {
 
     app.run()
 }
+
+#[cfg(test)]
+#[path = "tests/window_icon.rs"]
+mod tests;

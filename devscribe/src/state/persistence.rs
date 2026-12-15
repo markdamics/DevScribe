@@ -87,7 +87,6 @@ pub(super) fn capture_session(state: &State) -> session::Session {
         split_primary_width: state.split_primary_width,
         sidebar_collapsed: state.sidebar_collapsed,
         collapsed_dirs: state.collapsed_dirs.iter().cloned().collect(),
-        changes_panel_open: state.changes_panel_open,
         problems_panel_open: state.problems_panel_open,
         chat_mode: settings::chat_mode_key(state.chat_mode).to_string(),
         chat_tab_open: state.chat_tab_open,
@@ -169,7 +168,6 @@ pub(super) fn restore_session(state: &mut State) {
     state.split_primary_width = session.split_primary_width.clamp(SPLIT_MIN_WIDTH, SPLIT_MAX_WIDTH);
     state.sidebar_collapsed = session.sidebar_collapsed;
     state.collapsed_dirs = session.collapsed_dirs.into_iter().collect();
-    state.changes_panel_open = session.changes_panel_open;
     state.problems_panel_open = session.problems_panel_open;
     if let Some(mode) = settings::chat_mode_from_key(&session.chat_mode) {
         state.chat_mode = mode;

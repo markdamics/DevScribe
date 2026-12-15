@@ -1857,8 +1857,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             persist_session(state);
         }
         Message::ToggleChangesPanel => {
+            // Not persisted: every project opens with CHANGES collapsed.
             state.changes_panel_open = !state.changes_panel_open;
-            persist_session(state);
         }
         Message::ToggleProblemsPanel => {
             state.problems_panel_open = !state.problems_panel_open;

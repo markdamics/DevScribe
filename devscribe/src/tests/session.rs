@@ -35,7 +35,6 @@ fn sample() -> Session {
         split_primary_width: 640.0,
         sidebar_collapsed: false,
         collapsed_dirs: vec![PathBuf::from("/work/target")],
-        changes_panel_open: true,
         problems_panel_open: false,
         chat_mode: "Docked".to_string(),
         chat_tab_open: false,
@@ -53,6 +52,19 @@ fn save_to_and_load_from_round_trip() {
     save_to(&store, &session);
 
     assert_eq!(load_from(&store), session, "round-tripping through JSON must preserve the session exactly");
+}
+
+#[test]
+fn load_from_ignores_the_retired_changes_panel_key() {
+    // Sessions saved before the CHANGES panel stopped being persisted still
+    // carry `changes_panel_open`; they must keep loading, not fall back to
+    // the default (which would drop the user's tabs).
+    let dir = TempDir::new("legacy-changes-key");
+    let store = dir.path.join("session.json");
+    let mut json = serde_json::to_value(sample()).unwrap();
+    json["changes_panel_open"] = serde_json::Value::Bool(true);
+    std::fs::write(&store, json.to_string()).unwrap();
+    assert_eq!(load_from(&store), sample());
 }
 
 #[test]

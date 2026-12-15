@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs DevScribe for the current user from an unpacked release archive:
-# the binary into ~/.local/bin, plus menu entries (DevScribe, DevScribe Notes) and icon. Run it from the
+# the binary into ~/.local/bin, plus menu entries (DevScribe, DevScribe Notes) and icons. Run it from the
 # archive's folder. `./install.sh --uninstall` removes them again.
 set -eu
 
@@ -9,9 +9,10 @@ data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 app_file="$data_dir/applications/devscribe.desktop"
 notes_file="$data_dir/applications/devscribe-notes.desktop"
 icon_file="$data_dir/icons/hicolor/256x256/apps/devscribe.png"
+notes_icon_file="$data_dir/icons/hicolor/256x256/apps/devscribe-notes.png"
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$bin_dir/devscribe" "$app_file" "$notes_file" "$icon_file"
+    rm -f "$bin_dir/devscribe" "$app_file" "$notes_file" "$icon_file" "$notes_icon_file"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$data_dir/applications" || true
     echo "DevScribe uninstalled."
     exit 0
@@ -20,6 +21,7 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 install -Dm755 "$here/devscribe" "$bin_dir/devscribe"
 install -Dm644 "$here/devscribe.png" "$icon_file"
+install -Dm644 "$here/devscribe-notes.png" "$notes_icon_file"
 # Point the menu entry at the installed binary, so it works even when
 # ~/.local/bin isn't on the desktop session's PATH.
 mkdir -p "$(dirname "$app_file")"

@@ -8,7 +8,7 @@ use crate::color::color;
 use crate::fonts;
 use crate::state::{self, Message, State};
 use crate::ui::breadcrumb_bar;
-use crate::ui::logo_mark::LogoMark;
+use crate::ui::logo_mark::{LogoMark, MarkKind};
 use crate::ui::run_icon::RunIcon;
 use crate::widgets;
 
@@ -25,6 +25,7 @@ fn pipe_sep(p: Palette) -> Element<'static, Message> {
 
 pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
     let logo = canvas(LogoMark {
+        kind: MarkKind::Code,
         left: color(p.logo_left),
         right: color(p.logo_right),
     })

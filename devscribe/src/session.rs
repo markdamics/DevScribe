@@ -49,7 +49,8 @@ pub struct Session {
     pub split_primary_width: f32,
     pub sidebar_collapsed: bool,
     pub collapsed_dirs: Vec<PathBuf>,
-    pub changes_panel_open: bool,
+    // No `changes_panel_open`: the CHANGES panel always starts collapsed.
+    // Older session files still carry the key; serde ignores it.
     pub problems_panel_open: bool,
     /// `ChatMode`'s stable string key ("Docked"/"Collapsed"/"Closed") — kept
     /// as a plain `String` rather than depending on `state::ChatMode`

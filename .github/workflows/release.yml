@@ -71,6 +71,7 @@ jobs:
           cp README.md LICENSE target/release/devscribe "dist/$name/"
           cp packaging/linux/devscribe.desktop packaging/linux/devscribe-notes.desktop packaging/linux/install.sh "dist/$name/"
           cp devscribe/assets/icons/devscribe-icon-256.png "dist/$name/devscribe.png"
+          cp devscribe/assets/icons/devscribe-notes-icon-256.png "dist/$name/devscribe-notes.png"
           chmod +x "dist/$name/install.sh"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/$name"

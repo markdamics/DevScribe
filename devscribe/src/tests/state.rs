@@ -329,7 +329,6 @@ fn restore_session_reopens_pinned_tabs_as_still_pinned() {
             split_primary_width: 640.0,
             sidebar_collapsed: false,
             collapsed_dirs: Vec::new(),
-            changes_panel_open: false,
             problems_panel_open: false,
             chat_mode: String::new(),
             chat_tab_open: false,
@@ -3169,7 +3168,6 @@ fn restore_session_reopens_tabs_places_cursor_and_restores_layout() {
             split_primary_width: 640.0,
             sidebar_collapsed: true,
             collapsed_dirs: vec![root.join("target")],
-            changes_panel_open: true,
             problems_panel_open: true,
             chat_mode: "Docked".to_string(),
             chat_tab_open: false,
@@ -3188,7 +3186,8 @@ fn restore_session_reopens_tabs_places_cursor_and_restores_layout() {
     assert_eq!(state.sidebar_width, 400.0);
     assert!(state.sidebar_collapsed);
     assert!(state.collapsed_dirs.contains(&root.join("target")));
-    assert!(state.changes_panel_open);
+    // CHANGES isn't part of the session: it always starts collapsed.
+    assert!(!state.changes_panel_open);
     assert!(state.problems_panel_open);
     assert_eq!(state.chat_mode, ChatMode::Docked);
     assert_eq!(
@@ -3210,7 +3209,6 @@ fn restore_session_reopens_the_chat_tab_and_makes_it_active() {
             split_primary_width: 640.0,
             sidebar_collapsed: false,
             collapsed_dirs: Vec::new(),
-            changes_panel_open: false,
             problems_panel_open: false,
             chat_mode: "Closed".to_string(),
             chat_tab_open: true,
@@ -3272,7 +3270,6 @@ fn restore_session_clamps_a_cursor_past_the_files_current_end() {
             split_primary_width: 640.0,
             sidebar_collapsed: false,
             collapsed_dirs: Vec::new(),
-            changes_panel_open: false,
             problems_panel_open: false,
             chat_mode: String::new(),
             chat_tab_open: false,

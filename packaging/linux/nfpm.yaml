@@ -44,6 +44,8 @@ contents:
     dst: /usr/share/applications/devscribe-notes.desktop
   - src: devscribe/assets/icons/devscribe-icon-256.png
     dst: /usr/share/icons/hicolor/256x256/apps/devscribe.png
+  - src: devscribe/assets/icons/devscribe-notes-icon-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/devscribe-notes.png
   - src: LICENSE
     dst: /usr/share/licenses/devscribe/LICENSE
   - src: README.md

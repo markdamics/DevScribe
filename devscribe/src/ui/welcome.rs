@@ -15,7 +15,7 @@ use iced::{Alignment, Border, Element, Length};
 use crate::color::color;
 use crate::fonts;
 use crate::state::{self, LoadingProject, Message, State, WelcomeRow};
-use crate::ui::logo_mark::LogoMark;
+use crate::ui::logo_mark::{LogoMark, MarkKind};
 use crate::widgets;
 
 const LEFT_RAIL_WIDTH: f32 = 352.0;
@@ -39,7 +39,7 @@ fn left_rail(p: Palette) -> Element<'static, Message> {
     // welcome screen is the app's actual front door, so it gets the real
     // logo like the title bar does, just a size up to match this screen's
     // larger wordmark.
-    let mark = canvas(LogoMark { left: color(p.logo_left), right: color(p.logo_right) })
+    let mark = canvas(LogoMark { kind: MarkKind::Code, left: color(p.logo_left), right: color(p.logo_right) })
         .width(Length::Fixed(22.0))
         .height(Length::Fixed(22.0));
     let logo = row![

@@ -1,5 +1,5 @@
 //! The Markdown Notes window (`AppMode::Markdown`, see `state::notes`): a
-//! toolbar (New/Open/Save, Edit|Split|Preview, Outline, zoom), the usual tab
+//! toolbar (Notes mark, New/Open/Save, Edit|Split|Preview, Outline, zoom), the usual tab
 //! strip (Markdown tabs only), the content area, and a slim status bar — no
 //! sidebar, chat, title bar or project chrome. Built from the code editor's
 //! own pieces: `shell::code_area` for editing, `markdown_view` for the
@@ -7,7 +7,7 @@
 
 use devscribe_core::theme::Palette;
 use iced::font::Weight;
-use iced::widget::{button, column, container, mouse_area, row, text, Space};
+use iced::widget::{button, canvas, column, container, mouse_area, row, text, Space};
 use iced::{Alignment, Border, Element, Length};
 
 use crate::color::color;
@@ -16,10 +16,20 @@ use crate::state::{
     self, EditorState, MdLayout, Message, Pane, State, TabKey, MARKDOWN_PREVIEW_ZOOM_MAX, MARKDOWN_PREVIEW_ZOOM_MIN,
     MARKDOWN_PREVIEW_ZOOM_STEP,
 };
+use crate::ui::logo_mark::{LogoMark, MarkKind};
 use crate::ui::{command_palette, context_menu, flash, markdown_view, settings_panel, shell, tab_bar, toast};
 use crate::widgets;
 
 const TOOLBAR_H: f32 = 40.0;
+
+/// The Notes mark (`<≡`, see `logo_mark::MarkKind::Notes`), colored from the
+/// palette's logo tokens like the code editor's title-bar mark.
+fn notes_mark(size: f32, p: Palette) -> Element<'static, Message> {
+    canvas(LogoMark { kind: MarkKind::Notes, left: color(p.logo_left), right: color(p.logo_right) })
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
 
 fn tool_button(label: &'static str, tip: &'static str, on_press: Option<Message>, active: bool, p: Palette) -> Element<'static, Message> {
     let enabled = on_press.is_some();
@@ -103,6 +113,8 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
     let zoom_in = (zoom + MARKDOWN_PREVIEW_ZOOM_STEP).clamp(MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_MAX);
 
     let mut bar = row![
+        container(notes_mark(20.0, p)).padding([0.0, 4.0]),
+        sep(p),
         tool_button("New", "New note (Ctrl+N)", Some(Message::MdNew), false, p),
         tool_button("Open", "Open Markdown files (Ctrl+O)", Some(Message::MdOpen), false, p),
         tool_button("Save", "Save (Ctrl+S)", (has_file && dirty).then_some(Message::EditorSave), false, p),
@@ -173,6 +185,8 @@ fn empty_state(p: Palette) -> Element<'static, Message> {
             })
     };
     let content = column![
+        notes_mark(56.0, p),
+        Space::new().height(Length::Fixed(4.0)),
         text("NO NOTE OPEN").font(fonts::mono(Weight::Bold)).size(crate::text_scale::px(13.0)).color(color(p.text_muted)),
         text("Create a new note or open a Markdown file.")
             .font(fonts::sans(Weight::Medium))
