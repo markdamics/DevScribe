@@ -28,6 +28,8 @@ pub(super) fn persist_settings(state: &State) {
         notes_layout: state.md_layout,
         git_status_in_tree: state.git_status_in_tree,
         show_hidden_files: state.show_hidden_files,
+        compact_folders: state.compact_folders,
+        auto_reveal_in_tree: state.auto_reveal_in_tree,
         problem_lens_enabled: state.problem_lens_enabled,
         save_on_focus_loss: state.save_on_focus_loss,
         smooth_caret: state.smooth_caret,

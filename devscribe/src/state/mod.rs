@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ mod message;
 mod palette;
 mod persistence;
 mod subscriptions;
+mod tree;
 pub use chat::*;
 pub use editor::*;
 pub use leader::*;
@@ -48,6 +49,7 @@ pub use message::*;
 pub use palette::*;
 use persistence::*;
 pub use subscriptions::*;
+pub use tree::*;
 
 /// Identifies one open tab. Doubles as the dedup/focus key: opening a file
 /// or diff that's already open focuses the matching tab instead of opening
@@ -181,7 +183,19 @@ pub struct Toast {
     pub kind: ToastKind,
     pub message: String,
     created_at: Instant,
+    /// An optional button on the toast (e.g. "Undo") — see `ToastAction`.
+    pub action: Option<ToastAction>,
 }
+
+/// A toast's button: clicking it dismisses the toast and sends `message`.
+#[derive(Debug, Clone)]
+pub struct ToastAction {
+    pub label: String,
+    pub message: Box<Message>,
+}
+
+/// Toasts with an action stay up longer, so there's time to click it.
+const ACTION_TOAST_LIFETIME: Duration = Duration::from_secs(10);
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -719,6 +733,10 @@ pub struct State {
     /// (and so from search and quick open); when on, everything but `.git`
     /// shows. Toggling it re-walks via `refresh_tree`.
     pub show_hidden_files: bool,
+    /// Show single-child folder chains as one `a/b/c` row.
+    pub compact_folders: bool,
+    /// Expand and scroll the tree to the active file whenever it changes.
+    pub auto_reveal_in_tree: bool,
     /// When on, every dirty open file is saved as soon as the app window
     /// loses focus (see `Message::WindowUnfocused`). Off by default —
     /// unlike the other toggles in this struct, this one silently writes to
@@ -789,6 +807,31 @@ pub struct State {
     pub draft: Option<Draft>,
     /// Non-`None` while the tree's right-click context menu is open.
     pub ctx_menu: Option<ContextMenu>,
+    /// Whether the file tree has keyboard focus: set by clicking a row,
+    /// cleared by a click outside the sidebar. While set, arrow keys,
+    /// Enter, F2, Delete, Ctrl+C/X/V and typing drive the tree.
+    pub tree_focused: bool,
+    /// The tree's keyboard cursor row (a file or folder path).
+    pub tree_cursor: Option<PathBuf>,
+    /// The tree filter: `Some` while the filter box is shown.
+    pub tree_filter: Option<String>,
+    /// The tree row under the pointer — the drop target during a drag.
+    pub tree_hover: Option<PathBuf>,
+    /// Whether the pointer is over the tree area at all (dropping on empty
+    /// space there targets the project root).
+    pub tree_area_hovered: bool,
+    pub tree_drag: Option<TreeDrag>,
+    pub tree_clipboard: Option<TreeClipboard>,
+    /// A keyboard Delete awaiting confirmation (shown inline on the row).
+    pub tree_pending_delete: Option<PathBuf>,
+    /// The tree scrollable's last known vertical offset / viewport height
+    /// — for scrolling the cursor or the revealed file into view.
+    pub tree_scroll_offset: f32,
+    pub tree_viewport_h: Option<f32>,
+    /// The branch switcher dropdown: `Some(local branches)` while open.
+    pub branch_menu: Option<Vec<String>>,
+    /// A branch switch / pull / push in flight, with its progress label.
+    pub git_busy: Option<&'static str>,
     /// Non-`None` while the editor canvas's right-click code-actions menu
     /// (Rename Symbol, Go to Definition, Find All References, Search
     /// Symbol in Project) is open — distinct from `ctx_menu`, the sidebar
@@ -1091,6 +1134,8 @@ impl Default for State {
             settings_category: SettingsCategory::default(),
             git_status_in_tree: settings.git_status_in_tree,
             show_hidden_files: settings.show_hidden_files,
+            compact_folders: settings.compact_folders,
+            auto_reveal_in_tree: settings.auto_reveal_in_tree,
             save_on_focus_loss: settings.save_on_focus_loss,
             smooth_caret: settings.smooth_caret,
             smooth_scrolling: settings.smooth_scrolling,
@@ -1116,6 +1161,18 @@ impl Default for State {
             next_toast_id: 0,
             draft: None,
             ctx_menu: None,
+            tree_focused: false,
+            tree_cursor: None,
+            tree_filter: None,
+            tree_hover: None,
+            tree_area_hovered: false,
+            tree_drag: None,
+            tree_clipboard: None,
+            tree_pending_delete: None,
+            tree_scroll_offset: 0.0,
+            tree_viewport_h: None,
+            branch_menu: None,
+            git_busy: None,
             editor_ctx_menu: None,
             rename_prompt: None,
             code_actions: None,
@@ -1171,7 +1228,14 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     };
     let chat_was_visible = chat_thread_visible(state);
     let tab_layout_before = tab_bar_layout_signature(state);
+    let active_file_before = active_file_path(state);
     let mut task = update_impl(state, message);
+    // The tree follows the active file (when that setting is on).
+    if let Some(path) = active_file_path(state)
+        && active_file_before.as_ref() != Some(&path)
+    {
+        task = iced::Task::batch([task, auto_reveal(state, &path)]);
+    }
     touch_active_lsp(state);
     close_stale_peek(state);
     // The caret never sits on a folded-away line: whatever put it there
@@ -1288,9 +1352,10 @@ fn run_tab_menu_action(state: &mut State, action: TabMenuAction) -> iced::Task<M
         }
         TabMenuAction::RevealInTree => {
             if let Some(path) = disk_path {
-                let task = switch_to_tab(state, &TabKey::File(path));
+                let task = switch_to_tab(state, &TabKey::File(path.clone()));
                 reveal_active_in_tree(state);
-                return task;
+                state.tree_cursor = Some(path.clone());
+                return iced::Task::batch([task, scroll_tree_to(state, &path)]);
             }
         }
         TabMenuAction::TogglePin => return iced::Task::done(Message::ToggleTabPinned(key)),
@@ -1820,6 +1885,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::ToggleOverflow => state.overflow_open = !state.overflow_open,
         Message::CollapseSidebar => {
             state.sidebar_collapsed = true;
+            state.tree_focused = false;
+            state.branch_menu = None;
             // Closing menus that were anchored to sidebar content about to
             // disappear, same as the mockup's own `collapseSidebar` handler.
             state.projects_open = false;
@@ -2329,7 +2396,14 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             return scroll_cursor_into_view(state, pane);
         }
         Message::LeaderStart => leader_start(state),
-        Message::LeaderKey(key) => return leader_key(state, key),
+        Message::LeaderKey(key) => {
+            if state.leader.is_none()
+                && let Some(task) = tree_type_to_filter(state, &key)
+            {
+                return task;
+            }
+            return leader_key(state, key);
+        }
         Message::LeaderCancel => state.leader = None,
         Message::LeaderTick | Message::CompletionDocsTick => {}
         Message::CycleTab(step) => return cycle_tab(state, step),
@@ -2734,12 +2808,6 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 state.search_last_query.clear();
             }
         }
-        Message::ToggleDirCollapsed(path) => {
-            if !state.collapsed_dirs.remove(&path) {
-                state.collapsed_dirs.insert(path);
-            }
-            persist_session(state);
-        }
         Message::JsonToggle(key) => {
             if let Some(path) = active_file_path(state)
                 && let Some(editor) = find_editor_mut(state, &path)
@@ -3091,7 +3159,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.ctx_menu = None;
             return open_in_new_window(state, path);
         }
-        Message::MouseMoved(pos) => state.mouse_pos = pos,
+        Message::MouseMoved(pos) => {
+            state.mouse_pos = pos;
+            tree_drag_moved(state);
+        }
         Message::OpenShortcutsHelp => {
             state.settings_open = true;
             state.settings_category = SettingsCategory::Shortcuts;
@@ -3137,7 +3208,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::DismissToast(id) => state.toasts.retain(|t| t.id != id),
         Message::PruneToasts => {
-            state.toasts.retain(|t| t.created_at.elapsed() < TOAST_LIFETIME);
+            state.toasts.retain(|t| {
+                let lifetime = if t.action.is_some() { ACTION_TOAST_LIFETIME } else { TOAST_LIFETIME };
+                t.created_at.elapsed() < lifetime
+            });
             if state.flash.as_ref().is_some_and(|f| f.created_at.elapsed() >= FLASH_LIFETIME) {
                 state.flash = None;
             }
@@ -3290,6 +3364,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             push_flash(state, "TREE COLLAPSED");
         }
         Message::OpenTreeContext(target) => {
+            state.tree_focused = true;
+            if let Some(path) = &target {
+                state.tree_cursor = Some(path.clone());
+            }
             state.ctx_menu = Some(ContextMenu {
                 target,
                 confirm_delete: false,
@@ -3388,7 +3466,130 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::RevealActiveInTree => {
             state.overflow_open = false;
-            reveal_active_in_tree(state);
+            if let Some(path) = active_file_path(state) {
+                state.tree_cursor = Some(path.clone());
+                return reveal_in_tree(state, &path);
+            }
+        }
+        Message::TreePress(path) => return tree_press(state, path),
+        Message::TreeHover(path) => state.tree_hover = Some(path),
+        Message::TreeHoverEnd(path) => {
+            if state.tree_hover.as_ref() == Some(&path) {
+                state.tree_hover = None;
+            }
+        }
+        Message::TreeAreaHover(hovered) => {
+            state.tree_area_hovered = hovered;
+            if !hovered {
+                state.tree_hover = None;
+            }
+        }
+        Message::TreeDragFinish => tree_drag_finish(state),
+        Message::TreePointerDown => {
+            if state.sidebar_collapsed || state.mouse_pos.x > state.sidebar_width {
+                state.tree_focused = false;
+                state.tree_pending_delete = None;
+            }
+        }
+        Message::TreeUndoMove { from, to } => undo_move(state, from, to),
+        Message::TreeScrolled(offset, height) => {
+            state.tree_scroll_offset = offset;
+            state.tree_viewport_h = Some(height);
+        }
+        Message::NavKey(key) => {
+            if state.palette_open || state.quick_open_open {
+                match key {
+                    NavKey::Up => return update_impl(state, Message::PaletteMove(-1)),
+                    NavKey::Down => return update_impl(state, Message::PaletteMove(1)),
+                    _ => {}
+                }
+            } else if state.tree_focused && state.app_mode == AppMode::Code && !state.welcome_open && state.draft.is_none() {
+                return tree_nav(state, key);
+            }
+        }
+        Message::TreeFilterToggle => {
+            if state.tree_filter.take().is_none() {
+                state.tree_filter = Some(String::new());
+                state.tree_focused = true;
+                return focus_filter_input();
+            }
+        }
+        Message::TreeFilterChanged(text) => state.tree_filter = Some(text),
+        Message::TreeFilterSubmit => return tree_filter_submit(state),
+        Message::TreeFilterClear => state.tree_filter = None,
+        Message::TreeConfirmDelete(path) => {
+            state.tree_pending_delete = None;
+            delete_path(state, path);
+        }
+        Message::TreeCancelDelete => state.tree_pending_delete = None,
+        Message::TreeClipboard(op, target) => return tree_clipboard_op(state, op, target),
+        Message::TreeDuplicate(path) => return duplicate(state, path),
+        Message::CopyRelativePath(path) => {
+            state.ctx_menu = None;
+            let rel = path.strip_prefix(&state.root).unwrap_or(&path).display().to_string();
+            push_flash(state, format!("RELATIVE PATH COPIED // {rel}"));
+            return iced::clipboard::write(rel);
+        }
+        Message::OpenTerminalAt(path) => {
+            state.ctx_menu = None;
+            let dir = target_dir(state, Some(&path));
+            if !sidebar::launch_terminal_in_dir(&dir) {
+                push_toast(state, ToastKind::Warning, "Couldn't open a terminal \u{2014} no terminal emulator found.");
+            }
+        }
+        Message::RevealInFileManager(path) => {
+            state.ctx_menu = None;
+            let dir = target_dir(state, Some(&path));
+            if let Err(err) = sidebar::open_project_in_file_manager(&dir) {
+                crate::logging::error(format!("failed to open {} in the file manager: {err}", dir.display()));
+                push_toast(state, ToastKind::Warning, "Couldn't open the file manager.");
+            }
+        }
+        Message::ToggleCompactFolders => {
+            state.compact_folders = !state.compact_folders;
+            persist_settings(state);
+        }
+        Message::ToggleAutoReveal => {
+            state.auto_reveal_in_tree = !state.auto_reveal_in_tree;
+            persist_settings(state);
+        }
+        Message::RailOpen(target) => return rail_open(state, target),
+        Message::ToggleBranchMenu => {
+            state.projects_open = false;
+            if state.branch_menu.take().is_none() && state.repo.is_some() {
+                return iced::Task::perform(devscribe_core::git_cli::list_branches(state.root.clone()), Message::BranchesLoaded);
+            }
+        }
+        Message::CloseBranchMenu => state.branch_menu = None,
+        Message::BranchesLoaded(Ok(branches)) => state.branch_menu = Some(branches),
+        Message::BranchesLoaded(Err(err)) => push_toast(state, ToastKind::Error, format!("Couldn't list branches: {err}")),
+        Message::SwitchBranch(branch) => {
+            let root = state.root.clone();
+            return git_task(state, "switching\u{2026}", devscribe_core::git_cli::switch_branch(root, branch));
+        }
+        Message::GitPull => {
+            let root = state.root.clone();
+            return git_task(state, "pulling\u{2026}", devscribe_core::git_cli::pull(root));
+        }
+        Message::GitPush => {
+            let root = state.root.clone();
+            return git_task(state, "pushing\u{2026}", devscribe_core::git_cli::push(root));
+        }
+        Message::GitOpDone(result) => {
+            state.git_busy = None;
+            match result {
+                Ok(message) => push_toast(state, ToastKind::Success, message),
+                Err(err) => push_toast(state, ToastKind::Error, err),
+            }
+            refresh_git(state);
+        }
+        Message::ToastAction(id) => {
+            if let Some(index) = state.toasts.iter().position(|t| t.id == id) {
+                let toast = state.toasts.remove(index);
+                if let Some(action) = toast.action {
+                    return iced::Task::done(*action.message);
+                }
+            }
         }
         Message::ReopenClosedTab => {
             state.overflow_open = false;
@@ -3489,6 +3690,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::EscapePressed if state.leader.is_some() => state.leader = None,
+        Message::EscapePressed if tree_escape(state) => {}
         Message::EscapePressed => {
             if state.code_actions.take().is_some() {
                 return iced::Task::none();
@@ -3870,7 +4072,15 @@ fn push_toast(state: &mut State, kind: ToastKind, message: impl Into<String>) {
         kind,
         message: message.into(),
         created_at: Instant::now(),
+        action: None,
     });
+}
+
+fn push_toast_with_action(state: &mut State, kind: ToastKind, message: impl Into<String>, label: &str, action: Message) {
+    push_toast(state, kind, message);
+    if let Some(toast) = state.toasts.last_mut() {
+        toast.action = Some(ToastAction { label: label.to_string(), message: Box::new(action) });
+    }
 }
 
 fn push_flash(state: &mut State, text: impl Into<String>) {

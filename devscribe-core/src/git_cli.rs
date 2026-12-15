@@ -212,3 +212,55 @@ pub async fn toggle_stage_file(root: PathBuf, path: PathBuf) -> Result<String, S
 #[cfg(test)]
 #[path = "tests/git_cli.rs"]
 mod tests;
+
+/// Like `git`, but never waits on a credential prompt: there's no terminal
+/// to answer one, so a push/pull that needs credentials fails fast with
+/// git's own message instead of hanging.
+async fn git_noninteractive(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    async_process::Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(async_process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("couldn't run git: {e}"))
+}
+
+/// Local branch names, in git's own (alphabetical) order.
+pub async fn list_branches(root: PathBuf) -> Result<Vec<String>, String> {
+    let out = git(&root, &["branch", "--format=%(refname:short)"]).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    Ok(parse_branch_list(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn parse_branch_list(stdout: &str) -> Vec<String> {
+    stdout.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('(')).map(str::to_string).collect()
+}
+
+pub async fn switch_branch(root: PathBuf, branch: String) -> Result<String, String> {
+    let out = git(&root, &["switch", &branch]).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    Ok(format!("Switched to {branch}"))
+}
+
+/// `git pull --ff-only` — never creates a merge commit behind the user's back.
+pub async fn pull(root: PathBuf) -> Result<String, String> {
+    let out = git_noninteractive(&root, &["pull", "--ff-only"]).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    Ok("Pulled from upstream".to_string())
+}
+
+pub async fn push(root: PathBuf) -> Result<String, String> {
+    let out = git_noninteractive(&root, &["push"]).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    Ok("Pushed to upstream".to_string())
+}

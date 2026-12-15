@@ -634,6 +634,8 @@ pub fn view(state: &State, window: iced::window::Id) -> Element<'_, Message> {
     layers.extend(tab_bar::hover_preview(state, p));
     layers.extend(tab_bar::switcher_view(state, p));
     layers.extend(sidebar::projects_menu(state, p));
+    layers.extend(sidebar::branch_menu(state, p));
+    layers.extend(sidebar::drag_ghost(state, p));
     layers.extend(open_project_prompt::view(state, p));
     layers.extend(context_menu::view(state, p));
     layers.extend(context_menu::editor_menu_view(state, p));

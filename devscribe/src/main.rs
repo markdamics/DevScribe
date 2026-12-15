@@ -18,6 +18,7 @@ mod session;
 mod settings;
 mod snippet;
 mod state;
+mod terminal;
 mod text_scale;
 mod ui;
 mod widgets;

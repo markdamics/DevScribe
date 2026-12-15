@@ -58,6 +58,7 @@ impl Lang {
             Lang::Tsx => "TX".into(),
             Lang::Toml => "TO".into(),
             Lang::Md => "MD".into(),
+            Lang::Other if special_badge(path).is_some() => special_badge(path).unwrap_or_default().into(),
             Lang::Other => path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -96,6 +97,79 @@ pub fn is_image(path: &Path) -> bool {
         path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
         Some("png" | "jpg" | "jpeg" | "gif" | "bmp" | "ico" | "webp" | "tiff" | "tif" | "svg" | "avif")
     )
+}
+
+/// Two-letter badges for well-known extensionless build files, which would
+/// otherwise all share `Lang::Other`'s blank `•`.
+fn special_badge(path: &Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    Some(match name.as_str() {
+        "dockerfile" | "containerfile" => "DK",
+        "makefile" | "gnumakefile" => "MK",
+        "justfile" => "JF",
+        "cmakelists.txt" => "CM",
+        "pkgbuild" => "PK",
+        _ => return None,
+    })
+}
+
+/// What the sidebar tree draws in a file row's icon slot: a language badge
+/// (`Lang::code`) for source files, or an outline icon for the kinds of
+/// file a two-letter extension says nothing useful about (lockfiles,
+/// git metadata, licenses, config, images, plain text, extensionless).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileIcon {
+    Badge,
+    Lock,
+    Git,
+    License,
+    Config,
+    Image,
+    Text,
+    Generic,
+}
+
+impl FileIcon {
+    pub fn for_path(path: &Path, lang: Lang) -> Self {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        // Lockfiles first: `package-lock.json` would otherwise get JSON's badge.
+        if ext.as_deref() == Some("lock")
+            || ext.as_deref() == Some("lockb")
+            || matches!(name.as_str(), "package-lock.json" | "pnpm-lock.yaml" | "npm-shrinkwrap.json")
+        {
+            return FileIcon::Lock;
+        }
+        if lang != Lang::Other && lang != Lang::Toml {
+            return FileIcon::Badge;
+        }
+        if special_badge(path).is_some() {
+            return FileIcon::Badge;
+        }
+        if name.starts_with(".git") {
+            return FileIcon::Git;
+        }
+        if ["license", "licence", "copying", "unlicense"].iter().any(|p| name.starts_with(p)) {
+            return FileIcon::License;
+        }
+        if is_image(path) {
+            return FileIcon::Image;
+        }
+        let config_ext = matches!(ext.as_deref(), Some("toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "properties" | "env"));
+        let config_name = name.starts_with(".env")
+            || matches!(name.as_str(), ".editorconfig" | ".prettierrc" | ".eslintrc" | ".npmrc" | ".rustfmt.toml" | "rustfmt.toml" | ".clang-format");
+        if config_ext || config_name {
+            return FileIcon::Config;
+        }
+        let text_name = ["readme", "changelog", "authors", "notice", "contributing", "todo"].iter().any(|p| name.starts_with(p));
+        if matches!(ext.as_deref(), Some("txt" | "log" | "rst" | "adoc")) || text_name {
+            return FileIcon::Text;
+        }
+        if ext.is_none() || name.starts_with('.') {
+            return FileIcon::Generic;
+        }
+        FileIcon::Badge
+    }
 }
 
 #[derive(Debug, Clone)]

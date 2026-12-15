@@ -27,16 +27,36 @@ fn toast_card(toast: &Toast, p: Palette) -> Element<'static, Message> {
     .on_press(Message::DismissToast(toast.id))
         .style(|_theme, _status| button::Style::default());
 
-    let content = row![
+    let mut content = row![
         text(toast.message.clone())
             .font(fonts::mono(Weight::Medium))
             .size(crate::text_scale::px(15.0))
             .color(color(p.text_strong))
             .width(Length::Fill),
-        dismiss,
     ]
     .spacing(12.0)
     .align_y(Alignment::Center);
+    if let Some(action) = &toast.action {
+        content = content.push(
+            button(
+                text(action.label.clone())
+                    .font(fonts::mono(Weight::Semibold))
+                    .size(crate::text_scale::px(13.0))
+                    .color(color(p.accent_solid)),
+            )
+            .padding([3.0, 8.0])
+            .on_press(Message::ToastAction(toast.id))
+            .style(move |_theme, status| button::Style {
+                background: Some(
+                    color(devscribe_core::theme::Rgba { a: if status == button::Status::Hovered { 0.28 } else { 0.16 }, ..p.accent_solid })
+                        .into(),
+                ),
+                border: Border { color: iced::Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+                ..button::Style::default()
+            }),
+        );
+    }
+    let content = content.push(dismiss);
 
     container(content)
         .width(Length::Fixed(320.0))

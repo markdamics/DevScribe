@@ -735,6 +735,20 @@ fn explorer_content(state: &State, p: Palette) -> Element<'static, Message> {
                 Message::ToggleShowHiddenFiles,
                 p,
             ),
+            toggle_row(
+                "Compact folders",
+                "Show single-child folder chains as one row (src/app/ui)",
+                state.compact_folders,
+                Message::ToggleCompactFolders,
+                p,
+            ),
+            toggle_row(
+                "Reveal active file",
+                "Expand and scroll the tree to the file you switch to",
+                state.auto_reveal_in_tree,
+                Message::ToggleAutoReveal,
+                p,
+            ),
         ]
         .spacing(8.0),
         column![
@@ -1217,6 +1231,21 @@ fn shortcuts_content(p: Palette) -> Element<'static, Message> {
                 shortcut_row("New folder", &[Shift, Primary, Lit("N")], p),
                 shortcut_row("Save", &[Primary, Lit("S")], p),
                 shortcut_row("Copy path", &[Alt, Primary, Lit("C")], p),
+            ]
+        ]
+        .spacing(8.0),
+        column![
+            section_label("FILE TREE (AFTER CLICKING IN IT)", p),
+            column![
+                shortcut_row("Move up / down", &[Lit("\u{2191}\u{2193}")], p),
+                shortcut_row("Collapse / expand folder", &[Lit("\u{2190}\u{2192}")], p),
+                shortcut_row("Open file / toggle folder", &[Lit("Enter")], p),
+                shortcut_row("Rename", &[Lit("F2")], p),
+                shortcut_row("Delete (Enter confirms)", &[Lit("Del")], p),
+                shortcut_row("Cut / copy / paste", &[Primary, Lit("X C V")], p),
+                shortcut_row("Filter (just start typing)", &[Lit("a\u{2013}z")], p),
+                shortcut_row("Clear filter / cancel", &[Lit("Esc")], p),
+                shortcut_row("Move file or folder", &[Lit("Drag")], p),
             ]
         ]
         .spacing(8.0),

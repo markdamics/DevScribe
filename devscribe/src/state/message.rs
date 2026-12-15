@@ -442,7 +442,6 @@ pub enum Message {
     /// heading) clicked in the Markdown preview (`markdown_view.rs`) —
     /// resolved by `editor::handle_markdown_link`.
     OpenMarkdownLink { pane: Pane, url: String },
-    ToggleDirCollapsed(PathBuf),
     SearchQueryChanged(String),
     /// Enter in the search box — starts a search immediately, bypassing
     /// the debounce wait.
@@ -729,6 +728,58 @@ pub enum Message {
     ToggleDiffViewMode,
     CloseOtherTabs,
     RevealActiveInTree,
+    /// Left press on a file-tree row: focus the tree, move its cursor
+    /// there, open/toggle it, and arm a drag. See `tree::tree_press`.
+    TreePress(PathBuf),
+    /// The pointer entered / left a tree row (hover + drop target).
+    TreeHover(PathBuf),
+    TreeHoverEnd(PathBuf),
+    /// The pointer entered (`true`) / left the tree area as a whole.
+    TreeAreaHover(bool),
+    /// A mouse release that may end a tree drag — see `tree_drag_finish`.
+    TreeDragFinish,
+    /// Any mouse press while the tree has focus; one outside the sidebar
+    /// takes focus away from it.
+    TreePointerDown,
+    /// The move toast's "Undo".
+    TreeUndoMove { from: PathBuf, to: PathBuf },
+    /// The tree scrollable reported its offset and viewport height.
+    TreeScrolled(f32, f32),
+    /// A navigation key no widget captured — the tree's when it has
+    /// focus, otherwise the palette/quick-open selection's (Up/Down).
+    NavKey(NavKey),
+    /// The EXPLORER header's filter button: show/hide the filter box.
+    TreeFilterToggle,
+    TreeFilterChanged(String),
+    TreeFilterSubmit,
+    TreeFilterClear,
+    TreeConfirmDelete(PathBuf),
+    TreeCancelDelete,
+    /// Cut / Copy / Paste on a context-menu row (`Some`) or, from the
+    /// keyboard, on the tree cursor (`None`).
+    TreeClipboard(TreeClipOp, Option<PathBuf>),
+    TreeDuplicate(PathBuf),
+    CopyRelativePath(PathBuf),
+    /// "Open Terminal Here" — the default terminal in that folder.
+    OpenTerminalAt(PathBuf),
+    /// "Reveal in File Manager" — the folder itself, or a file's folder,
+    /// in the OS's default file manager.
+    RevealInFileManager(PathBuf),
+    ToggleCompactFolders,
+    ToggleAutoReveal,
+    /// A collapsed-sidebar rail icon.
+    RailOpen(RailTarget),
+    /// The sidebar header's branch name: open/close the branch switcher.
+    ToggleBranchMenu,
+    CloseBranchMenu,
+    BranchesLoaded(Result<Vec<String>, String>),
+    SwitchBranch(String),
+    /// The header's ▼ / ▲ counters.
+    GitPull,
+    GitPush,
+    GitOpDone(Result<String, String>),
+    /// A toast's action button (e.g. "Undo").
+    ToastAction(u64),
     ReopenClosedTab,
     /// The sidebar EXPLORER header's terminal button — opens a real,
     /// external terminal rooted at `State::root`. See

@@ -68,6 +68,10 @@ pub struct Settings {
     pub notes_layout: crate::state::MdLayout,
     pub git_status_in_tree: bool,
     pub show_hidden_files: bool,
+    /// Show single-child folder chains in the tree as one `a/b/c` row.
+    pub compact_folders: bool,
+    /// Expand and scroll the tree to the active file when it changes.
+    pub auto_reveal_in_tree: bool,
     pub problem_lens_enabled: bool,
     pub save_on_focus_loss: bool,
     /// Glide the caret to where arrow keys and clicks move it (typing still moves it instantly).
@@ -136,6 +140,8 @@ impl Default for Settings {
             notes_layout: crate::state::MdLayout::Preview,
             git_status_in_tree: true,
             show_hidden_files: false,
+            compact_folders: true,
+            auto_reveal_in_tree: true,
             problem_lens_enabled: true,
             save_on_focus_loss: false,
             smooth_caret: true,
@@ -218,6 +224,10 @@ struct SettingsFile {
     git_status_in_tree: bool,
     #[serde(default)]
     show_hidden_files: bool,
+    #[serde(default = "default_true")]
+    compact_folders: bool,
+    #[serde(default = "default_true")]
+    auto_reveal_in_tree: bool,
     #[serde(default = "default_true")]
     problem_lens_enabled: bool,
     #[serde(default)]
@@ -392,6 +402,8 @@ fn load_from(path: &Path) -> Option<Settings> {
         notes_layout: crate::state::MdLayout::from_key(&file.notes_layout).unwrap_or(defaults.notes_layout),
         git_status_in_tree: file.git_status_in_tree,
         show_hidden_files: file.show_hidden_files,
+        compact_folders: file.compact_folders,
+        auto_reveal_in_tree: file.auto_reveal_in_tree,
         problem_lens_enabled: file.problem_lens_enabled,
         save_on_focus_loss: file.save_on_focus_loss,
         smooth_caret: file.smooth_caret,
@@ -461,6 +473,8 @@ fn save_to(path: &Path, settings: &Settings) {
         notes_layout: settings.notes_layout.key().to_string(),
         git_status_in_tree: settings.git_status_in_tree,
         show_hidden_files: settings.show_hidden_files,
+        compact_folders: settings.compact_folders,
+        auto_reveal_in_tree: settings.auto_reveal_in_tree,
         problem_lens_enabled: settings.problem_lens_enabled,
         save_on_focus_loss: settings.save_on_focus_loss,
         smooth_caret: settings.smooth_caret,

@@ -94,6 +94,8 @@ fn sample_settings() -> Settings {
         notes_layout: crate::state::MdLayout::Split,
         git_status_in_tree: true,
         show_hidden_files: true,
+        compact_folders: true,
+        auto_reveal_in_tree: true,
         problem_lens_enabled: false,
         save_on_focus_loss: true,
         format_on_save: true,

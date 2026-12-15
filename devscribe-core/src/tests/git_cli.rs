@@ -117,3 +117,9 @@ fn blame_line_reports_the_commit_author() {
     assert_eq!(b.summary, "init");
     assert!(b.commit.is_some());
 }
+
+#[test]
+fn parse_branch_list_skips_blank_and_detached_lines() {
+    let out = "main\n  feature/x\n(HEAD detached at 1234abc)\n\n";
+    assert_eq!(crate::git_cli::parse_branch_list(out), vec!["main".to_string(), "feature/x".to_string()]);
+}

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::color::color;
 use crate::fonts;
-use crate::state::{self, DraftKind, Message, State, TabKey, TabMenuAction};
+use crate::state::{self, DraftKind, Message, State, TabKey, TabMenuAction, TreeClipOp};
 use crate::widgets;
 
 fn menu_row(label: &'static str, shortcut: &'static str, message: Message, p: Palette) -> Element<'static, Message> {
@@ -137,17 +137,37 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
                 .color(color(p.text_muted))
                 .into(),
             menu_row("New file", "\u{2318}N", Message::BeginDraftIn(DraftKind::NewFile, dir.clone()), p),
-            menu_row("New folder", "\u{21e7}\u{2318}N", Message::BeginDraftIn(DraftKind::NewFolder, dir), p),
+            menu_row("New folder", "\u{21e7}\u{2318}N", Message::BeginDraftIn(DraftKind::NewFolder, dir.clone()), p),
+            widgets::hline(color(p.border_hairline)),
         ];
-        if let Some(target) = ctx.target.clone() {
-            rows.push(widgets::hline(color(p.border_hairline)));
-            rows.push(menu_row("Rename", "\u{21b5}", Message::BeginRename(target.clone()), p));
-            rows.push(menu_row("Copy path", "\u{2325}\u{2318}C", Message::CopyPath(target.clone()), p));
-            if !target.is_dir() {
-                rows.push(menu_row("Open in New Window", "", Message::OpenInNewWindow(target.clone()), p));
+        let paste = state.tree_clipboard.as_ref().map(|clip| {
+            let verb = if clip.cut { "Paste (move)" } else { "Paste" };
+            menu_row(verb, "\u{2318}V", Message::TreeClipboard(TreeClipOp::Paste, Some(dir.clone())), p)
+        });
+        match ctx.target.clone() {
+            Some(target) => {
+                rows.push(menu_row("Cut", "\u{2318}X", Message::TreeClipboard(TreeClipOp::Cut, Some(target.clone())), p));
+                rows.push(menu_row("Copy", "\u{2318}C", Message::TreeClipboard(TreeClipOp::Copy, Some(target.clone())), p));
+                rows.extend(paste);
+                rows.push(menu_row("Duplicate", "", Message::TreeDuplicate(target.clone()), p));
+                rows.push(widgets::hline(color(p.border_hairline)));
+                rows.push(menu_row("Rename", "F2", Message::BeginRename(target.clone()), p));
+                rows.push(menu_row("Copy path", "", Message::CopyPath(target.clone()), p));
+                rows.push(menu_row("Copy relative path", "", Message::CopyRelativePath(target.clone()), p));
+                rows.push(widgets::hline(color(p.border_hairline)));
+                rows.push(menu_row("Open terminal here", "", Message::OpenTerminalAt(target.clone()), p));
+                rows.push(menu_row("Reveal in file manager", "", Message::RevealInFileManager(target.clone()), p));
+                if !target.is_dir() {
+                    rows.push(menu_row("Open in New Window", "", Message::OpenInNewWindow(target.clone()), p));
+                }
+                rows.push(widgets::hline(color(p.border_hairline)));
+                rows.push(danger_menu_row("Delete", Message::PromptDeletePath, p));
             }
-            rows.push(widgets::hline(color(p.border_hairline)));
-            rows.push(danger_menu_row("Delete", Message::PromptDeletePath, p));
+            None => {
+                rows.extend(paste);
+                rows.push(menu_row("Open terminal here", "", Message::OpenTerminalAt(dir.clone()), p));
+                rows.push(menu_row("Reveal in file manager", "", Message::RevealInFileManager(dir), p));
+            }
         }
         rows
     };

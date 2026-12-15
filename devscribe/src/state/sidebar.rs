@@ -400,9 +400,7 @@ pub fn commit_draft(state: &mut State) {
             }
             match std::fs::rename(&old_path, &new_path) {
                 Ok(()) => {
-                    rename_open_tab(state, &old_path, &new_path);
-                    refresh_tree(state);
-                    refresh_changed_files(state);
+                    after_move(state, &old_path, &new_path);
                     push_flash(state, format!("RENAMED // {}", name.to_uppercase()));
                 }
                 Err(err) => push_toast(state, ToastKind::Error, format!("Couldn't rename: {err}")),
@@ -475,6 +473,12 @@ pub fn delete_path(state: &mut State, target: PathBuf) {
         close_tab(state, &key);
     }
 
+    if state.tree_cursor.as_deref().is_some_and(|c| c.starts_with(&target)) {
+        state.tree_cursor = None;
+    }
+    if state.tree_clipboard.as_ref().is_some_and(|c| c.path.starts_with(&target)) {
+        state.tree_clipboard = None;
+    }
     let result = if is_dir { std::fs::remove_dir_all(&target) } else { std::fs::remove_file(&target) };
     match result {
         Ok(()) => {
@@ -509,25 +513,15 @@ pub fn focus_search(state: &mut State) {
     state.active_tab = Some(TabKey::Search);
 }
 
-/// Best-effort: tries a handful of common Linux terminal emulators in turn,
-/// launching each rooted at `dir` via `current_dir`, stopping at the first
-/// one that actually spawns. Same shape (and same "no portable API" reason)
-/// as `chat::launch_terminal_running_claude`, minus the `-e claude` payload
-/// — this just opens a plain shell. `Command::spawn` here is a detached,
-/// fire-and-forget launch (the new terminal process runs independently of
-/// DevScribe), so no `iced_runtime::task::blocking` is needed.
+/// Opens the user's *default* terminal emulator rooted at `dir` — see
+/// `crate::terminal` for how "default" is resolved per platform.
 pub fn launch_terminal_in_dir(dir: &Path) -> bool {
-    const CANDIDATES: &[&str] =
-        &["x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "alacritty", "kitty", "xterm"];
-    CANDIDATES.iter().any(|terminal| std::process::Command::new(terminal).current_dir(dir).spawn().is_ok())
+    crate::terminal::launch_in_dir(dir)
 }
 
-/// Opens `dir` in the OS's default file manager (Nautilus/Finder/Explorer/…)
-/// via `opener` — the same crate `editor::open_externally` uses for
-/// markdown links, since `opener::open` already knows how to hand a plain
-/// directory path to whatever the desktop registers for that on each
-/// platform, with no per-file-manager candidate list needed (unlike
-/// `launch_terminal_in_dir`, which has no such portable API to lean on).
+/// Opens `dir` in the OS's default file manager via `opener`, which hands
+/// it to `xdg-open` on Linux (honoring the `inode/directory` default from
+/// `mimeapps.list`), `open` on macOS and the shell on Windows.
 pub fn open_project_in_file_manager(dir: &Path) -> Result<(), opener::OpenError> {
     opener::open(dir)
 }
@@ -847,6 +841,15 @@ pub fn reset_project_scoped_state(state: &mut State) {
     state.tab_closing_ghosts.clear();
     state.draft = None;
     state.ctx_menu = None;
+    state.tree_focused = false;
+    state.tree_cursor = None;
+    state.tree_filter = None;
+    state.tree_hover = None;
+    state.tree_drag = None;
+    state.tree_clipboard = None;
+    state.tree_pending_delete = None;
+    state.tree_scroll_offset = 0.0;
+    state.branch_menu = None;
     state.changes_panel_open = false;
     state.pending_discard = None;
     state.search_query.clear();

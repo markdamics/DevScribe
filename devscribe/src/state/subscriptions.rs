@@ -158,18 +158,48 @@ fn global_keys(event: keyboard::Event) -> Message {
             if c.eq_ignore_ascii_case("\\") {
                 return Message::ToggleSplitView;
             }
+            // Only reach here when no text field or editor captured them;
+            // `tree_clipboard_op` ignores them unless the tree has focus.
+            if !modifiers.shift() && !modifiers.alt() {
+                if c.eq_ignore_ascii_case("c") {
+                    return Message::TreeClipboard(TreeClipOp::Copy, None);
+                }
+                if c.eq_ignore_ascii_case("x") {
+                    return Message::TreeClipboard(TreeClipOp::Cut, None);
+                }
+                if c.eq_ignore_ascii_case("v") {
+                    return Message::TreeClipboard(TreeClipOp::Paste, None);
+                }
+            }
         }
         if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
             return Message::EscapePressed;
         }
         // The editor canvas captures these itself while focused (see
         // `editor_canvas::handle_key`), so these only fire when something
-        // else has focus — harmless no-ops unless the palette is open.
-        if matches!(key, keyboard::Key::Named(keyboard::key::Named::ArrowUp)) {
-            return Message::PaletteMove(-1);
-        }
-        if matches!(key, keyboard::Key::Named(keyboard::key::Named::ArrowDown)) {
-            return Message::PaletteMove(1);
+        // else has focus — the palette/quick-open selection or the file
+        // tree's keyboard navigation (`Message::NavKey` picks which).
+        if !(modifiers.command() || modifiers.control() || modifiers.alt())
+            && let keyboard::Key::Named(named) = key
+        {
+            use keyboard::key::Named;
+            let nav = match named {
+                Named::ArrowUp => Some(NavKey::Up),
+                Named::ArrowDown => Some(NavKey::Down),
+                Named::ArrowLeft => Some(NavKey::Left),
+                Named::ArrowRight => Some(NavKey::Right),
+                Named::Home => Some(NavKey::Home),
+                Named::End => Some(NavKey::End),
+                Named::PageUp => Some(NavKey::PageUp),
+                Named::PageDown => Some(NavKey::PageDown),
+                Named::Enter => Some(NavKey::Enter),
+                Named::F2 => Some(NavKey::Rename),
+                Named::Delete => Some(NavKey::Delete),
+                _ => None,
+            };
+            if let Some(nav) = nav {
+                return Message::NavKey(nav);
+            }
         }
     }
     Message::Noop
@@ -230,6 +260,23 @@ fn references_panel_resize_events(event: iced::Event, _status: iced::event::Stat
 fn tab_drag_events(event: iced::Event, _status: iced::event::Status, _window: iced::window::Id) -> Option<Message> {
     match event {
         iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::TabDragEnded),
+        _ => None,
+    }
+}
+
+/// Ends a tree drag on a release anywhere in the window (a drop outside
+/// the tree cancels it). Only subscribed while a drag is armed.
+fn tree_drag_events(event: iced::Event, _status: iced::event::Status, _window: iced::window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::TreeDragFinish),
+        _ => None,
+    }
+}
+
+/// Any press while the tree has focus — see `Message::TreePointerDown`.
+fn tree_focus_events(event: iced::Event, _status: iced::event::Status, _window: iced::window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::TreePointerDown),
         _ => None,
     }
 }
@@ -365,6 +412,12 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     }
     if state.tab_drag.is_some() {
         subs.push(iced::event::listen_with(tab_drag_events));
+    }
+    if state.tree_drag.is_some() {
+        subs.push(iced::event::listen_with(tree_drag_events));
+    }
+    if state.tree_focused {
+        subs.push(iced::event::listen_with(tree_focus_events));
     }
     if state.problems_panel_resizing {
         subs.push(iced::event::listen_with(problems_panel_resize_events));

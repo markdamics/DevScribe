@@ -4,13 +4,14 @@ use iced::alignment::Vertical;
 use iced::font::Weight;
 use iced::widget::{button, column, container, mouse_area, row, scrollable, svg, text, text_input, Space};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use crate::color::color;
 use crate::fonts;
-use crate::fs_tree::Node;
-use crate::state::{self, ChangesEntry, Draft, DraftKind, Message, State};
+use crate::fs_tree::{FileIcon, Lang};
+use crate::state::{self, ChangesEntry, Draft, DraftKind, Message, RailTarget, State, TreeRow, TreeRowKind};
 use crate::widgets;
 
 fn tint(c: Rgba, alpha: f32) -> Color {
@@ -113,7 +114,7 @@ fn draft_editor_row(draft: &Draft, depth: usize, row_h: f32, p: Palette) -> Elem
             top: 0.0,
             right: 8.0,
             bottom: 0.0,
-            left: 8.0 + depth as f32 * 14.0,
+            left: TREE_LEFT + depth as f32 * TREE_INDENT + CHEVRON_W + 4.0,
         })
         .align_y(Vertical::Center)
         .style(move |_theme| container::Style {
@@ -123,197 +124,388 @@ fn draft_editor_row(draft: &Draft, depth: usize, row_h: f32, p: Palette) -> Elem
         .into()
 }
 
-/// `true` when `draft` is a new-file/new-folder draft targeting `dir` — the
-/// signal to insert `draft_editor_row` at the top of that directory's
-/// (or the root's) children.
-fn draft_targets_dir(draft: Option<&Draft>, dir: &Path) -> bool {
-    draft.is_some_and(|d| d.kind != DraftKind::Rename && d.dir == dir)
+/// Horizontal layout of a tree row: left inset, then one `TREE_INDENT`
+/// column per depth level (holding that level's indent guide), the
+/// chevron column, the icon column, then the name.
+const TREE_LEFT: f32 = 6.0;
+const TREE_INDENT: f32 = 14.0;
+const CHEVRON_W: f32 = 12.0;
+const ICON_W: f32 = 18.0;
+
+macro_rules! svg_handle {
+    ($name:ident, $path:literal) => {
+        static $name: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(&include_bytes!($path)[..]));
+    };
+}
+svg_handle!(FOLDER, "../../assets/icons/tree/folder.svg");
+svg_handle!(FOLDER_OPEN, "../../assets/icons/tree/folder-open.svg");
+svg_handle!(CHEVRON_RIGHT, "../../assets/icons/tree/chevron-right.svg");
+svg_handle!(CHEVRON_DOWN, "../../assets/icons/tree/chevron-down.svg");
+svg_handle!(FILE_GENERIC, "../../assets/icons/tree/file.svg");
+svg_handle!(FILE_TEXT, "../../assets/icons/tree/file-text.svg");
+svg_handle!(FILE_LOCK, "../../assets/icons/tree/lock.svg");
+svg_handle!(FILE_GIT, "../../assets/icons/tree/git.svg");
+svg_handle!(FILE_LICENSE, "../../assets/icons/tree/license.svg");
+svg_handle!(FILE_CONFIG, "../../assets/icons/tree/config.svg");
+svg_handle!(FILE_IMAGE, "../../assets/icons/tree/image.svg");
+svg_handle!(RAIL_FILES, "../../assets/icons/sidebar/files.svg");
+svg_handle!(RAIL_SEARCH, "../../assets/icons/sidebar/search.svg");
+svg_handle!(RAIL_CHANGES, "../../assets/icons/sidebar/changes.svg");
+svg_handle!(RAIL_CHAT, "../../assets/icons/sidebar/chat.svg");
+svg_handle!(SETTINGS_ICON, "../../assets/icons/sidebar/settings.svg");
+svg_handle!(BRANCH_ICON, "../../assets/icons/sidebar/branch.svg");
+
+/// A recolored outline icon, `size` square.
+fn icon(handle: &svg::Handle, size: f32, tint_color: Color) -> Element<'static, Message> {
+    svg(handle.clone())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_theme, _status| svg::Style { color: Some(tint_color) })
+        .into()
 }
 
-/// `true` when `draft` is a rename in progress for `path` — the signal to
-/// replace that node's own row with `draft_editor_row` instead of its
-/// normal button.
-fn draft_renames(draft: Option<&Draft>, path: &Path) -> bool {
-    draft.is_some_and(|d| d.kind == DraftKind::Rename && d.target.as_deref() == Some(path))
-}
-
-/// Read-only, per-`view()`-call lookups threaded through `node_view`'s
-/// recursion — bundled into one struct rather than four separate params to
-/// stay under clippy's argument-count lint.
-struct TreeCtx<'a> {
-    selected: Option<&'a Path>,
-    collapsed_dirs: &'a HashSet<PathBuf>,
-    changes: &'a HashMap<PathBuf, ChangeKind>,
-    draft: Option<&'a Draft>,
-}
-
-fn node_view(node: &Node, depth: usize, p: Palette, row_h: f32, ctx: &TreeCtx<'_>) -> Element<'static, Message> {
-    let draft = ctx.draft;
-    match node {
-        Node::Dir { name, path, children } => {
-            if draft_renames(draft, path) {
-                return draft_editor_row(draft.unwrap(), depth, row_h, p);
-            }
-
-            let is_collapsed = ctx.collapsed_dirs.contains(path);
-            let glyph = if is_collapsed { "▸" } else { "▾" };
-
-            let header = row![
-                text(glyph).size(crate::text_scale::px(13.0)).color(color(p.text_muted)),
-                text(name.clone())
-                    .font(fonts::sans(Weight::Medium))
-                    .size(crate::text_scale::px(15.0))
-                    .color(color(p.text_strong)),
-            ]
-            .spacing(8.0)
-            .align_y(Alignment::Center);
-
-            let header_row = button(widgets::center_v(header))
-                .width(Length::Fill)
-                .height(Length::Fixed(row_h))
-                .padding(Padding {
-                    top: 0.0,
-                    right: 8.0,
-                    bottom: 0.0,
-                    left: 8.0 + depth as f32 * 14.0,
-                })
-                .on_press(Message::ToggleDirCollapsed(path.clone()))
-                .style(move |_theme, status| {
-                    let hovered = status == button::Status::Hovered;
-                    button::Style {
-                        background: if hovered {
-                            Some(tint(p.surface_raised, 0.6).into())
-                        } else {
-                            None
-                        },
-                        text_color: color(p.text_strong),
-                        ..button::Style::default()
-                    }
-                });
-
-            let header_row: Element<'static, Message> =
-                mouse_area(header_row).on_right_press(Message::OpenTreeContext(Some(path.clone()))).into();
-
-            if is_collapsed {
-                header_row
-            } else {
-                let mut child_rows: Vec<Element<'static, Message>> = Vec::new();
-                if draft_targets_dir(draft, path) {
-                    child_rows.push(draft_editor_row(draft.unwrap(), depth + 1, row_h, p));
-                }
-                child_rows.extend(children.iter().map(|child| node_view(child, depth + 1, p, row_h, ctx)));
-
-                column![header_row, column(child_rows)].into()
-            }
-        }
-        Node::File { name, path, lang } => {
-            if draft_renames(draft, path) {
-                return draft_editor_row(draft.unwrap(), depth, row_h, p);
-            }
-
-            let is_selected = ctx.selected == Some(path.as_path());
-            let (fg, bg) = lang.badge(p);
-            let badge_label = lang.code(path);
-            // Highlighting a changed/created/deleted file both in its name
-            // color and its trailing badge (below) — not just the badge —
-            // is what actually makes it easy to spot at a glance scanning
-            // down the tree, the same way VS Code tints the label itself.
-            let change = ctx.changes.get(path).copied();
-            let name_color = match change {
-                Some(kind) => kind_letter(kind, p).1,
-                None => p.text_strong,
-            };
-
-            let mut contents = row![
-                widgets::lang_badge(badge_label, fg, bg),
-                text(name.clone())
-                    .font(fonts::sans(Weight::Medium))
-                    .size(crate::text_scale::px(15.0))
-                    .color(color(name_color))
-                    .width(Length::Fill),
-            ]
-            .spacing(8.0)
-            .align_y(Alignment::Center);
-            if let Some(kind) = change {
-                let (letter, kind_color) = kind_letter(kind, p);
-                contents = contents.push(widgets::lang_badge(letter, color(kind_color), tint(kind_color, 0.16)));
-            }
-
-            let row_content = container(contents)
-                .padding(Padding {
-                    top: 0.0,
-                    right: 8.0,
-                    bottom: 0.0,
-                    left: 8.0 + depth as f32 * 14.0,
-                })
+/// The faint vertical indent guides for a row `depth` levels deep, each
+/// lined up under its ancestor folder's chevron.
+fn indent_guides(depth: usize, p: Palette) -> Element<'static, Message> {
+    let guide_color = tint(p.border_hairline, 0.9);
+    row((0..depth).map(|_| {
+        row![
+            Space::new().width(Length::Fixed(CHEVRON_W / 2.0 - 0.5)),
+            container(Space::new().width(Length::Fixed(1.0)).height(Length::Fill))
+                .width(Length::Fixed(1.0))
                 .height(Length::Fill)
-                .align_y(Vertical::Center);
-
-            let path = path.clone();
-            let on_press = if crate::fs_tree::is_image(&path) {
-                Message::OpenImageExternally(path.clone())
-            } else {
-                Message::SelectFile(path.clone())
-            };
-            let row_button = button(row_content)
-                .width(Length::Fill)
-                .height(Length::Fixed(row_h))
-                .padding(0.0)
-                .on_press(on_press)
-                .style(move |_theme, status| {
-                    let hovered = status == button::Status::Hovered;
-                    button::Style {
-                        background: if is_selected {
-                            Some(color(p.surface_raised).into())
-                        } else if hovered {
-                            Some(tint(p.surface_raised, 0.6).into())
-                        } else {
-                            None
-                        },
-                        text_color: color(p.text_strong),
-                        ..button::Style::default()
-                    }
-                });
-
-            mouse_area(row_button).on_right_press(Message::OpenTreeContext(Some(path))).into()
-        }
-    }
+                .style(move |_theme| container::Style {
+                    background: Some(guide_color.into()),
+                    ..container::Style::default()
+                }),
+            Space::new().width(Length::Fixed(TREE_INDENT - CHEVRON_W / 2.0 - 0.5)),
+        ]
+        .height(Length::Fill)
+        .into()
+    }))
+    .height(Length::Fill)
+    .into()
 }
 
-/// The branch name (+ `▲a ▼b` ahead/behind, when there's an upstream to
-/// compare against) or, when `state.repo` is `None`, a "No repository" row
-/// — replacing what used to be nothing at all here (the only place a
-/// repo-less project said so was the footer and the status bar).
-fn git_status_row(state: &State, p: Palette) -> Element<'static, Message> {
-    let Some(repo) = state.repo.as_ref() else {
-        return text("No repository")
-            .font(fonts::mono(Weight::Medium))
-            .size(crate::text_scale::px(15.0))
-            .color(color(p.text_muted))
-            .into();
+/// The icon-column glyph for a file: its language badge, or an outline
+/// icon for lockfiles, git metadata, licenses, config, images and text.
+fn file_icon(path: &Path, lang: Lang, p: Palette) -> Element<'static, Message> {
+    let (handle, tint_color) = match FileIcon::for_path(path, lang) {
+        FileIcon::Badge => {
+            let (fg, bg) = lang.badge(p);
+            return widgets::lang_badge(lang.code(path), fg, bg);
+        }
+        FileIcon::Lock => (&FILE_LOCK, color(p.text_muted)),
+        FileIcon::Git => (&FILE_GIT, color(p.status_danger)),
+        FileIcon::License => (&FILE_LICENSE, color(p.status_warning)),
+        FileIcon::Config => (&FILE_CONFIG, color(p.text_muted)),
+        FileIcon::Image => (&FILE_IMAGE, color(p.status_info)),
+        FileIcon::Text => (&FILE_TEXT, color(p.text_muted)),
+        FileIcon::Generic => (&FILE_GENERIC, color(p.text_muted)),
+    };
+    container(icon(handle, 15.0, tint_color)).center(Length::Fixed(ICON_W)).into()
+}
+
+/// Per-`view()` lookups shared by every tree row.
+struct RowCtx<'a> {
+    state: &'a State,
+    selected: Option<PathBuf>,
+    file_changes: HashMap<PathBuf, ChangeKind>,
+    dir_changes: HashMap<PathBuf, ChangeKind>,
+    drop_target: Option<PathBuf>,
+    dragging: Option<&'a Path>,
+    row_h: f32,
+    p: Palette,
+}
+
+fn entry_row(row_data: &TreeRow, ctx: &RowCtx<'_>) -> Element<'static, Message> {
+    let p = ctx.p;
+    let state = ctx.state;
+    let path = row_data.path.clone();
+    let (is_dir, collapsed) = match row_data.kind {
+        TreeRowKind::Dir { collapsed } => (true, collapsed),
+        _ => (false, false),
+    };
+    let change = if is_dir { ctx.dir_changes.get(&path) } else { ctx.file_changes.get(&path) }.copied();
+    let is_cut = state.tree_clipboard.as_ref().is_some_and(|c| c.cut && c.path == path);
+    let dim = is_cut || ctx.dragging == Some(path.as_path());
+    let mut name_color = color(change.map_or(p.text_strong, |k| kind_letter(k, p).1));
+    if dim {
+        name_color.a *= 0.45;
+    }
+
+    let chevron: Element<'static, Message> = if is_dir {
+        let handle = if collapsed { &CHEVRON_RIGHT } else { &CHEVRON_DOWN };
+        container(icon(handle, 12.0, color(p.text_muted))).center(Length::Fixed(CHEVRON_W)).into()
+    } else {
+        Space::new().width(Length::Fixed(CHEVRON_W)).into()
+    };
+    let glyph: Element<'static, Message> = match &row_data.kind {
+        TreeRowKind::Dir { .. } => {
+            let handle = if collapsed { &FOLDER } else { &FOLDER_OPEN };
+            container(icon(handle, 15.0, color(p.accent_solid))).center(Length::Fixed(ICON_W)).into()
+        }
+        TreeRowKind::File { lang } => file_icon(&path, *lang, p),
+        _ => Space::new().width(Length::Fixed(ICON_W)).into(),
+    };
+    let trailing: Element<'static, Message> = match change {
+        Some(kind) if is_dir => {
+            let kind_color = kind_letter(kind, p).1;
+            container(widgets::dot(color(kind_color), 6.0)).center(Length::Fixed(18.0)).into()
+        }
+        Some(kind) => {
+            let (letter, kind_color) = kind_letter(kind, p);
+            widgets::lang_badge(letter, color(kind_color), tint(kind_color, 0.16))
+        }
+        None => Space::new().width(Length::Fixed(0.0)).into(),
     };
 
-    let branch = repo.branch_name().unwrap_or_else(|| "detached HEAD".to_string());
-    let mut contents = row![
-        text(branch)
-            .font(fonts::mono(Weight::Medium))
+    let content = row![
+        Space::new().width(Length::Fixed(TREE_LEFT)),
+        indent_guides(row_data.depth, p),
+        chevron,
+        Space::new().width(Length::Fixed(4.0)),
+        glyph,
+        Space::new().width(Length::Fixed(8.0)),
+        text(row_data.label.clone())
+            .font(fonts::sans(Weight::Medium))
             .size(crate::text_scale::px(15.0))
-            .color(color(p.text_muted))
+            .color(name_color)
+            .wrapping(text::Wrapping::None)
             .width(Length::Fill),
+        trailing,
+        Space::new().width(Length::Fixed(8.0)),
     ]
-    .spacing(8.0)
+    .height(Length::Fill)
     .align_y(Alignment::Center);
 
-    if let Some((ahead, behind)) = state.ahead_behind {
-        contents = contents.push(
-            text(format!("\u{25b2}{ahead} \u{25bc}{behind}"))
-                .font(fonts::mono(Weight::Medium))
-                .size(crate::text_scale::px(15.0))
-                .color(color(p.text_muted)),
+    let is_selected = ctx.selected.as_ref() == Some(&path);
+    let is_drop_target = ctx.drop_target.as_ref() == Some(&path);
+    let is_hovered = ctx.dragging.is_none() && state.tree_hover.as_ref() == Some(&path);
+    let is_cursor = state.tree_focused && state.tree_cursor.as_ref() == Some(&path);
+    let background: Option<Color> = if is_drop_target {
+        Some(tint(p.accent_solid, 0.22))
+    } else if is_selected {
+        Some(color(p.surface_raised))
+    } else if is_hovered {
+        Some(tint(p.surface_raised, 0.6))
+    } else {
+        None
+    };
+    let row_box = container(content).width(Length::Fill).height(Length::Fixed(ctx.row_h)).style(move |_theme| container::Style {
+        background: background.map(Into::into),
+        border: Border {
+            color: if is_cursor || is_drop_target { color(p.border_accent) } else { Color::TRANSPARENT },
+            width: if is_cursor || is_drop_target { 1.0 } else { 0.0 },
+            radius: 3.0.into(),
+        },
+        ..container::Style::default()
+    });
+
+    mouse_area(row_box)
+        .on_press(Message::TreePress(path.clone()))
+        .on_release(Message::TreeDragFinish)
+        .on_right_press(Message::OpenTreeContext(Some(path.clone())))
+        .on_enter(Message::TreeHover(path.clone()))
+        .on_exit(Message::TreeHoverEnd(path))
+        .interaction(if ctx.dragging.is_some() { iced::mouse::Interaction::Grabbing } else { iced::mouse::Interaction::Pointer })
+        .into()
+}
+
+/// The inline "Delete this?" confirmation a keyboard Delete puts in place
+/// of the row — Enter confirms, Esc (or any other key) cancels.
+fn confirm_delete_tree_row(row_data: &TreeRow, ctx: &RowCtx<'_>) -> Element<'static, Message> {
+    let p = ctx.p;
+    let small = |label: &'static str, message: Message, danger: bool| {
+        button(text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(12.0)))
+            .padding([2.0, 8.0])
+            .on_press(message)
+            .style(move |_theme, status| {
+                let hovered = status == button::Status::Hovered;
+                let base = if danger { p.status_danger } else { p.text_muted };
+                button::Style {
+                    background: Some(tint(base, if hovered { 0.3 } else { 0.16 }).into()),
+                    text_color: if danger { color(p.status_danger) } else { color(p.text_strong) },
+                    border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+                    ..button::Style::default()
+                }
+            })
+    };
+    let content = row![
+        Space::new().width(Length::Fixed(TREE_LEFT + row_data.depth as f32 * TREE_INDENT + CHEVRON_W + 4.0)),
+        text(format!("Delete {}?", row_data.label))
+            .font(fonts::sans(Weight::Medium))
+            .size(crate::text_scale::px(14.0))
+            .color(color(p.status_danger))
+            .wrapping(text::Wrapping::None)
+            .width(Length::Fill),
+        small("Cancel", Message::TreeCancelDelete, false),
+        small("Delete", Message::TreeConfirmDelete(row_data.path.clone()), true),
+        Space::new().width(Length::Fixed(4.0)),
+    ]
+    .spacing(6.0)
+    .height(Length::Fill)
+    .align_y(Alignment::Center);
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fixed(ctx.row_h))
+        .style(move |_theme| container::Style {
+            background: Some(tint(p.status_danger, 0.10).into()),
+            border: Border { color: tint(p.status_danger, 0.5), width: 1.0, radius: 3.0.into() },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// The file tree itself: every `visible_rows` row in a scrollable.
+fn tree_list(state: &State, p: Palette) -> Element<'static, Message> {
+    let file_changes: HashMap<PathBuf, ChangeKind> = if state.git_status_in_tree {
+        state.changed_files.iter().map(|e| (e.path.clone(), e.kind)).collect()
+    } else {
+        HashMap::new()
+    };
+    let dir_changes = if state.git_status_in_tree { state::dir_change_kinds(state) } else { HashMap::new() };
+    let ctx = RowCtx {
+        state,
+        selected: state::active_file_path(state),
+        file_changes,
+        dir_changes,
+        drop_target: state::drop_target(state),
+        dragging: state.tree_drag.as_ref().filter(|d| d.moved).map(|d| d.source.as_path()),
+        row_h: state.density.sidebar_row_h(),
+        p,
+    };
+
+    let rows = state::visible_rows(state);
+    let mut elements: Vec<Element<'static, Message>> = Vec::with_capacity(rows.len());
+    for row_data in &rows {
+        let element = match row_data.kind {
+            TreeRowKind::NewDraft | TreeRowKind::RenameDraft => match state.draft.as_ref() {
+                Some(draft) => draft_editor_row(draft, row_data.depth, ctx.row_h, p),
+                None => continue,
+            },
+            TreeRowKind::ConfirmDelete => confirm_delete_tree_row(row_data, &ctx),
+            _ => entry_row(row_data, &ctx),
+        };
+        elements.push(element);
+    }
+    if elements.is_empty() && state.tree_filter.as_deref().is_some_and(|f| !f.trim().is_empty()) {
+        elements.push(
+            container(text("No matching files").font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(14.0)).color(color(p.text_muted)))
+                .padding([8.0, 12.0])
+                .into(),
         );
     }
 
+    // Bottom padding keeps the last rows clear of the floating collapse
+    // button in the sidebar's bottom-left corner.
+    let list = column(elements).padding(Padding {
+        top: state::TREE_PAD_TOP,
+        right: 4.0,
+        bottom: state.density.status_bar_h() + 4.0,
+        left: 4.0,
+    });
+    mouse_area(
+        scrollable(list)
+            .id(state::tree_scroll_id())
+            .on_scroll(|viewport| Message::TreeScrolled(viewport.absolute_offset().y, viewport.bounds().height))
+            .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
+            .style(widgets::scrollbar_style(p))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    // Right-click / drop on empty tree space targets the project root —
+    // a row's own handlers fire first when the pointer is over one.
+    .on_right_press(Message::OpenTreeContext(None))
+    .on_release(Message::TreeDragFinish)
+    .on_enter(Message::TreeAreaHover(true))
+    .on_exit(Message::TreeAreaHover(false))
+    .into()
+}
+
+/// A small square icon button with a hover tooltip — the header's
+/// settings button and the collapsed rail's section buttons.
+fn icon_button(handle: &svg::Handle, message: Message, tip: &'static str, active: bool, size: f32, p: Palette) -> Element<'static, Message> {
+    let handle = handle.clone();
+    let glyph = svg(handle)
+        .width(Length::Fixed(size * 0.55))
+        .height(Length::Fixed(size * 0.55))
+        .style(move |_theme, status| svg::Style {
+            color: Some(if active || status == svg::Status::Hovered { color(p.accent_solid) } else { color(p.text_muted) }),
+        });
+    let b = button(widgets::center_fill(glyph))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .padding(0.0)
+        .on_press(message)
+        .style(move |_theme, status| button::Style {
+            background: if active {
+                Some(tint(p.accent_solid, 0.16).into())
+            } else if status == button::Status::Hovered {
+                Some(color(p.surface_hover).into())
+            } else {
+                None
+            },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+            ..button::Style::default()
+        });
+    widgets::tooltip(b, tip, p)
+}
+
+/// A flat text button for the git row (branch name, ▲/▼ counters).
+fn git_row_button<'a>(content: impl Into<Element<'a, Message>>, message: Message, p: Palette) -> button::Button<'a, Message> {
+    button(content).padding([2.0, 6.0]).on_press(message).style(move |_theme, status| button::Style {
+        background: (status == button::Status::Hovered).then(|| color(p.surface_hover).into()),
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+        ..button::Style::default()
+    })
+}
+
+/// The header's second line: the branch (click to switch) and the
+/// ahead/behind counters (▲ pushes, ▼ pulls), or "No repository".
+fn git_status_row(state: &State, p: Palette) -> Element<'static, Message> {
+    let mono = |label: String, c: Color| text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(14.0)).color(c);
+    let Some(repo) = state.repo.as_ref() else {
+        return container(mono("No repository".into(), color(p.text_muted))).padding([2.0, 6.0]).into();
+    };
+
+    let branch = repo.branch_name().unwrap_or_else(|| "detached HEAD".to_string());
+    let branch_open = state.branch_menu.is_some();
+    let branch_button = git_row_button(
+        row![
+            icon(&BRANCH_ICON, 13.0, color(if branch_open { p.accent_solid } else { p.text_muted })),
+            mono(branch, color(p.text_strong)).wrapping(text::Wrapping::None),
+        ]
+        .spacing(6.0)
+        .align_y(Alignment::Center),
+        Message::ToggleBranchMenu,
+        p,
+    );
+    let mut contents = row![widgets::tooltip(branch_button, "Switch branch", p), Space::new().width(Length::Fill)]
+        .spacing(2.0)
+        .align_y(Alignment::Center);
+
+    if let Some(busy) = state.git_busy {
+        contents = contents.push(mono(busy.to_string(), color(p.text_muted)));
+    } else if let Some((ahead, behind)) = state.ahead_behind {
+        let counter_color = |n: usize| color(if n > 0 { p.accent_solid } else { p.text_muted });
+        let push = git_row_button(mono(format!("\u{25b2}{ahead}"), counter_color(ahead)), Message::GitPush, p);
+        let pull = git_row_button(mono(format!("\u{25bc}{behind}"), counter_color(behind)), Message::GitPull, p);
+        contents = contents.push(widgets::tooltip(push, "Push", p)).push(widgets::tooltip(pull, "Pull (fast-forward only)", p));
+    }
+
     contents.into()
+}
+
+/// The project's initial, for its badge (the header and the collapsed rail).
+fn project_initial(state: &State) -> String {
+    state
+        .root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.chars().find(|c| c.is_alphanumeric()))
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "P".to_string())
 }
 
 fn project_switcher(state: &State, p: Palette) -> Element<'static, Message> {
@@ -327,25 +519,19 @@ fn project_switcher(state: &State, p: Palette) -> Element<'static, Message> {
 
     let header = button(
         row![
-            widgets::lang_badge("PR", badge_fg, badge_bg),
-            column![
-                text(name)
-                    .font(fonts::display(Weight::Semibold))
-                    .size(crate::text_scale::px(19.0))
-                    .color(color(p.text_strong)),
-                text(path_label)
-                    .font(fonts::mono(Weight::Medium))
-                    .size(crate::text_scale::px(16.0))
-                    .color(color(p.text_muted)),
-            ]
-            .spacing(2.0)
-            .width(Length::Fill),
+            widgets::lang_badge(project_initial(state), badge_fg, badge_bg),
+            text(name)
+                .font(fonts::display(Weight::Semibold))
+                .size(crate::text_scale::px(18.0))
+                .color(color(p.text_strong))
+                .wrapping(text::Wrapping::None),
+            icon(&CHEVRON_DOWN, 12.0, color(p.text_muted)),
         ]
         .spacing(8.0)
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([8.0, 10.0])
+    .padding([4.0, 6.0])
     .on_press(Message::ToggleProjects)
     .style(move |_theme, status| {
         let hovered = status == button::Status::Hovered;
@@ -356,25 +542,14 @@ fn project_switcher(state: &State, p: Palette) -> Element<'static, Message> {
                 None
             },
             text_color: color(p.text_strong),
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
             ..button::Style::default()
         }
     });
 
-    let git_row = container(git_status_row(state, p)).padding([0.0, 4.0]);
+    let top = container(widgets::tooltip(header, path_label, p)).width(Length::Fill);
 
-    let block = column![header, git_row].spacing(8.0).padding([12.0, 12.0]);
-
-    container(block)
-        .width(Length::Fill)
-        .style(move |_theme| container::Style {
-            border: Border {
-                color: color(p.border_hairline),
-                width: 0.0,
-                radius: 0.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+    column![top, git_status_row(state, p)].spacing(4.0).padding([8.0, 10.0]).into()
 }
 
 fn project_row(row_data: &state::WelcomeRow, is_current: bool, p: Palette) -> Element<'static, Message> {
@@ -503,7 +678,7 @@ pub fn projects_menu(state: &State, p: Palette) -> Option<Element<'static, Messa
     });
 
     let positioned = container(menu).width(Length::Fill).height(Length::Fill).padding(Padding {
-        top: state.density.title_bar_h() + 78.0,
+        top: state.density.title_bar_h() + 48.0,
         right: 0.0,
         bottom: 0.0,
         left: 12.0,
@@ -769,13 +944,11 @@ fn changes_rows(state: &State, p: Palette) -> Element<'static, Message> {
     .into()
 }
 
-/// A small icon-glyph button (Collapse sidebar / Settings / Expand sidebar)
-/// — same hover-color-swap shape as `header_icon_button`, just a fixed
-/// square rather than that one's header-row cell. Shared by `footer` (the
-/// expanded sidebar's 26px buttons) and `collapsed_rail` (its narrower 24px
-/// ones), so the two don't carry two copies of the same style closure.
+/// A small icon-glyph button (Collapse sidebar / Expand sidebar). Has a
+/// solid background even at rest: the collapse button floats over the
+/// tree's bottom-left corner.
 fn footer_icon_button(label: &'static str, message: Message, size: f32, p: Palette) -> Element<'static, Message> {
-    button(widgets::center_fill(text(label).size(crate::text_scale::px(15.0))))
+    button(widgets::center_fill(text(label).size(crate::text_scale::px((size * 0.62).max(15.0)))))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .padding(0.0)
@@ -783,55 +956,66 @@ fn footer_icon_button(label: &'static str, message: Message, size: f32, p: Palet
         .style(move |_theme, status| {
             let hovered = status == button::Status::Hovered;
             button::Style {
-                background: if hovered {
-                    Some(color(p.surface_raised).into())
-                } else {
-                    None
-                },
+                background: Some(if hovered { color(p.surface_raised) } else { color(p.bg_base) }.into()),
                 text_color: if hovered {
                     color(p.accent_solid)
                 } else {
                     color(p.text_muted)
                 },
+                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
                 ..button::Style::default()
             }
         })
         .into()
 }
 
-fn footer(p: Palette) -> Element<'static, Message> {
-    let collapse = footer_icon_button("\u{ab}", Message::CollapseSidebar, 26.0, p);
-    let settings = footer_icon_button("⚙", Message::ToggleSettings, 26.0, p);
-
-    container(
-        row![collapse, Space::new().width(Length::Fill), settings]
-            .spacing(8.0)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([8.0, 12.0])
-    .into()
+/// The collapse (left) and settings (right) buttons, floating in the
+/// sidebar's bottom corners and vertically centered on the status
+/// bar's band, so they line up with the main panel's bottom bar without a
+/// footer strip of their own.
+fn floating_collapse_button(state: &State, p: Palette) -> Element<'static, Message> {
+    let bar_h = state.density.status_bar_h();
+    let size = (bar_h - 2.0).min(30.0);
+    let collapse = widgets::tooltip(footer_icon_button("\u{ab}", Message::CollapseSidebar, size, p), "Collapse sidebar", p);
+    let settings = icon_button(&SETTINGS_ICON, Message::ToggleSettings, "Settings", state.settings_open, size, p);
+    let settings = container(settings).style(move |_theme| container::Style {
+        background: Some(color(p.bg_base).into()),
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+        ..container::Style::default()
+    });
+    container(row![collapse, Space::new().width(Length::Fill), settings].align_y(Alignment::Center))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(Padding { top: 0.0, right: 10.0, bottom: (bar_h - size) / 2.0, left: 10.0 })
+        .into()
 }
 
-/// The narrow icon rail shown in place of the full sidebar when
-/// `state.sidebar_collapsed` — project glyph, a spacer, Settings, and the
-/// "expand" button, matching the mockup's `sidebarCollapsed` branch.
-fn collapsed_rail(p: Palette) -> Element<'static, Message> {
+/// The narrow activity rail shown in place of the full sidebar when
+/// `state.sidebar_collapsed`: one button per sidebar section (each opens
+/// the sidebar or view on it), then Settings and "expand".
+fn collapsed_rail(state: &State, p: Palette) -> Element<'static, Message> {
     let (badge_fg, badge_bg) = (color(p.accent_solid), tint(p.accent_solid, 0.18));
-    let settings = footer_icon_button("⚙", Message::ToggleSettings, 24.0, p);
-    let expand = footer_icon_button("\u{bb}", Message::ExpandSidebar, 24.0, p);
+    let expand = widgets::tooltip(footer_icon_button("\u{bb}", Message::ExpandSidebar, 24.0, p), "Expand sidebar", p);
+    let search_active = state.active_tab == Some(state::TabKey::Search);
+    let chat_active = state.chat_mode == state::ChatMode::Docked;
+    let changes_tip = if state.changed_files.is_empty() { "Changes" } else { "Changes (uncommitted)" };
 
     let body = column![
-        widgets::lang_badge("PR", badge_fg, badge_bg),
+        widgets::lang_badge(project_initial(state), badge_fg, badge_bg),
         widgets::hline(color(p.border_hairline)),
+        icon_button(&RAIL_FILES, Message::RailOpen(RailTarget::Explorer), "Explorer", false, 30.0, p),
+        icon_button(&RAIL_SEARCH, Message::RailOpen(RailTarget::Search), "Search", search_active, 30.0, p),
+        icon_button(&RAIL_CHANGES, Message::RailOpen(RailTarget::Changes), changes_tip, !state.changed_files.is_empty(), 30.0, p),
+        icon_button(&RAIL_CHAT, Message::RailOpen(RailTarget::Chat), "Assistant", chat_active, 30.0, p),
         Space::new().height(Length::Fill),
-        settings,
+        icon_button(&SETTINGS_ICON, Message::ToggleSettings, "Settings", state.settings_open, 30.0, p),
         widgets::hline(color(p.border_hairline)),
         expand,
     ]
-    .spacing(12.0)
+    .spacing(8.0)
     .align_x(Alignment::Center)
-    .padding([12.0, 0.0]);
+    .padding(Padding { top: 12.0, right: 0.0, bottom: (state.density.status_bar_h() - 24.0) / 2.0, left: 0.0 });
 
     container(body)
         .width(Length::Fixed(40.0))
@@ -853,115 +1037,121 @@ const NEW_FOLDER_ICON: &[u8] = include_bytes!("../../assets/icons/explorer/new-f
 const TERMINAL_ICON: &[u8] = include_bytes!("../../assets/icons/explorer/terminal.svg");
 const OPEN_FOLDER_ICON: &[u8] = include_bytes!("../../assets/icons/explorer/open-folder.svg");
 const COLLAPSE_ALL_ICON: &[u8] = include_bytes!("../../assets/icons/explorer/collapse-all.svg");
+const FILTER_ICON: &[u8] = include_bytes!("../../assets/icons/explorer/filter.svg");
 
-/// A small SVG-icon header button (New file / New folder / Open terminal /
-/// Open project folder / Collapse all). The `svg` widget tracks its own
-/// hover [`svg::Status`] independent of the wrapping `button` (both derive
-/// it from the same cursor-over-bounds check), so its color-filter style
-/// swaps in lockstep with the button's own hover background below.
-fn header_icon_button(icon: &'static [u8], message: Message, p: Palette) -> Element<'static, Message> {
-    button(widgets::center_fill(
+/// A small SVG-icon header button with a tooltip. The `svg` widget tracks
+/// its own hover [`svg::Status`] independent of the wrapping `button`
+/// (both derive it from the same cursor-over-bounds check), so its
+/// color-filter style swaps in lockstep with the button's own hover
+/// background below. `active` keeps it accent-colored (the filter toggle).
+fn header_icon_button(icon: &'static [u8], message: Message, tip: &'static str, active: bool, p: Palette) -> Element<'static, Message> {
+    let b = button(widgets::center_fill(
         svg(svg::Handle::from_memory(icon))
             .width(Length::Fixed(16.0))
             .height(Length::Fixed(16.0))
             .style(move |_theme, status| svg::Style {
-                color: Some(if status == svg::Status::Hovered { color(p.accent_solid) } else { color(p.text_muted) }),
+                color: Some(if active || status == svg::Status::Hovered { color(p.accent_solid) } else { color(p.text_muted) }),
             }),
     ))
-    .width(Length::Fixed(34.0))
-    .height(Length::Fixed(30.0))
+    .width(Length::Fixed(28.0))
+    .height(Length::Fixed(28.0))
     .padding(0.0)
     .on_press(message)
     .style(move |_theme, status| {
         let hovered = status == button::Status::Hovered;
         button::Style {
-            background: if hovered {
+            background: if active {
+                Some(tint(p.accent_solid, 0.16).into())
+            } else if hovered {
                 Some(color(p.surface_hover).into())
             } else {
                 None
             },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
             ..button::Style::default()
         }
-    })
-    .into()
+    });
+    widgets::tooltip(b, tip, p)
 }
 
-/// The tree's "EXPLORER" header row: New file (⌘N) / New folder (⇧⌘N) /
-/// Open terminal / Open project folder (in the OS file manager) / Collapse
-/// all. Deliberately doesn't include the mockup's "More actions ⋯" menu (New
-/// window/Open folder/Save as/…) — that needs a native folder-picker
-/// dependency DevScribe doesn't have yet, tracked separately (see the
-/// roadmap's Phase 9).
-fn explorer_header(p: Palette) -> Element<'static, Message> {
-    row![
+/// The tree's "EXPLORER" header row: Filter / New file (⌘N) / New folder
+/// (⇧⌘N) / Open terminal / Open project folder (in the OS file manager) /
+/// Collapse all.
+fn explorer_header(state: &State, p: Palette) -> Element<'static, Message> {
+    // Six 28px buttons leave no room for the label in a narrow sidebar;
+    // drop it there rather than let it run under the icons.
+    let label: Element<'static, Message> = if state.sidebar_width >= 300.0 {
         text("EXPLORER")
             .font(fonts::mono(Weight::Medium))
             .size(crate::text_scale::px(15.0))
             .color(color(p.text_muted))
-            .width(Length::Fill),
-        header_icon_button(NEW_FILE_ICON, Message::BeginDraft(DraftKind::NewFile), p),
-        header_icon_button(NEW_FOLDER_ICON, Message::BeginDraft(DraftKind::NewFolder), p),
-        header_icon_button(TERMINAL_ICON, Message::OpenTerminal, p),
-        header_icon_button(OPEN_FOLDER_ICON, Message::OpenProjectFolder, p),
-        header_icon_button(COLLAPSE_ALL_ICON, Message::CollapseAllDirs, p),
+            .wrapping(text::Wrapping::None)
+            .width(Length::Fill)
+            .into()
+    } else {
+        Space::new().width(Length::Fill).into()
+    };
+    row![
+        label,
+        header_icon_button(FILTER_ICON, Message::TreeFilterToggle, "Filter files (or just start typing)", state.tree_filter.is_some(), p),
+        header_icon_button(NEW_FILE_ICON, Message::BeginDraft(DraftKind::NewFile), "New file (Ctrl+N)", false, p),
+        header_icon_button(NEW_FOLDER_ICON, Message::BeginDraft(DraftKind::NewFolder), "New folder (Ctrl+Shift+N)", false, p),
+        header_icon_button(TERMINAL_ICON, Message::OpenTerminal, "Open terminal in project", false, p),
+        header_icon_button(OPEN_FOLDER_ICON, Message::OpenProjectFolder, "Open in file manager", false, p),
+        header_icon_button(COLLAPSE_ALL_ICON, Message::CollapseAllDirs, "Collapse all folders", false, p),
     ]
-    .spacing(5.0)
+    .spacing(2.0)
     .align_y(Alignment::Center)
     .padding(Padding {
-        top: 8.0,
-        right: 11.0,
-        bottom: 8.0,
+        top: 6.0,
+        right: 8.0,
+        bottom: 6.0,
         left: 12.0,
     })
     .into()
 }
 
+/// The filter box under the EXPLORER header, while `tree_filter` is `Some`.
+fn filter_row(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    let query = state.tree_filter.as_ref()?;
+    let input = text_input("Filter files\u{2026}  (use / to match paths)", query)
+        .id(state::tree_filter_input_id())
+        .font(fonts::mono(Weight::Medium))
+        .size(crate::text_scale::px(14.0))
+        .padding([4.0, 8.0])
+        .on_input(Message::TreeFilterChanged)
+        .on_submit(Message::TreeFilterSubmit)
+        .style(move |_theme, status| text_input::Style {
+            background: color(p.surface_inset).into(),
+            border: Border {
+                color: if matches!(status, text_input::Status::Focused { .. }) { color(p.border_accent) } else { color(p.border_hairline) },
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            icon: color(p.text_muted),
+            placeholder: color(p.text_muted),
+            value: color(p.text_strong),
+            selection: tint(p.accent_solid, 0.35),
+        });
+    let clear = widgets::tooltip(footer_icon_button("\u{2715}", Message::TreeFilterClear, 24.0, p), "Clear filter (Esc)", p);
+    Some(
+        row![input, clear]
+            .spacing(6.0)
+            .align_y(Alignment::Center)
+            .padding(Padding { top: 0.0, right: 10.0, bottom: 8.0, left: 12.0 })
+            .into(),
+    )
+}
+
 pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
     if state.sidebar_collapsed {
-        return collapsed_rail(p);
+        return collapsed_rail(state, p);
     }
 
-    let selected: Option<&Path> = crate::state::active_editor(state).map(|e| e.path.as_path());
-
-    let row_h = state.density.sidebar_row_h();
-    // Empty (rather than gating the lookup in `node_view`) when the setting
-    // is off, so the tree-rendering code doesn't need to know this toggle
-    // exists at all.
-    let changes: HashMap<PathBuf, ChangeKind> = if state.git_status_in_tree {
-        state.changed_files.iter().map(|e| (e.path.clone(), e.kind)).collect()
-    } else {
-        HashMap::new()
-    };
-    let draft = state.draft.as_ref();
-    let ctx = TreeCtx {
-        selected,
-        collapsed_dirs: &state.collapsed_dirs,
-        changes: &changes,
-        draft,
-    };
-    let mut tree_rows: Vec<Element<'static, Message>> = Vec::new();
-    if draft_targets_dir(draft, &state.root) {
-        tree_rows.push(draft_editor_row(draft.unwrap(), 0, row_h, p));
-    }
-    tree_rows.extend(state.tree.iter().map(|node| node_view(node, 0, p, row_h, &ctx)));
-
-    // Right-click on empty tree space (not landing on any row's own
-    // `mouse_area`) targets the project root — each row's `on_right_press`
-    // captures the event first, so this only fires when the click missed
-    // every row.
-    let tree_view = mouse_area(
-        scrollable(column(tree_rows).padding([8.0, 4.0]))
-            .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
-            .style(widgets::scrollbar_style(p))
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .on_right_press(Message::OpenTreeContext(None));
-
-    // Everything between the two hairlines below the project switcher and
-    // above the footer — the changes header/rows, the Explorer header, and
-    // the file tree — shares one `Fill` region so the tree always gets
-    // whatever the (optional, capped) changes list doesn't use.
+    // Everything below the project switcher — the changes header/rows, the
+    // Explorer header and filter, and the file tree — shares one `Fill`
+    // region so the tree always gets whatever the (optional, capped)
+    // changes list doesn't use.
     let mut middle = column![];
     if let Some(header) = changes_header(state, p) {
         middle = middle.push(header);
@@ -977,20 +1167,21 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
         // just leaving a gap where that section would otherwise be.
         middle = middle.push(clean_tree_row(p)).push(widgets::hline(color(p.border_hairline)));
     }
+    middle = middle.push(explorer_header(state, p));
+    if let Some(filter) = filter_row(state, p) {
+        middle = middle.push(filter);
+    }
     middle = middle
-        .push(explorer_header(p))
         .push(widgets::hline(color(p.border_hairline)))
-        .push(container(tree_view).height(Length::Fill));
+        .push(container(tree_list(state, p)).height(Length::FillPortion(1)));
 
     let body = column![
         project_switcher(state, p),
         widgets::hline(color(p.border_hairline)),
         middle.height(Length::Fill),
-        widgets::hline(color(p.border_hairline)),
-        footer(p),
     ];
 
-    container(body)
+    container(iced::widget::stack![body, floating_collapse_button(state, p)])
         .width(Length::Fixed(state.sidebar_width))
         .height(Length::Fill)
         .style(move |_theme| container::Style {
@@ -998,6 +1189,103 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
             ..container::Style::default()
         })
         .into()
+}
+
+/// The branch switcher dropdown, under the header's branch name.
+pub fn branch_menu(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    let branches = state.branch_menu.as_ref()?;
+    if state.sidebar_collapsed {
+        return None;
+    }
+    let current = state.repo.as_ref().and_then(|r| r.branch_name());
+    let rows: Vec<Element<'static, Message>> = branches
+        .iter()
+        .map(|branch| {
+            let is_current = current.as_deref() == Some(branch.as_str());
+            let mark = if is_current { "\u{2713}" } else { "" };
+            button(
+                row![
+                    text(mark).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(13.0)).color(color(p.accent_solid)).width(Length::Fixed(14.0)),
+                    text(branch.clone()).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(14.0)).wrapping(text::Wrapping::None),
+                ]
+                .spacing(6.0)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([5.0, 8.0])
+            .on_press_maybe((!is_current).then(|| Message::SwitchBranch(branch.clone())))
+            .style(move |_theme, status| button::Style {
+                background: if is_current {
+                    Some(tint(p.accent_solid, 0.16).into())
+                } else if status == button::Status::Hovered {
+                    Some(color(p.bg_base).into())
+                } else {
+                    None
+                },
+                text_color: color(p.text_strong),
+                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+                ..button::Style::default()
+            })
+            .into()
+        })
+        .collect();
+
+    let menu = container(
+        column![
+            text("BRANCHES").font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(11.0)).color(color(p.text_muted)),
+            scrollable(column(rows).spacing(2.0))
+                .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
+                .style(widgets::scrollbar_style(p))
+                .height(Length::Shrink),
+        ]
+        .spacing(6.0)
+        .padding(6.0),
+    )
+    .width(Length::Fixed((state.sidebar_width - 20.0).clamp(200.0, 300.0)))
+    .max_height(360.0)
+    .style(move |_theme| container::Style {
+        background: Some(color(p.surface_raised).into()),
+        border: Border { color: color(p.border_hairline), width: 1.5, radius: 3.0.into() },
+        ..container::Style::default()
+    });
+
+    let positioned = container(menu).width(Length::Fill).height(Length::Fill).padding(Padding {
+        top: state.density.title_bar_h() + 76.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 10.0,
+    });
+    let backdrop = mouse_area(container(Space::new().width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(Length::Fill))
+        .on_press(Message::CloseBranchMenu);
+    Some(iced::widget::stack![backdrop, positioned].into())
+}
+
+/// The label that follows the pointer while dragging a tree entry.
+pub fn drag_ghost(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    let drag = state.tree_drag.as_ref().filter(|d| d.moved)?;
+    let name = drag.source.file_name()?.to_string_lossy().into_owned();
+    let target = state::drop_target(state).map(|t| {
+        let rel = t.strip_prefix(&state.root).unwrap_or(&t).display().to_string();
+        if rel.is_empty() { "project root".to_string() } else { format!("{rel}/") }
+    });
+    let label = match target {
+        Some(target) => format!("{name}  \u{2192}  {target}"),
+        None => name,
+    };
+    let pill = container(text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(13.0)).color(color(p.text_strong)))
+        .padding([4.0, 8.0])
+        .style(move |_theme| container::Style {
+            background: Some(color(p.surface_raised).into()),
+            border: Border { color: color(p.border_accent), width: 1.0, radius: 3.0.into() },
+            ..container::Style::default()
+        });
+    Some(
+        container(pill)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding { top: state.mouse_pos.y + 14.0, right: 0.0, bottom: 0.0, left: state.mouse_pos.x + 14.0 })
+            .into(),
+    )
 }
 
 /// A thin drag handle on the sidebar's right edge — pressing it starts a

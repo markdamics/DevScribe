@@ -730,26 +730,10 @@ pub fn load_earlier_chat_history(state: &State) -> iced::Task<Message> {
     .map(Message::ChatFullHistoryLoaded)
 }
 
-/// Best-effort: tries a handful of common Linux terminal emulators in
-/// turn, launching each with bare `claude` as its command, stopping at the
-/// first one that actually spawns. There's no portable "open the user's
-/// terminal" API to call instead — every desktop environment ships (or
-/// symlinks) a different one, hence the list rather than one guess.
-/// `Command::spawn` here is a detached, fire-and-forget launch (the new
-/// terminal process runs independently of DevScribe) — quick to call
-/// directly from a message handler, no `iced_runtime::task::blocking`
-/// needed the way an actually-blocking operation would.
+/// Opens the user's *default* terminal emulator running bare `claude` —
+/// see `crate::terminal` for how "default" is resolved per platform.
 pub fn launch_terminal_running_claude() -> bool {
-    const CANDIDATES: &[(&str, &[&str])] = &[
-        ("x-terminal-emulator", &["-e", "claude"]),
-        ("gnome-terminal", &["--", "claude"]),
-        ("konsole", &["-e", "claude"]),
-        ("xfce4-terminal", &["-e", "claude"]),
-        ("alacritty", &["-e", "claude"]),
-        ("kitty", &["claude"]),
-        ("xterm", &["-e", "claude"]),
-    ];
-    CANDIDATES.iter().any(|(terminal, args)| std::process::Command::new(terminal).args(*args).spawn().is_ok())
+    crate::terminal::launch_running("claude")
 }
 
 /// Keyed on `(root, session_id, provider, permission_mode, allow_bash,

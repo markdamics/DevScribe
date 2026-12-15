@@ -203,7 +203,7 @@ pub fn placeholder<'a, Message: 'a>(
 /// need if one were available (accessibility pass, item 12).
 pub fn tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-    label: &'a str,
+    label: impl text::IntoFragment<'a>,
     p: Palette,
 ) -> Element<'a, Message> {
     iced::widget::Tooltip::new(

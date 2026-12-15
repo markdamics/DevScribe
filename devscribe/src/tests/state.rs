@@ -1078,7 +1078,7 @@ fn reset_project_scoped_state_clears_everything_tied_to_the_previous_project() {
             query_len_chars: 6,
         }],
         search_elapsed: Duration::from_millis(5),
-        toasts: vec![Toast { id: 0, kind: ToastKind::Success, message: "old".into(), created_at: Instant::now() }],
+        toasts: vec![Toast { id: 0, kind: ToastKind::Success, message: "old".into(), created_at: Instant::now(), action: None }],
         flash: Some(Flash { text: "old".into(), created_at: Instant::now() }),
         ..State::default()
     };
