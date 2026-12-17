@@ -297,8 +297,14 @@ pub enum LspEvent {
     ApplyEdit { label: String, edits: Vec<(Url, Vec<TextEdit>)> },
     /// Binary not found anywhere — the app should auto-install it.
     NeedsInstall,
-    /// The server binary couldn't be spawned, or the connection died.
+    /// The server binary couldn't be spawned, or the connection died
+    /// before `Ready`.
     Unavailable(String),
+    /// The server got to `Ready` and then its connection ended without the
+    /// app asking for that: the process crashed, was killed, or closed its
+    /// pipes. Sent at most once, as the worker's last event. The `String`
+    /// says where the server's stderr log is.
+    Exited(String),
     /// A `$/progress` notification (`textDocument/... ` work-done progress —
     /// rust-analyzer's own "Indexing", "Fetching metadata", etc.), for the
     /// status bar's visual-feedback pass. `percentage`/`message` are
@@ -516,6 +522,36 @@ pub fn rust_analyzer_options(low_memory: bool, cpus: usize) -> serde_json::Value
             "cachePriming": { "numThreads": half.min(2) },
             "check": { "extraArgs": ["--jobs", half.to_string()] },
         })
+    }
+}
+
+/// Sends `LspEvent::Exited` when dropped, unless `disarm`ed. Created once
+/// `run` has sent `Ready`, so every later way out of `run` (the main loop
+/// ending, a request losing its server half way, a notification channel
+/// closing, a panic) reports the server gone without each exit path having
+/// to remember to. `try_send` is enough: each `Sender` clone has its own
+/// guaranteed slot, and if the app already dropped the receiver (the
+/// subscription went away) there is nobody left to tell.
+struct ExitNotice {
+    output: mpsc::Sender<LspEvent>,
+    log_path: PathBuf,
+    armed: bool,
+}
+
+impl ExitNotice {
+    /// The app closed its end on purpose: not a crash.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExitNotice {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .output
+                .try_send(LspEvent::Exited(format!("exited unexpectedly — see {}", self.log_path.display())));
+        }
     }
 }
 
@@ -833,6 +869,7 @@ pub async fn run(
     if output.send(LspEvent::Ready(cmd_tx)).await.is_err() {
         return;
     }
+    let mut exit_notice = ExitNotice { output: output.clone(), log_path: log_path.clone(), armed: true };
 
     // Per-document version counter: `didChange` versions must strictly
     // increase (LSP spec, section 3.1.4) or the server treats the
@@ -908,7 +945,12 @@ pub async fn run(
                 }
             }
             cmd = cmd_rx.next() => {
-                let Some(cmd) = cmd else { break };
+                // The app dropped its sender: the pool entry was reset or
+                // removed, so this ending is expected.
+                let Some(cmd) = cmd else {
+                    exit_notice.disarm();
+                    break;
+                };
                 match cmd {
                     LspCommand::DidOpen { uri, text } => {
                         doc_versions.insert(uri.clone(), 0);

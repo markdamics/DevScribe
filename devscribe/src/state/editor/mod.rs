@@ -19,6 +19,7 @@ mod panes;
 mod open;
 mod lsp_glue;
 mod folding;
+mod md_format;
 
 pub use text_utils::*;
 pub use layout::*;
@@ -29,6 +30,7 @@ pub use find_scroll::*;
 pub use panes::*;
 pub use open::*;
 pub use lsp_glue::*;
+pub use md_format::MdFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorPos {
@@ -123,6 +125,11 @@ pub enum LspStatus {
     Installing,
     Ready,
     Unavailable(String),
+    /// Was `Ready`, then the server's connection ended on its own
+    /// (`LspEvent::Exited`) — a crash, an OOM kill. Kept apart from
+    /// `Unavailable` (never came up) since the fix differs: a restart
+    /// (`Message::RestartLanguageServer`) usually brings it back.
+    Crashed(String),
     /// Turned off via the settings panel's "Enable language servers" toggle —
     /// distinct from `Unavailable` (a failed spawn/handshake) so the status
     /// bar doesn't imply something went wrong when the user asked for this.
@@ -148,6 +155,7 @@ impl LspStatus {
             LspStatus::Installing => (p.text_muted, format!("installing {server_name}\u{2026}")),
             LspStatus::Ready => (p.status_success, format!("{server_name} ready")),
             LspStatus::Unavailable(reason) => (p.status_warning, format!("{server_name} unavailable ({reason})")),
+            LspStatus::Crashed(_) => (p.status_danger, format!("{server_name} crashed")),
             LspStatus::Disabled => (p.text_muted, format!("{server_name} disabled")),
         }
     }

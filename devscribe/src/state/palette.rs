@@ -45,6 +45,9 @@ pub enum PaletteAction {
     OpenInNotes(PathBuf),
     /// Markdown Notes: switch the Edit/Split/Preview layout.
     SetMdLayout(MdLayout),
+    /// Markdown Notes: a toolbar/sidebar action, run as its own message
+    /// (folder sidebar, scroll sync, formatting).
+    Notes(Box<Message>),
     /// The palette's `:N` syntax — see `filtered_palette_entries`. `N` is
     /// 1-based, matching the gutter's own line numbers.
     GoToLine(usize),
@@ -78,6 +81,9 @@ pub enum PaletteAction {
     UnfoldAll,
     /// Roadmap item 14's quick-fix — see `EditorState::remove_unused_imports`.
     RemoveUnusedImports,
+    /// Restarts the active file's language server — see
+    /// `Message::RestartLanguageServer`.
+    RestartLanguageServer(LspKey),
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +174,7 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
         PaletteAction::NewUntitledFile => begin_untitled_buffer(state),
         PaletteAction::OpenInNotes(path) => spawn_notes_window(state, Some(path)),
         PaletteAction::SetMdLayout(layout) => set_md_layout(state, layout),
+        PaletteAction::Notes(message) => return update_impl(state, *message),
         PaletteAction::GoToLine(line) => return goto_line(state, line),
         PaletteAction::ToggleBookmarkAtCursor => {
             if let Some(path) = active_file_path(state)
@@ -195,6 +202,7 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
         PaletteAction::FoldAll => return update(state, Message::FoldAll),
         PaletteAction::UnfoldAll => return update(state, Message::UnfoldAll),
         PaletteAction::RemoveUnusedImports => return update(state, Message::RemoveUnusedImports),
+        PaletteAction::RestartLanguageServer(key) => return update(state, Message::RestartLanguageServer(key)),
     }
     iced::Task::none()
 }
@@ -334,6 +342,14 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
             if !editor.folded.is_empty() {
                 entries.push(PaletteEntry { label: "Unfold All".to_string(), action: PaletteAction::UnfoldAll });
             }
+            // Whatever its state: restarting is also the way out of a
+            // crashed or wedged server.
+            if let Some(key) = lsp_key_for(state, &path).filter(|key| state.lsp_servers.contains_key(key)) {
+                entries.push(PaletteEntry {
+                    label: format!("Restart Language Server ({})", key.1.command()),
+                    action: PaletteAction::RestartLanguageServer(key),
+                });
+            }
             if lsp_ready_for(state, &path) {
                 entries.push(PaletteEntry {
                     label: "Format Document".to_string(),
@@ -445,6 +461,38 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
                 label: format!("Notes: {} layout", layout.label()),
                 action: PaletteAction::SetMdLayout(layout),
             });
+        }
+        let notes = |label: &str, message: Message| PaletteEntry { label: label.to_string(), action: PaletteAction::Notes(Box::new(message)) };
+        entries.push(notes(
+            if state.notes_sidebar_open { "Notes: Hide folder sidebar" } else { "Notes: Show folder sidebar" },
+            Message::NotesToggleSidebar,
+        ));
+        entries.push(notes("Notes: Choose notes folder\u{2026}", Message::NotesChooseFolder));
+        if state.notes_folder.is_some() {
+            entries.push(notes("Notes: New note in notes folder", Message::NotesNewInFolder));
+        }
+        entries.push(notes(
+            if state.notes_scroll_sync { "Notes: Turn off Split scroll sync" } else { "Notes: Turn on Split scroll sync" },
+            Message::MdToggleScrollSync,
+        ));
+        for (label, format) in [
+            ("Format: Bold", MdFormat::Bold),
+            ("Format: Italic", MdFormat::Italic),
+            ("Format: Strikethrough", MdFormat::Strikethrough),
+            ("Format: Inline code", MdFormat::InlineCode),
+            ("Format: Link", MdFormat::Link),
+            ("Format: Heading 1", MdFormat::Heading(1)),
+            ("Format: Heading 2", MdFormat::Heading(2)),
+            ("Format: Heading 3", MdFormat::Heading(3)),
+            ("Format: Bulleted list", MdFormat::BulletList),
+            ("Format: Numbered list", MdFormat::NumberedList),
+            ("Format: Task list", MdFormat::TaskList),
+            ("Format: Quote", MdFormat::Quote),
+            ("Format: Code block", MdFormat::CodeBlock),
+            ("Format: Horizontal rule", MdFormat::Rule),
+            ("Format: Table", MdFormat::Table),
+        ] {
+            entries.push(notes(label, Message::MdFormat(format)));
         }
     } else if let Some(path) = active_file_path(state).filter(|p| is_markdown_path(p) && p.is_absolute()) {
         entries.push(PaletteEntry {

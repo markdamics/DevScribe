@@ -185,3 +185,30 @@ fn semantic_token_kinds() {
     assert_eq!(semantic_token_kind("operator", &[]), None);
     assert_eq!(semantic_token_kind("unresolvedReference", &[]), None);
 }
+
+#[test]
+fn exit_notice_reports_exited_when_dropped_armed() {
+    let (tx, mut rx) = mpsc::channel(1);
+    drop(ExitNotice { output: tx, log_path: PathBuf::from("/tmp/rust.stderr.log"), armed: true });
+    match rx.try_next() {
+        Ok(Some(LspEvent::Exited(reason))) => assert!(reason.contains("/tmp/rust.stderr.log"), "{reason}"),
+        other => panic!("expected Exited, got {other:?}"),
+    }
+}
+
+#[test]
+fn exit_notice_stays_silent_once_disarmed() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let mut notice = ExitNotice { output: tx, log_path: PathBuf::from("/tmp/x.log"), armed: true };
+    notice.disarm();
+    drop(notice);
+    // Channel closed with nothing in it.
+    assert!(matches!(rx.try_next(), Ok(None)));
+}
+
+#[test]
+fn exit_notice_does_not_panic_when_the_app_is_gone() {
+    let (tx, rx) = mpsc::channel(1);
+    drop(rx);
+    drop(ExitNotice { output: tx, log_path: PathBuf::from("/tmp/x.log"), armed: true });
+}

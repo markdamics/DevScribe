@@ -6475,3 +6475,106 @@ fn tab_bar_viewport_reports_which_ends_hide_tabs() {
     let vp = TabBarViewport { offset: 200.0, width: 300.0, content_width: 500.0 };
     assert!(vp.hidden_left() && !vp.hidden_right());
 }
+
+#[test]
+fn exited_after_ready_marks_the_server_crashed_and_drops_its_connection() {
+    let (_files, mut state, rs, _py) = two_language_project("lsp-crash");
+    open_or_focus_file(&mut state, rs.clone());
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let (tx, _rx) = mpsc::channel(16);
+    state.lsp_servers.insert(key.clone(), LspServer::ready_for_test().with_sender_for_test(tx));
+    assert!(lsp_ready_for(&state, &rs));
+
+    let _ = update_impl(&mut state, Message::Lsp(key.clone(), LspEvent::Exited("exited unexpectedly — see log".into())));
+
+    assert!(matches!(&state.lsp_servers[&key].status, LspStatus::Crashed(reason) if reason.contains("see log")));
+    assert!(!lsp_ready_for(&state, &rs), "a crashed server must not be sent requests");
+    assert!(state.toasts.iter().any(|t| t.message.contains("rust-analyzer crashed")));
+    let (_, label) = active_lsp_status(&state).describe(active_server_name(&state), active_palette(&state));
+    assert_eq!(label, "rust-analyzer crashed");
+}
+
+#[test]
+fn exited_from_a_worker_that_was_already_restarted_is_ignored() {
+    let (_files, mut state, _rs, _py) = two_language_project("lsp-crash-stale");
+    let key = (state.root.clone(), LspLanguage::Rust);
+    state.lsp_servers.insert(key.clone(), LspServer::starting_for_test());
+
+    let _ = update_impl(&mut state, Message::Lsp(key.clone(), LspEvent::Exited("old worker".into())));
+
+    assert!(matches!(state.lsp_servers[&key].status, LspStatus::Starting));
+    assert!(state.toasts.is_empty());
+}
+
+#[test]
+fn restarting_a_server_gives_it_a_new_worker_and_starts_it_over() {
+    let (_files, mut state, rs, _py) = two_language_project("lsp-restart");
+    open_or_focus_file(&mut state, rs.clone());
+    let key = (state.root.clone(), LspLanguage::Rust);
+    state.lsp_servers.insert(key.clone(), LspServer::ready_for_test());
+    let _ = update_impl(&mut state, Message::Lsp(key.clone(), LspEvent::Exited("boom".into())));
+    let before = state.lsp_servers[&key].restart_token_for_test();
+
+    let _ = update_impl(&mut state, Message::RestartLanguageServer(key.clone()));
+
+    let server = &state.lsp_servers[&key];
+    assert_eq!(server.restart_token_for_test(), before + 1, "a new token changes the subscription key");
+    assert!(matches!(server.status, LspStatus::Starting));
+}
+
+#[test]
+fn restarting_a_server_not_in_the_pool_does_nothing() {
+    let (_files, mut state, _rs, _py) = two_language_project("lsp-restart-missing");
+    let key = (state.root.clone(), LspLanguage::Rust);
+    let _ = update_impl(&mut state, Message::RestartLanguageServer(key.clone()));
+    assert!(!state.lsp_servers.contains_key(&key));
+}
+
+#[test]
+fn background_servers_are_counted_apart_from_the_active_one() {
+    let (_files, mut state, rs, _py) = two_language_project("lsp-background");
+    open_or_focus_file(&mut state, rs.clone());
+    let root = state.root.clone();
+    // The active server's own trouble isn't the background chip's business.
+    state.lsp_servers.insert((root.clone(), LspLanguage::Rust), LspServer::starting_for_test());
+    state.lsp_servers.insert((root.clone(), LspLanguage::Python), LspServer::ready_for_test().with_progress_for_test("1", "Indexing"));
+    state.lsp_servers.insert((root.clone(), LspLanguage::Cpp), LspServer::ready_for_test());
+    state.lsp_servers.insert((PathBuf::from("/other"), LspLanguage::Java), LspServer::ready_for_test());
+    let java = (PathBuf::from("/other"), LspLanguage::Java);
+    let _ = update_impl(&mut state, Message::Lsp(java, LspEvent::Exited("boom".into())));
+
+    assert_eq!(background_lsp(&state), BackgroundLsp { count: 3, failed: 1, busy: 1 });
+}
+
+#[test]
+fn server_summaries_list_the_active_one_first_then_this_project_then_others() {
+    let (_files, mut state, _rs, py) = two_language_project("lsp-summaries");
+    open_or_focus_file(&mut state, py.clone());
+    let root = state.root.clone();
+    state.lsp_servers.insert((PathBuf::from("/other"), LspLanguage::Cpp), LspServer::ready_for_test());
+    state.lsp_servers.insert((root.clone(), LspLanguage::Rust), LspServer::ready_for_test());
+    state.lsp_servers.insert((root.clone(), LspLanguage::Python), LspServer::ready_for_test());
+
+    let summaries = lsp_server_summaries(&state);
+    let order: Vec<_> = summaries.iter().map(|s| (s.key.1, s.active, s.other_project)).collect();
+    assert_eq!(
+        order,
+        vec![(LspLanguage::Python, true, false), (LspLanguage::Rust, false, false), (LspLanguage::Cpp, false, true)]
+    );
+
+    state.lsp_enabled = false;
+    assert!(lsp_server_summaries(&state).is_empty(), "nothing to list with servers switched off");
+}
+
+#[test]
+fn palette_offers_restarting_the_active_files_server_once_it_exists() {
+    let (_files, mut state, rs, _py) = two_language_project("lsp-palette-restart");
+    open_or_focus_file(&mut state, rs.clone());
+    let label = "Restart Language Server (rust-analyzer)";
+    assert!(!all_palette_entries(&state).iter().any(|e| e.label == label), "no server yet, nothing to restart");
+
+    let key = (state.root.clone(), LspLanguage::Rust);
+    state.lsp_servers.insert(key.clone(), LspServer::ready_for_test());
+    let _ = update_impl(&mut state, Message::Lsp(key, LspEvent::Exited("boom".into())));
+    assert!(all_palette_entries(&state).iter().any(|e| e.label == label), "offered for a crashed server too");
+}

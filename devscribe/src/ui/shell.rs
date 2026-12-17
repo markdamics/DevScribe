@@ -1,4 +1,5 @@
 use devscribe_core::lsp::DiagnosticSeverity;
+use devscribe_core::diff::GutterMark;
 use devscribe_core::theme::Palette;
 use iced::font::Weight;
 use iced::widget::{button, canvas, column, container, mouse_area, responsive, row, scrollable, text, Space};
@@ -135,6 +136,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     let incline_hidden = first_visible == view.cursor.line;
     let show_incline = state.split_tab.is_some() && matches!(pane, Pane::Primary | Pane::Split) && !incline_hidden;
     let leader_active = state.leader.is_some();
+    let markdown_keys = state.app_mode == state::AppMode::Markdown && pane == Pane::Primary;
     let focus_request = state.focus_request;
     let diff_overlay = state.diff_overlay;
     let scroll_offset = view.scroll_offset;
@@ -219,6 +221,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
             smooth_scrolling,
             smooth_caret,
             sticky_scopes: sticky_scopes.clone(),
+            markdown_keys,
         };
 
         // Unwrapped: at least the pane's own width (`size.width`, from
@@ -288,6 +291,16 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         let find_rows: Vec<usize> =
             find_matches.iter().map(|&(start, _)| row_for_line(document.line_col(start).0)).collect();
         let bookmark_rows: Vec<usize> = bookmarks.iter().map(|&line| row_for_line(line)).collect();
+        let change_spans = overview_ruler::change_spans(gutter_marks.iter().enumerate().filter_map(|(line, mark)| {
+            let kind = match mark.as_ref()? {
+                GutterMark::Added => overview_ruler::ChangeKind::Added,
+                GutterMark::Modified { .. } => overview_ruler::ChangeKind::Modified,
+                GutterMark::RemovedAbove { .. } => overview_ruler::ChangeKind::Removed,
+            };
+            let start = row_for_line(line);
+            let end = if wrap_offsets.is_empty() { line + 1 } else { row_for_line(line + 1) };
+            Some((start, end, kind))
+        }));
 
         let ruler = canvas(overview_ruler::OverviewRuler {
             palette: p,
@@ -300,6 +313,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
             diagnostic_rows,
             find_rows,
             bookmark_rows,
+            change_spans,
         })
         .width(Length::Fixed(overview_ruler::WIDTH))
         .height(Length::Fill);

@@ -195,6 +195,10 @@ pub struct EditorCanvas {
     /// the same thing, and `first_visible_line`'s plain scroll-offset math
     /// doesn't account for that.
     pub sticky_scopes: Vec<(String, usize)>,
+    /// The Markdown Notes window: Ctrl+B / Ctrl+I / Ctrl+Shift+K /
+    /// Ctrl+Shift+X format text (`Message::MdFormat`) instead of falling
+    /// through to the app-wide shortcuts.
+    pub markdown_keys: bool,
 }
 
 /// Local interaction state, plus the tessellated-geometry cache — neither is
@@ -796,6 +800,24 @@ impl EditorCanvas {
                 }
                 _ => None,
             };
+        }
+
+        if self.markdown_keys
+            && modifiers.command()
+            && !modifiers.alt()
+            && let Key::Character(c) = key.as_ref()
+        {
+            use crate::state::MdFormat;
+            let format = match (c.to_ascii_lowercase().as_str(), modifiers.shift()) {
+                ("b", false) => Some(MdFormat::Bold),
+                ("i", false) => Some(MdFormat::Italic),
+                ("k", true) => Some(MdFormat::Link),
+                ("x", true) => Some(MdFormat::Strikethrough),
+                _ => None,
+            };
+            if let Some(format) = format {
+                return publish(Message::MdFormat(format));
+            }
         }
 
         if modifiers.command()

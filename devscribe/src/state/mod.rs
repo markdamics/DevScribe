@@ -779,6 +779,21 @@ pub struct State {
     /// Edit/Split/Preview for the Notes window's content area. Persisted
     /// (`Settings::notes_layout`); unused in `AppMode::Code`.
     pub md_layout: MdLayout,
+    /// The Notes folder sidebar's root (`Settings::notes_folder`).
+    pub notes_folder: Option<PathBuf>,
+    /// Whether the Notes window shows its folder sidebar (persisted).
+    pub notes_sidebar_open: bool,
+    /// Split-layout scroll sync on/off (persisted).
+    pub notes_scroll_sync: bool,
+    /// The last scan of `notes_folder` — see `notes::scan_notes_folder`.
+    pub notes_entries: Vec<NotesEntry>,
+    /// Sidebar folders the user folded shut.
+    pub notes_collapsed: HashSet<PathBuf>,
+    /// The sidebar's filter box.
+    pub notes_filter: String,
+    /// Where Split's editor and preview were last lined up — see
+    /// `notes::MdScrollSync`.
+    pub md_scroll_sync: MdScrollSync,
     /// Spaces inserted per `Tab`/removed per `Shift+Tab` — see
     /// `EditorState::indent`/`dedent`.
     pub tab_size: u8,
@@ -1153,6 +1168,13 @@ impl Default for State {
             markdown_preview_zoom: settings.markdown_preview_zoom,
             app_mode: AppMode::Code,
             md_layout: settings.notes_layout,
+            notes_folder: settings.notes_folder,
+            notes_sidebar_open: settings.notes_sidebar,
+            notes_scroll_sync: settings.notes_scroll_sync,
+            notes_entries: Vec::new(),
+            notes_collapsed: HashSet::new(),
+            notes_filter: String::new(),
+            md_scroll_sync: MdScrollSync::default(),
             tab_size: settings.tab_size,
             show_line_numbers: settings.show_line_numbers,
             word_wrap: settings.word_wrap,
@@ -1231,6 +1253,8 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     let tab_layout_before = tab_bar_layout_signature(state);
     let active_file_before = active_file_path(state);
     let mut task = update_impl(state, message);
+    // Split's preview follows the editor however the editor got scrolled.
+    task = iced::Task::batch([task, sync_preview_to_editor(state)]);
     // The tree follows the active file (when that setting is on).
     if let Some(path) = active_file_path(state)
         && active_file_before.as_ref() != Some(&path)
@@ -1428,6 +1452,34 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             return iced::Task::perform(save_file_dialog(dir, name), move |chosen| Message::SaveAsResult(path, chosen));
         }
         Message::SetMdLayout(layout) => set_md_layout(state, layout),
+        Message::MdFormat(format) => return apply_format(state, format),
+        Message::MdPreviewScrolled(scroll) => return sync_editor_to_preview(state, scroll),
+        Message::MdToggleScrollSync => toggle_scroll_sync(state),
+        Message::NotesToggleSidebar => return toggle_notes_sidebar(state),
+        Message::NotesChooseFolder => {
+            let start = state.notes_folder.clone().or_else(|| notes_dialog_dir(state));
+            return iced::Task::perform(pick_notes_folder(start), Message::NotesFolderPicked);
+        }
+        Message::NotesFolderPicked(Some(dir)) => return set_notes_folder(state, dir),
+        Message::NotesFolderPicked(None) => {}
+        Message::NotesFolderScanned(root, entries) => {
+            if state.notes_folder.as_ref() == Some(&root) {
+                state.notes_entries = entries;
+            }
+        }
+        Message::NotesFolderChanged(events) => return notes_folder_changed(state, &events),
+        Message::NotesRescan => return rescan_notes_folder(state),
+        Message::NotesToggleDir(path) => {
+            if !state.notes_collapsed.remove(&path) {
+                state.notes_collapsed.insert(path);
+            }
+        }
+        Message::NotesFilterChanged(filter) => state.notes_filter = filter,
+        Message::NotesOpenFile(path) => {
+            open_notes(state, vec![path]);
+            persist_session(state);
+        }
+        Message::NotesNewInFolder => return new_note_in_folder(state),
         Message::OpenInNotes(path) => {
             state.tab_ctx_menu = None;
             state.palette_open = false;
@@ -1916,7 +1968,14 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 // the sidebar is collapsed, same reasoning `shell.rs`'s own
                 // `body` row construction uses to decide whether to include
                 // that handle at all.
-                let left_offset = if state.sidebar_collapsed { 0.0 } else { state.sidebar_width + 4.0 };
+                let left_offset = match state.app_mode {
+                    // The Notes window has no project sidebar, only its own
+                    // folder sidebar (plus a 1px rule).
+                    AppMode::Markdown if state.notes_sidebar_open => NOTES_SIDEBAR_WIDTH + 1.0,
+                    AppMode::Markdown => 0.0,
+                    AppMode::Code if state.sidebar_collapsed => 0.0,
+                    AppMode::Code => state.sidebar_width + 4.0,
+                };
                 state.split_primary_width = (x - left_offset).clamp(SPLIT_MIN_WIDTH, SPLIT_MAX_WIDTH);
             }
         }
@@ -2724,7 +2783,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     }
                 }
                 // Lifecycle events were all handled by `handle_lsp_lifecycle`.
-                LspEvent::Ready(_) | LspEvent::Progress { .. } | LspEvent::NeedsInstall | LspEvent::Unavailable(_) => {}
+                LspEvent::Ready(_) | LspEvent::Progress { .. } | LspEvent::NeedsInstall | LspEvent::Unavailable(_) | LspEvent::Exited(_) => {}
             },
         },
         Message::CopilotCompletion(event) => match event {
@@ -3789,6 +3848,11 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::LspIdleTick => prune_idle_lsp_servers(state),
+        // No toast: the indicator flips to "starting…" and `Ready` toasts
+        // once it's back.
+        Message::RestartLanguageServer(key) => {
+            restart_lsp_server(state, &key);
+        }
         Message::HighlightsReady(result) => {
             let path = result.path.clone();
             if let Some(editor) = find_editor_mut(state, &path) {

@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.4.4-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.5.0-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -107,7 +107,7 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 
 ### Markdown Notes
 
-DevScribe also has a separate, distraction-free window just for Markdown, called **DevScribe Notes**. It has no project, sidebar, git, chat or language servers, only your notes.
+DevScribe also has a separate, distraction-free window just for Markdown, called **DevScribe Notes**. It has no project, git, chat or language servers, only your notes.
 
 <p align="center">
   <img src="docs/markdown_notes/preview_1.3.7.png" alt="DevScribe Notes in Preview layout" width="100%">
@@ -130,9 +130,30 @@ DevScribe also has a separate, distraction-free window just for Markdown, called
 
 `Ctrl+E` cycles Preview → Edit → Split, and `Ctrl+\` toggles Split. You can also use the toolbar switch or the "Notes: … layout" palette commands. Your choice is remembered between sessions.
 
+In Split, the editor and the preview scroll together, lined up heading by heading. Scroll either side and the other follows. **Sync** in the toolbar turns this off.
+
+**Formatting**
+
+While the editor is showing (Edit or Split), a formatting bar sits under the tabs:
+
+| Button | Does | Key |
+|---|---|---|
+| **B** / *I* / S | Bold, italic, strikethrough | `Ctrl+B`, `Ctrl+I`, `Ctrl+Shift+X` |
+| `` `code` `` | Inline code | |
+| Link | `[text](url)`, with the next part to type already selected | `Ctrl+Shift+K` |
+| H1 · H2 · H3 | Heading level | |
+| List · 1. List · Task · Quote | Bullets, numbering, `- [ ]` tasks, `>` quotes | |
+| ` ``` ` · ― · Table | Code block, horizontal rule, table template | |
+
+Inline styles act on the selection, or on the word under the caret if nothing is selected. Line styles act on every selected line. Each button toggles, so pressing it again removes the formatting, and each action is a single undo step. They're also in the palette as "Format: …".
+
+**Notes folder**
+
+**Files** in the toolbar (`Ctrl+Shift+E`) opens a sidebar for a folder of notes. Choose a folder once and the sidebar shows every Markdown file in it, subfolders included, as a tree you can fold. You can filter by name or path, and `+` creates a new note in the folder. The list updates by itself when files change on disk. Open and Save As also start in this folder for notes that haven't been saved yet.
+
 **In the window**
 
-- New, Open, Save and Save As (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`). New notes start as `Untitled-N.md`, and Open/Save As start in the current note's folder or `~/Documents`
+- New, Open, Save and Save As (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`). New notes start as `Untitled-N.md`, and Open/Save As start in the current note's folder, then the notes folder, then `~/Documents`
 - The preview has an outline (table of contents), heading-anchor and relative-file links, local images and zoom
 - Find in the note (`Ctrl+F`), plus Copy to copy the Markdown source
 - **Code** opens the note's folder as a project in the DevScribe code editor. The tab menu has the same option, along with Copy Path

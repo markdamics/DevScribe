@@ -2,8 +2,9 @@
 //! next to the scrollable rather than inside it, mapping the *whole* file
 //! to one glance (roadmap item 11) — the default `scrollable` scrollbar
 //! only communicates position via thumb size/offset, and shows nothing
-//! about *where* errors, warnings, search matches, or bookmarks sit
-//! elsewhere in the file. A translucent band tracks the currently visible
+//! about *where* errors, warnings, search matches, bookmarks, or
+//! uncommitted git changes sit elsewhere in the file. Three lanes, left to
+//! right: git changes, then find hits and bookmarks, then diagnostics. A translucent band tracks the currently visible
 //! region; clicking or dragging anywhere on the strip jumps straight there.
 //!
 //! Every row index this module is handed (`cursor_row`, `diagnostic_rows`,
@@ -42,6 +43,45 @@ pub struct OverviewRuler {
     pub diagnostic_rows: Vec<(usize, DiagnosticSeverity)>,
     pub find_rows: Vec<usize>,
     pub bookmark_rows: Vec<usize>,
+    /// Uncommitted changes against `HEAD`, already merged into runs by
+    /// [`change_spans`] so a long added block draws as one bar.
+    pub change_spans: Vec<ChangeSpan>,
+}
+
+/// What kind of git change a [`ChangeSpan`] covers. Mirrors
+/// `devscribe_core::diff::GutterMark` without carrying its HEAD text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    /// `HEAD` lines were deleted just above `start` — drawn as a thin tick
+    /// rather than a bar, since nothing in the buffer is left to span.
+    Removed,
+}
+
+/// Visual rows `start..end` (end exclusive) of one kind of change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangeSpan {
+    pub start: usize,
+    pub end: usize,
+    pub kind: ChangeKind,
+}
+
+/// Merges per-line changes into runs. `lines` yields `(start_row, end_row,
+/// kind)` per changed buffer line in ascending order — `end_row` exceeds
+/// `start_row + 1` when word wrap gives the line several visual rows. A
+/// span extends while the next line is the same kind and starts exactly
+/// where it ends; `Removed` never merges, it's a point marker.
+pub fn change_spans(lines: impl IntoIterator<Item = (usize, usize, ChangeKind)>) -> Vec<ChangeSpan> {
+    let mut spans: Vec<ChangeSpan> = Vec::new();
+    for (start, end, kind) in lines {
+        let end = end.max(start + 1);
+        match spans.last_mut() {
+            Some(last) if kind != ChangeKind::Removed && last.kind == kind && last.end == start => last.end = end,
+            _ => spans.push(ChangeSpan { start, end, kind }),
+        }
+    }
+    spans
 }
 
 impl OverviewRuler {
@@ -134,6 +174,21 @@ impl canvas::Program<Message> for OverviewRuler {
             );
         }
 
+        // Git lane (left edge), drawn first so find/bookmark ticks sit on
+        // top of it where they'd otherwise touch.
+        for span in &self.change_spans {
+            let y = self.row_fraction(span.start) * bounds.height;
+            let (c, height) = match span.kind {
+                ChangeKind::Added | ChangeKind::Modified => {
+                    let bottom = self.row_fraction(span.end) * bounds.height;
+                    let c = if span.kind == ChangeKind::Added { p.status_success } else { p.status_warning };
+                    (c, (bottom - y).max(2.0))
+                }
+                ChangeKind::Removed => (p.status_danger, 2.0),
+            };
+            frame.fill(&Path::rectangle(Point::new(0.0, y), Size::new(3.0, height)), color(c));
+        }
+
         for &(row, severity) in &self.diagnostic_rows {
             let y = self.row_fraction(row) * bounds.height;
             let c = if severity == DiagnosticSeverity::ERROR { p.status_danger } else { p.status_warning };
@@ -141,11 +196,11 @@ impl canvas::Program<Message> for OverviewRuler {
         }
         for &row in &self.find_rows {
             let y = self.row_fraction(row) * bounds.height;
-            frame.fill(&Path::rectangle(Point::new(2.0, y), Size::new(5.0, 2.0)), color(p.status_info));
+            frame.fill(&Path::rectangle(Point::new(4.0, y), Size::new(5.0, 2.0)), color(p.status_info));
         }
         for &row in &self.bookmark_rows {
             let y = self.row_fraction(row) * bounds.height;
-            frame.fill(&Path::rectangle(Point::new(2.0, y), Size::new(5.0, 2.0)), color(p.accent_solid));
+            frame.fill(&Path::rectangle(Point::new(4.0, y), Size::new(5.0, 2.0)), color(p.accent_solid));
         }
 
         // The cursor's own row, drawn last (on top) and spanning the full
@@ -187,7 +242,46 @@ mod tests {
             diagnostic_rows: Vec::new(),
             find_rows: Vec::new(),
             bookmark_rows: Vec::new(),
+            change_spans: Vec::new(),
         }
+    }
+
+    #[test]
+    fn change_spans_merges_adjacent_lines_of_the_same_kind() {
+        use ChangeKind::*;
+        let spans = change_spans([(3, 4, Added), (4, 5, Added), (5, 6, Added), (9, 10, Modified)]);
+        assert_eq!(
+            spans,
+            vec![ChangeSpan { start: 3, end: 6, kind: Added }, ChangeSpan { start: 9, end: 10, kind: Modified }]
+        );
+    }
+
+    #[test]
+    fn change_spans_splits_on_a_kind_change_or_a_gap() {
+        use ChangeKind::*;
+        let spans = change_spans([(0, 1, Added), (1, 2, Modified), (4, 5, Modified)]);
+        assert_eq!(spans.len(), 3);
+    }
+
+    #[test]
+    fn change_spans_never_merges_removals() {
+        use ChangeKind::*;
+        let spans = change_spans([(2, 3, Removed), (3, 4, Removed)]);
+        assert_eq!(spans.len(), 2);
+    }
+
+    #[test]
+    fn change_spans_follows_wrapped_lines_across_several_rows() {
+        use ChangeKind::*;
+        // Line A wraps onto rows 10..13; line B (row 13) continues the run.
+        let spans = change_spans([(10, 13, Added), (13, 14, Added)]);
+        assert_eq!(spans, vec![ChangeSpan { start: 10, end: 14, kind: Added }]);
+    }
+
+    #[test]
+    fn change_spans_is_at_least_one_row_tall() {
+        let spans = change_spans([(7, 7, ChangeKind::Modified)]);
+        assert_eq!(spans[0].end, 8);
     }
 
     #[test]

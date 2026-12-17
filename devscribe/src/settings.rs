@@ -66,6 +66,13 @@ pub struct Settings {
     /// Which of Edit/Split/Preview the Markdown Notes window shows — see
     /// `state::MdLayout`.
     pub notes_layout: crate::state::MdLayout,
+    /// The Notes window's folder sidebar root — `None` until one is chosen.
+    pub notes_folder: Option<PathBuf>,
+    /// Whether the Notes window shows its folder sidebar.
+    pub notes_sidebar: bool,
+    /// Whether the Notes window's Split layout keeps the preview scrolled
+    /// alongside the editor (and vice versa).
+    pub notes_scroll_sync: bool,
     pub git_status_in_tree: bool,
     pub show_hidden_files: bool,
     /// Show single-child folder chains in the tree as one `a/b/c` row.
@@ -138,6 +145,9 @@ impl Default for Settings {
             editor_font_size: crate::state::EDITOR_FONT_SIZE_DEFAULT,
             markdown_preview_zoom: crate::state::MARKDOWN_PREVIEW_ZOOM_DEFAULT,
             notes_layout: crate::state::MdLayout::Preview,
+            notes_folder: None,
+            notes_sidebar: false,
+            notes_scroll_sync: true,
             git_status_in_tree: true,
             show_hidden_files: false,
             compact_folders: true,
@@ -220,6 +230,12 @@ struct SettingsFile {
     markdown_preview_zoom: f32,
     #[serde(default)]
     notes_layout: String,
+    #[serde(default)]
+    notes_folder: Option<PathBuf>,
+    #[serde(default)]
+    notes_sidebar: bool,
+    #[serde(default = "default_true")]
+    notes_scroll_sync: bool,
     #[serde(default = "default_true")]
     git_status_in_tree: bool,
     #[serde(default)]
@@ -400,6 +416,9 @@ fn load_from(path: &Path) -> Option<Settings> {
         editor_font_size: file.editor_font_size,
         markdown_preview_zoom: file.markdown_preview_zoom,
         notes_layout: crate::state::MdLayout::from_key(&file.notes_layout).unwrap_or(defaults.notes_layout),
+        notes_folder: file.notes_folder,
+        notes_sidebar: file.notes_sidebar,
+        notes_scroll_sync: file.notes_scroll_sync,
         git_status_in_tree: file.git_status_in_tree,
         show_hidden_files: file.show_hidden_files,
         compact_folders: file.compact_folders,
@@ -471,6 +490,9 @@ fn save_to(path: &Path, settings: &Settings) {
         editor_font_size: settings.editor_font_size,
         markdown_preview_zoom: settings.markdown_preview_zoom,
         notes_layout: settings.notes_layout.key().to_string(),
+        notes_folder: settings.notes_folder.clone(),
+        notes_sidebar: settings.notes_sidebar,
+        notes_scroll_sync: settings.notes_scroll_sync,
         git_status_in_tree: settings.git_status_in_tree,
         show_hidden_files: settings.show_hidden_files,
         compact_folders: settings.compact_folders,

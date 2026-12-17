@@ -415,6 +415,11 @@ pub enum Message {
     /// Every `LSP_IDLE_CHECK` while a background server is running: stops
     /// servers idle for `LSP_IDLE_TIMEOUT`. See `prune_idle_lsp_servers`.
     LspIdleTick,
+    /// Restarts the pooled language server `LspKey` from scratch (Background
+    /// Tasks popover, command palette) — the way back from
+    /// `LspStatus::Crashed`, or out of a wedged server. See
+    /// `restart_lsp_server`.
+    RestartLanguageServer(LspKey),
     /// A background `HighlightJob` finished. Dropped if the buffer changed
     /// while it ran; see `EditorState::apply_highlights`.
     HighlightsReady(Box<HighlightResult>),
@@ -820,6 +825,28 @@ pub enum Message {
     MdSaveAs,
     /// Markdown Notes: switch the content area's Edit/Split/Preview layout.
     SetMdLayout(MdLayout),
+    /// Markdown Notes formatting toolbar / Ctrl+B, Ctrl+I, Ctrl+Shift+K —
+    /// see `EditorState::apply_md_format`.
+    MdFormat(MdFormat),
+    /// Markdown Notes: the Split preview scrolled (`notes::sync_editor_to_preview`).
+    MdPreviewScrolled(PreviewScroll),
+    /// Markdown Notes: turn Split's scroll sync on/off.
+    MdToggleScrollSync,
+    /// Markdown Notes folder sidebar: show/hide (Ctrl+Shift+E).
+    NotesToggleSidebar,
+    /// Folder sidebar: pick a notes folder, and the picker's answer.
+    NotesChooseFolder,
+    NotesFolderPicked(Option<PathBuf>),
+    /// Folder sidebar: a background scan of this folder finished.
+    NotesFolderScanned(PathBuf, Vec<NotesEntry>),
+    /// Folder sidebar: files changed under the notes folder.
+    NotesFolderChanged(Vec<WatchEvent>),
+    NotesRescan,
+    NotesToggleDir(PathBuf),
+    NotesFilterChanged(String),
+    NotesOpenFile(PathBuf),
+    /// Folder sidebar "+": a new empty note in the notes folder.
+    NotesNewInFolder,
     /// Code editor: open this Markdown file (or, with `None`, an empty
     /// session) in the standalone Notes window.
     OpenInNotes(Option<PathBuf>),

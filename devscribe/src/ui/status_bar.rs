@@ -196,7 +196,8 @@ fn mini_progress_bar(percentage: Option<u32>, p: Palette) -> Element<'static, Me
 /// operation is running (plus a `mini_progress_bar`) while `lsp_progress`
 /// isn't empty, e.g. rust-analyzer's "Indexing" right after a project
 /// opens. Clicking it either way opens the "Background Tasks" popover
-/// (visual-feedback pass, item 8).
+/// (visual-feedback pass, item 8). Servers kept warm in the background
+/// (`lsp_pool`) show as a trailing `+N`, see `state::background_lsp`.
 fn lsp_indicator(state: &State, p: Palette) -> Element<'static, Message> {
     let (lsp_color, lsp_label) = state::active_lsp_status(state).describe(state::active_server_name(state), p);
     let mut content = row![widgets::dot(color(lsp_color), 6.0)].spacing(8.0).align_y(Alignment::Center);
@@ -215,6 +216,26 @@ fn lsp_indicator(state: &State, p: Palette) -> Element<'static, Message> {
                 .size(crate::text_scale::px(13.0))
                 .color(color(p.text_muted)),
         );
+    }
+
+    // The other pooled servers, rolled up: `+N`, with a dot only when one
+    // of them needs a look (red: crashed/unavailable, accent: busy). Their
+    // names and details are in the popover this button opens.
+    let background = state::background_lsp(state);
+    if background.count > 0 {
+        let mut chip = row![].spacing(4.0).align_y(Alignment::Center);
+        if background.failed > 0 {
+            chip = chip.push(widgets::dot(color(p.status_danger), 6.0));
+        } else if background.busy > 0 {
+            chip = chip.push(widgets::dot(color(p.accent_solid), 6.0));
+        }
+        chip = chip.push(
+            text(format!("+{}", background.count))
+                .font(fonts::mono(Weight::Medium))
+                .size(crate::text_scale::px(13.0))
+                .color(color(p.text_muted)),
+        );
+        content = content.push(chip);
     }
 
     button(content)
@@ -375,13 +396,38 @@ pub fn dock_panel(state: &State, p: Palette) -> Element<'static, Message> {
 /// One row of the "Background Tasks" popover — a status dot, a label, and
 /// an optional detail line underneath (a progress readout, a path, ...).
 fn task_row(dot_color: devscribe_core::theme::Rgba, label: String, detail: Option<String>, p: Palette) -> Element<'static, Message> {
-    let mut col = column![row![
+    task_row_with_action(dot_color, label, detail, None, p)
+}
+
+/// `task_row` plus a small text button at the right end of the label line
+/// (a language server's "Restart").
+fn task_row_with_action(
+    dot_color: devscribe_core::theme::Rgba,
+    label: String,
+    detail: Option<String>,
+    action: Option<(&'static str, Message)>,
+    p: Palette,
+) -> Element<'static, Message> {
+    let mut head = row![
         widgets::dot(color(dot_color), 6.0),
         text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(13.0)).color(color(p.text_strong)),
     ]
     .spacing(8.0)
-    .align_y(Alignment::Center)]
-    .spacing(2.0);
+    .align_y(Alignment::Center);
+    if let Some((label, message)) = action {
+        head = head.push(Space::new().width(Length::Fill)).push(
+            button(text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(12.0)))
+                .padding([1.0, 6.0])
+                .on_press(message)
+                .style(move |_theme, status| button::Style {
+                    text_color: if status == button::Status::Hovered { color(p.text_strong) } else { color(p.accent_solid) },
+                    background: if status == button::Status::Hovered { Some(color(p.surface_hover).into()) } else { None },
+                    border: Border { color: color(p.border_hairline), width: 1.0, radius: 3.0.into() },
+                    ..button::Style::default()
+                }),
+        );
+    }
+    let mut col = column![head].spacing(2.0);
     if let Some(detail) = detail {
         col = col.push(
             text(detail)
@@ -393,11 +439,36 @@ fn task_row(dot_color: devscribe_core::theme::Rgba, label: String, detail: Optio
     col.into()
 }
 
+/// The popover's line for one pooled server: its status label (tagged
+/// `background` or with the other project's folder name when it isn't the
+/// active tab's), and a detail line with every in-flight `$/progress`
+/// operation or, for a failed server, the reason (which names the stderr
+/// log). Always offers Restart — useful for a wedged server, not only a
+/// crashed one.
+fn lsp_server_row(summary: &state::LspServerSummary, p: Palette) -> Element<'static, Message> {
+    let (dot, mut label) = summary.status.describe(summary.key.1.command(), p);
+    if summary.other_project {
+        let project = summary.key.0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        label = format!("{label} \u{00b7} {project}");
+    } else if !summary.active {
+        label = format!("{label} \u{00b7} background");
+    }
+    let detail = match &summary.status {
+        state::LspStatus::Crashed(reason) | state::LspStatus::Unavailable(reason) => Some(reason.clone()),
+        _ if !summary.progress.is_empty() => {
+            Some(summary.progress.iter().map(progress_label).collect::<Vec<_>>().join("\n"))
+        }
+        _ => None,
+    };
+    task_row_with_action(dot, label, detail, Some(("Restart", Message::RestartLanguageServer(summary.key.clone()))), p)
+}
+
 /// The status bar's "Background Tasks" popover (`state.background_tasks_open`,
 /// toggled by `lsp_indicator`) — a roll-up of everything running quietly in
-/// the background that the rest of the UI otherwise gives no sign of: the
-/// language server's own status (with every in-flight `$/progress`
-/// operation, not just the one `lsp_indicator` has room to show inline),
+/// the background that the rest of the UI otherwise gives no sign of: every
+/// pooled language server's status (with every in-flight `$/progress`
+/// operation, not just the one `lsp_indicator` has room to show inline,
+/// and a Restart button each),
 /// the file watcher, and git. Positioned like `tab_bar::overflow_menu`'s own
 /// popup — a full-window backdrop that closes it on any outside click,
 /// plus a small anchored card — just anchored to the status bar's bottom-
@@ -407,11 +478,16 @@ pub fn background_tasks_panel(state: &State, p: Palette) -> Option<Element<'stat
         return None;
     }
 
-    let (lsp_color, lsp_label) = state::active_lsp_status(state).describe(state::active_server_name(state), p);
-    let mut rows: Vec<Element<'static, Message>> = vec![task_row(lsp_color, lsp_label, None, p)];
-    for entry in state::active_lsp_progress(state) {
-        rows.push(task_row(p.accent_solid, entry.title.clone(), entry.message.clone(), p));
-    }
+    // Every pooled language server, the active tab's first. With none in
+    // the pool (switched off, or a file no server handles) the single
+    // summary line the status bar shows stands in.
+    let servers = state::lsp_server_summaries(state);
+    let mut rows: Vec<Element<'static, Message>> = if servers.is_empty() {
+        let (lsp_color, lsp_label) = state::active_lsp_status(state).describe(state::active_server_name(state), p);
+        vec![task_row(lsp_color, lsp_label, None, p)]
+    } else {
+        servers.iter().map(|summary| lsp_server_row(summary, p)).collect()
+    };
 
     rows.push(task_row(
         p.status_success,

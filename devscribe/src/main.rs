@@ -100,6 +100,7 @@ fn boot(launch: LaunchMode) -> (State, Task<Message>) {
     });
     state.main_window_id = Some(id);
     let mut tasks = vec![opened.map(|_| Message::Noop)];
+    tasks.push(state::rescan_notes_folder(&state));
     // The explicit CLI path wins over the "last session" guess. Either way
     // the project loads in the background: the window opens on the welcome
     // screen with a loading overlay instead of blank until the walk is done.

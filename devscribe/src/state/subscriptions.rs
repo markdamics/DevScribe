@@ -337,6 +337,13 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     if state.app_mode == AppMode::Markdown {
         subs.push(iced::Subscription::run_with(crate::md_instance::socket_path(), crate::md_instance::listen).map(Message::MdOpenPaths));
     }
+    // The Notes folder sidebar follows its folder on disk while it shows.
+    if state.app_mode == AppMode::Markdown
+        && state.notes_sidebar_open
+        && let Some(folder) = state.notes_folder.clone()
+    {
+        subs.push(iced::Subscription::run_with(folder, file_watcher).map(Message::NotesFolderChanged));
+    }
     if !state.welcome_open && state.app_mode == AppMode::Code && chat_is_active(state) {
         let key = (
             state.root.clone(),

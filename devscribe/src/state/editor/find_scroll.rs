@@ -123,7 +123,7 @@ pub fn center_line_in_viewport(
 
 /// The top of the visual row `(line, col)` is drawn on in `editor`,
 /// through word wrap and folded lines.
-pub(super) fn row_top_in(editor: &EditorState, font_size: f32, word_wrap: bool, line: usize, col: usize) -> f32 {
+pub(crate) fn row_top_in(editor: &EditorState, font_size: f32, word_wrap: bool, line: usize, col: usize) -> f32 {
     if !word_wrap && editor.hidden.is_empty() {
         return editor_canvas::line_top(line, font_size);
     }
@@ -312,7 +312,7 @@ pub fn scroll_animating(state: &State) -> bool {
 
 /// How far `editor` can scroll, `(x, y)`, through word wrap and folds —
 /// the same content size `shell.rs` gives the canvas.
-fn max_scroll(editor: &EditorState, font_size: f32, word_wrap: bool) -> (f32, f32) {
+pub(crate) fn max_scroll(editor: &EditorState, font_size: f32, word_wrap: bool) -> (f32, f32) {
     let viewport_width = if editor.viewport_width > 0.0 { editor.viewport_width } else { ASSUMED_VIEWPORT_WIDTH };
     let viewport_height = if editor.viewport_height > 0.0 { editor.viewport_height } else { ASSUMED_VIEWPORT_HEIGHT };
     let wrap_cols = word_wrap.then(|| editor_canvas::wrap_cols_for_pane(viewport_width, font_size));

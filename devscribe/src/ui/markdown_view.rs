@@ -1020,13 +1020,15 @@ impl<'a> markdown::Viewer<'a, PreviewMsg> for PreviewViewer<'a> {
 /// given, even though every span it builds is already an owned `String`
 /// underneath.
 pub fn view(editor: &EditorState, pane: Pane, zoom: f32, p: Palette) -> Element<'_, Message> {
-    view_with(editor, pane, zoom, true, p)
+    view_with(editor, pane, zoom, true, false, p)
 }
 
 /// `view`, optionally without its own PREVIEW/zoom/Outline/Copy/Edit header
 /// row — the Markdown Notes window (`markdown_shell`) has those in its own
 /// toolbar instead. The outline panel still follows `markdown_toc_open`.
-pub fn view_with(editor: &EditorState, pane: Pane, zoom: f32, header: bool, p: Palette) -> Element<'_, Message> {
+/// `report_scroll` publishes `Message::MdPreviewScrolled` as it scrolls,
+/// for the Notes window's Split scroll sync.
+pub fn view_with(editor: &EditorState, pane: Pane, zoom: f32, header: bool, report_scroll: bool, p: Palette) -> Element<'_, Message> {
     let Some(content) = editor.markdown.as_ref() else {
         return widgets::placeholder(format!("{} isn't a Markdown file", editor.path.display()), p);
     };
@@ -1068,12 +1070,15 @@ pub fn view_with(editor: &EditorState, pane: Pane, zoom: f32, header: bool, p: P
 
     // GitHub-style reading column: capped width, centered, roomy padding.
     let page = container(rendered).width(Length::Fill).max_width(CONTENT_MAX_WIDTH * zoom).padding([24.0, 32.0]);
-    let preview = scrollable(container(page).center_x(Length::Fill))
+    let mut preview = scrollable(container(page).center_x(Length::Fill))
         .id(state::markdown_scroll_id(pane))
         .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
         .style(widgets::scrollbar_style(p))
         .width(Length::Fill)
         .height(Length::Fill);
+    if report_scroll {
+        preview = preview.on_scroll(|viewport| Message::MdPreviewScrolled(state::PreviewScroll::from_viewport(viewport)));
+    }
 
     let body: Element<'_, Message> = if editor.markdown_toc_open && !editor.markdown_headings.is_empty() {
         row![toc_panel(pane, &editor.markdown_headings, p), preview].height(Length::Fill).into()

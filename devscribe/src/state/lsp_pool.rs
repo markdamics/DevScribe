@@ -229,6 +229,83 @@ pub(super) fn restart_lsp_servers_for(state: &mut State, language: LspLanguage) 
     any
 }
 
+/// Restarts the server `key`: a new `restart_token` changes its
+/// subscription key, so iced drops the old worker (killing its process, if
+/// it's still alive) and spawns a fresh one. Needed even when the old
+/// worker already ended (a crash): iced never re-runs a finished stream
+/// whose key is unchanged. `false` if `key` isn't in the pool.
+pub(super) fn restart_lsp_server(state: &mut State, key: &LspKey) -> bool {
+    let Some(server) = state.lsp_servers.get_mut(key) else {
+        return false;
+    };
+    server.restart_token += 1;
+    server.reset(LspStatus::Starting);
+    true
+}
+
+/// One pooled server as the Background Tasks popover lists it.
+#[derive(Debug, Clone)]
+pub struct LspServerSummary {
+    pub key: LspKey,
+    /// Serves the active tab's file.
+    pub active: bool,
+    /// Belongs to a project other than the open one (kept warm after a
+    /// project switch, until the idle timeout).
+    pub other_project: bool,
+    pub status: LspStatus,
+    pub progress: Vec<LspProgressEntry>,
+}
+
+/// Every pooled server, the active tab's first, then this project's, then
+/// other projects' — each group by language name. Empty while language
+/// servers are switched off.
+pub fn lsp_server_summaries(state: &State) -> Vec<LspServerSummary> {
+    if !state.lsp_enabled {
+        return Vec::new();
+    }
+    let active = active_lsp_key(state);
+    let mut out: Vec<LspServerSummary> = state
+        .lsp_servers
+        .iter()
+        .map(|(key, server)| LspServerSummary {
+            key: key.clone(),
+            active: Some(key) == active.as_ref(),
+            other_project: key.0 != state.root,
+            status: server.status.clone(),
+            progress: server.progress.values().cloned().collect(),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (!a.active, a.other_project, a.key.1.command(), &a.key.0).cmp(&(!b.active, b.other_project, b.key.1.command(), &b.key.0))
+    });
+    out
+}
+
+/// What the status bar says about the servers that *aren't* the active
+/// tab's — it only has room to spell out the active one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackgroundLsp {
+    pub count: usize,
+    /// Crashed or unavailable: needs the user.
+    pub failed: usize,
+    /// Starting, installing, or reporting `$/progress`.
+    pub busy: usize,
+}
+
+pub fn background_lsp(state: &State) -> BackgroundLsp {
+    let mut out = BackgroundLsp::default();
+    for summary in lsp_server_summaries(state).into_iter().filter(|s| !s.active) {
+        out.count += 1;
+        match summary.status {
+            LspStatus::Crashed(_) | LspStatus::Unavailable(_) => out.failed += 1,
+            LspStatus::Starting | LspStatus::Installing => out.busy += 1,
+            LspStatus::Ready if !summary.progress.is_empty() => out.busy += 1,
+            _ => {}
+        }
+    }
+    out
+}
+
 /// After an auto-install of `language`'s server: respawn its workers so
 /// they find the new binary, or mark them unavailable if it failed.
 pub(super) fn finish_lsp_install(state: &mut State, language: LspLanguage, result: &Result<(), String>) {
@@ -244,7 +321,7 @@ pub(super) fn finish_lsp_install(state: &mut State, language: LspLanguage, resul
 }
 
 /// Handles the lifecycle events (`Ready`, `Progress`, `NeedsInstall`,
-/// `Unavailable`) for the server `key`. Every other event is about a
+/// `Unavailable`, `Exited`) for the server `key`. Every other event is about a
 /// document (by URI) and is handled the same whichever server sent it, so
 /// it is handed back as `Err` for the caller to handle.
 pub(super) fn handle_lsp_lifecycle(state: &mut State, key: &LspKey, event: LspEvent) -> Result<iced::Task<Message>, LspEvent> {
@@ -310,6 +387,18 @@ pub(super) fn handle_lsp_lifecycle(state: &mut State, key: &LspKey, event: LspEv
                 return Ok(start_server_install(key.1));
             }
         }
+        LspEvent::Exited(reason) => {
+            let Some(server) = state.lsp_servers.get_mut(key) else {
+                return Ok(iced::Task::none());
+            };
+            // Only a live server can crash; anything else means this event
+            // raced a restart and belongs to the old worker.
+            if !matches!(server.status, LspStatus::Ready) {
+                return Ok(iced::Task::none());
+            }
+            server.reset(LspStatus::Crashed(reason));
+            push_toast(state, ToastKind::Error, format!("{name} crashed \u{2014} restart it from the status bar"));
+        }
         LspEvent::Unavailable(reason) => {
             let Some(server) = state.lsp_servers.get_mut(key) else {
                 return Ok(iced::Task::none());
@@ -370,6 +459,22 @@ impl LspServer {
 
     pub(super) fn with_sender_for_test(mut self, sender: mpsc::Sender<LspCommand>) -> Self {
         self.sender = Some(sender);
+        self
+    }
+
+    pub(super) fn restart_token_for_test(&self) -> u64 {
+        self.restart_token
+    }
+
+    pub(super) fn starting_for_test() -> Self {
+        Self::new()
+    }
+
+    pub(super) fn with_progress_for_test(mut self, token: &str, title: &str) -> Self {
+        self.progress.insert(
+            token.to_string(),
+            LspProgressEntry { title: title.to_string(), message: None, percentage: None },
+        );
         self
     }
 

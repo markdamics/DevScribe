@@ -350,7 +350,7 @@ impl EditorState {
     }
 
     /// How many leading space/tab chars `line` starts with.
-    fn line_indent_col(&self, line: usize) -> usize {
+    pub(super) fn line_indent_col(&self, line: usize) -> usize {
         let len = self.document.line_len_chars(line);
         let mut col = 0;
         while col < len && matches!(self.document.line_char(line, col), Some(' ') | Some('\t')) {
@@ -360,14 +360,14 @@ impl EditorState {
     }
 
     /// Whether `line` has `token` starting exactly at `col`.
-    fn line_starts_with_at(&self, line: usize, col: usize, token: &str) -> bool {
+    pub(super) fn line_starts_with_at(&self, line: usize, col: usize, token: &str) -> bool {
         token.chars().enumerate().all(|(i, c)| self.document.line_char(line, col + i) == Some(c))
     }
 
     /// The (inclusive) line range a block operation — indent, dedent,
     /// toggle-comment — should act on: every line the selection touches, or
     /// just the cursor's own line with no selection.
-    fn selection_line_range(&self) -> (usize, usize) {
+    pub(super) fn selection_line_range(&self) -> (usize, usize) {
         match self.selection() {
             Some((start, end)) => (
                 self.document.line_col(start).0,
@@ -385,7 +385,7 @@ impl EditorState {
     /// unlike `shift_highlights` — nothing keeps them in step with an edit
     /// automatically. Every block-editing method that mutates a line out
     /// from under a possibly-stored column has to do this by hand.
-    fn shift_cols_after_edit(&mut self, line: usize, at_col: usize, delta: i32) {
+    pub(super) fn shift_cols_after_edit(&mut self, line: usize, at_col: usize, delta: i32) {
         let shift = |col: usize| -> usize {
             if col >= at_col {
                 (col as i32 + delta).max(at_col as i32) as usize
