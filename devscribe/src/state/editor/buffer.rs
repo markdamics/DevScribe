@@ -46,6 +46,7 @@ impl EditorState {
             tree,
             parser,
             edit_seq: 0,
+            md_live_cache: Default::default(),
             format_request: None,
             scroll_anim: None,
             diagnostics: Rc::new(Vec::new()),

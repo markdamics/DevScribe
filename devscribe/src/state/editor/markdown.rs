@@ -593,7 +593,12 @@ pub fn handle_markdown_link(state: &mut State, pane: Pane, url: &str) -> iced::T
     };
 
     match pane {
-        Pane::Primary => open_or_focus_file(state, resolved.clone()),
+        Pane::Primary => {
+            // The link's own button swallowed the click, so the pane hasn't
+            // heard about it yet.
+            state.active_pane = Pane::Primary;
+            open_or_focus_file(state, resolved.clone());
+        }
         // The Notes window has a single tab strip; its side-by-side
         // preview is `Pane::Split` only for scrolling.
         Pane::Split if state.app_mode == AppMode::Markdown => open_or_focus_file(state, resolved.clone()),
@@ -611,6 +616,8 @@ pub fn handle_markdown_link(state: &mut State, pane: Pane, url: &str) -> iced::T
         }
     }
 
+    // A file already showing in the split pane was focused there instead.
+    let pane = if pane == Pane::Primary { leader_pane(state) } else { pane };
     let Some(fragment) = fragment else { return iced::Task::none() };
     let Some(editor) = find_editor(state, &resolved) else { return iced::Task::none() };
     scroll_to_markdown_anchor(editor, pane, fragment)

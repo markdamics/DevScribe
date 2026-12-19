@@ -552,7 +552,7 @@ pub fn apply_locations(state: &mut State, locations: Vec<lsp::Location>, label: 
             if let Some(editor) = find_editor_mut(state, &entry.path) {
                 editor.click(entry.line, entry.col, false);
             }
-            scroll_cursor_into_view(state, Pane::Primary)
+            scroll_cursor_into_view(state, leader_pane(state))
         }
         n => {
             state.references_label = format!("{label} \u{2014} {n} results");

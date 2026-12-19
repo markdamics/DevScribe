@@ -25,6 +25,44 @@ pub fn toggle_split_view(state: &mut State) {
     }
 }
 
+/// The tab shown in the pane the user is working in (`leader_pane`): the
+/// split pane's while it has focus, the primary pane's otherwise.
+pub fn focused_tab(state: &State) -> Option<&TabKey> {
+    match leader_pane(state) {
+        Pane::Split => state.split_tab.as_ref(),
+        _ => state.active_tab.as_ref(),
+    }
+}
+
+/// Shows the already-open tab `key` in the focused pane, replacing what was
+/// there. The one place that decides which pane a tab lands in, for tab-bar
+/// clicks, tab cycling and every file open alike.
+///
+/// Two exceptions: a tab already on screen in the *other* pane just moves
+/// focus there (both panes can't show one file, see `State::split_tab`), and
+/// anything but a `File` tab goes to the primary pane, the only one that can
+/// show it.
+pub fn show_tab(state: &mut State, key: TabKey) {
+    // A restored session only ever describes the primary pane.
+    if state.split_tab.is_some() && !state.restoring_session {
+        let focused = leader_pane(state);
+        if state.split_tab.as_ref() == Some(&key) {
+            if focused != Pane::Split {
+                request_pane_focus(state, Pane::Split);
+            }
+            return;
+        }
+        if focused == Pane::Split {
+            if state.active_tab.as_ref() != Some(&key) && matches!(key, TabKey::File(_)) {
+                state.split_tab = Some(key);
+                return;
+            }
+            request_pane_focus(state, Pane::Primary);
+        }
+    }
+    state.active_tab = Some(key);
+}
+
 /// Drives an in-progress split-pane drag (see `Message::SplitResizeStarted`)
 /// with window-wide cursor tracking — same reasoning as
 /// `sidebar_resize_events`: the handle itself is only a few pixels wide, far
@@ -287,8 +325,9 @@ pub fn open_peeked_definition(state: &mut State) -> iced::Task<Message> {
     if let Some(editor) = find_editor_mut(state, &peek.path) {
         editor.click(cursor.line, cursor.col, false);
     }
-    request_pane_focus(state, Pane::Primary);
-    scroll_cursor_into_view(state, Pane::Primary)
+    let pane = leader_pane(state);
+    request_pane_focus(state, pane);
+    scroll_cursor_into_view(state, pane)
 }
 
 /// Keeps the peek tied to where it was opened: switching to another tab,

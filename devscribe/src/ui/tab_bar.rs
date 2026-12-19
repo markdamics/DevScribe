@@ -81,13 +81,13 @@ fn highlight_for(state: &State, key: &TabKey) -> Highlight {
 /// The outline is inset `TAB_INSET` from the bar's top/bottom edges (so it
 /// never looks clipped by them), and `content` is padded by the border width
 /// so a hovered close button's fill can't paint over the outline. The
-/// primary pane's tab gets `active_tab_id`, which `measure` looks for to
+/// focused pane's tab gets `active_tab_id`, which `measure` looks for to
 /// scroll it into view.
 fn framed(
     content: Element<'static, Message>,
     highlight: Highlight,
     background: Option<Color>,
-    is_primary: bool,
+    is_focused: bool,
     p: Palette,
     density: Density,
 ) -> Element<'static, Message> {
@@ -104,7 +104,7 @@ fn framed(
         },
         ..container::Style::default()
     });
-    if is_primary {
+    if is_focused {
         frame = frame.id(active_tab_id());
     }
     container(frame)
@@ -215,7 +215,7 @@ fn close_slot(spec: &TabSpec, p: Palette, tab_h: f32) -> Element<'static, Messag
 /// right press opens the tab's context menu, enter/exit track hover (style,
 /// preview card, drag targets). The close/pin button captures its own left
 /// press, so clicking it never also selects the tab.
-fn tab_shell(spec: TabSpec, is_primary: bool, p: Palette, density: Density) -> Element<'static, Message> {
+fn tab_shell(spec: TabSpec, is_focused: bool, p: Palette, density: Density) -> Element<'static, Message> {
     let tab_h = tab_inner_h(density);
     let shown = spec.highlight.is_shown();
     let text_color = if shown || spec.dragging {
@@ -241,7 +241,7 @@ fn tab_shell(spec: TabSpec, is_primary: bool, p: Palette, density: Density) -> E
     } else {
         None
     };
-    let framed = framed(inner.into(), spec.highlight, background, is_primary, p, density);
+    let framed = framed(inner.into(), spec.highlight, background, is_focused, p, density);
 
     let key = spec.key;
     let context = Message::OpenTabContext(key.clone());
@@ -425,7 +425,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
     let density = state.density;
     let hovered = |key: &TabKey| state.tab_under_cursor.as_ref() == Some(key);
     let dragging = |key: &TabKey| state.tab_drag.as_ref().is_some_and(|d| d.moved && &d.key == key);
-    let is_primary = |key: &TabKey| state.active_tab.as_ref() == Some(key);
+    let is_focused = |key: &TabKey| state::focused_tab(state) == Some(key);
 
     let search_active = state.active_tab.as_ref() == Some(&TabKey::Search);
     // The Markdown Notes window has no project search or chat: its strip is
@@ -451,7 +451,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
             content: chat_tab_label(p),
             key: key.clone(),
         };
-        tab_elements.push(tab_shell(spec, is_primary(&key), p, density));
+        tab_elements.push(tab_shell(spec, is_focused(&key), p, density));
     }
 
     let file_paths: Vec<PathBuf> = state
@@ -482,7 +482,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
             content: label,
             key: key.clone(),
         };
-        let shell = tab_shell(spec, is_primary(&key), p, density);
+        let shell = tab_shell(spec, is_focused(&key), p, density);
 
         let mut items: Vec<Element<'static, Message>> = Vec::with_capacity(2);
         // A shrinking leading spacer stands in for a real slide-in: the tab

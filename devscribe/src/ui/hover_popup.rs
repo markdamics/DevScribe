@@ -51,6 +51,7 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
         &editor.document,
         state.word_wrap,
         &editor.hidden,
+        &editor.md_live(),
         pos.line,
         pos.col,
         font_size,

@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.5.0-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.5.2-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -125,12 +125,16 @@ DevScribe also has a separate, distraction-free window just for Markdown, called
 | Layout | What you see |
 |---|---|
 | **Preview** (default) | The rendered note only |
-| **Edit** | The plain text editor |
+| **Edit** | The Markdown source, styled as you type |
 | **Split** | The editor with a live preview beside it, divider draggable |
 
 `Ctrl+E` cycles Preview → Edit → Split, and `Ctrl+\` toggles Split. You can also use the toolbar switch or the "Notes: … layout" palette commands. Your choice is remembered between sessions.
 
 In Split, the editor and the preview scroll together, lined up heading by heading. Scroll either side and the other follows. **Sync** in the toolbar turns this off.
+
+**Live styling**
+
+The Markdown source looks formatted while you edit it: `#` headings are bigger, bold, italic and strikethrough text is drawn that way, inline code sits in a pill, and wrapped list items line up under their text. The syntax stays visible but muted. This works for Markdown files in the code editor too (files over 1 MB show as plain text).
 
 **Formatting**
 
@@ -210,7 +214,7 @@ All of these have syntax highlighting.
 <td width="50%" align="center">
 <img src="docs/markdown_notes/edit_1.3.7.png" alt="DevScribe Notes in Edit layout"><br>
 <b>Edit</b><br>
-<sub>The plain Markdown source, with syntax highlighting</sub>
+<sub>The Markdown source, styled as you type</sub>
 </td>
 <td width="50%" align="center">
 <img src="docs/markdown_notes/split_1.3.7.png" alt="DevScribe Notes in Split layout"><br>

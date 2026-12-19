@@ -6578,3 +6578,88 @@ fn palette_offers_restarting_the_active_files_server_once_it_exists() {
     let _ = update_impl(&mut state, Message::Lsp(key, LspEvent::Exited("boom".into())));
     assert!(all_palette_entries(&state).iter().any(|e| e.label == label), "offered for a crashed server too");
 }
+
+/// `f0` in the primary pane, `f1` in the split, `f2` (and `f3`) only in the tab bar.
+fn split_state(files: &ManyFiles) -> State {
+    let mut state = State::default();
+    for path in &files.paths {
+        open_or_focus_file(&mut state, path.clone());
+    }
+    let _ = update(&mut state, Message::TabPressed(files.key(0)));
+    let _ = update(&mut state, Message::TabDragEnded);
+    open_or_focus_file_in_split(&mut state, files.paths[1].clone());
+    state
+}
+
+fn panes(state: &State) -> (Option<TabKey>, Option<TabKey>) {
+    (state.active_tab.clone(), state.split_tab.clone())
+}
+
+#[test]
+fn a_pressed_tab_replaces_the_focused_panes_file() {
+    let files = ManyFiles::new("split-press", 4);
+    let mut state = split_state(&files);
+
+    let _ = update(&mut state, Message::EditorClick { line: 0, col: 0, extend: false, pane: Pane::Split });
+    let _ = update(&mut state, Message::TabPressed(files.key(2)));
+    assert_eq!(panes(&state), (Some(files.key(0)), Some(files.key(2))), "right pane focused: only it changes");
+    assert_eq!(state.active_pane, Pane::Split, "and it stays focused");
+
+    let _ = update(&mut state, Message::EditorClick { line: 0, col: 0, extend: false, pane: Pane::Primary });
+    let _ = update(&mut state, Message::TabPressed(files.key(3)));
+    assert_eq!(panes(&state), (Some(files.key(3)), Some(files.key(2))), "left pane focused: only it changes");
+}
+
+#[test]
+fn pressing_the_other_panes_tab_moves_focus_and_keeps_the_split() {
+    let files = ManyFiles::new("split-other", 2);
+    let mut state = split_state(&files);
+    let both = (Some(files.key(0)), Some(files.key(1)));
+
+    let _ = update(&mut state, Message::TabPressed(files.key(1)));
+    assert_eq!((panes(&state), state.active_pane), (both.clone(), Pane::Split));
+    let _ = update(&mut state, Message::TabPressed(files.key(0)));
+    assert_eq!((panes(&state), state.active_pane), (both, Pane::Primary));
+}
+
+#[test]
+fn files_opened_by_any_route_land_in_the_focused_pane() {
+    let files = ManyFiles::new("split-open", 4);
+    let mut state = split_state(&files);
+    // A preview has no text editor to click; pressing its pane is enough.
+    let _ = update(&mut state, Message::PaneFocused(Pane::Split));
+
+    let _ = update(&mut state, Message::SelectFile(files.paths[2].clone()));
+    assert_eq!(panes(&state), (Some(files.key(0)), Some(files.key(2))));
+    let _ = cycle_tab(&mut state, 1);
+    assert_eq!(panes(&state), (Some(files.key(0)), Some(files.key(3))), "cycling starts from the focused pane's tab");
+}
+
+#[test]
+fn diff_and_search_open_in_the_primary_pane_and_leave_the_split_alone() {
+    let files = ManyFiles::new("split-diff", 3);
+    let mut state = split_state(&files);
+    let _ = update(&mut state, Message::PaneFocused(Pane::Split));
+
+    let diff = TabKey::Diff(files.paths[2].clone());
+    let _ = update(&mut state, Message::OpenDiffFor(files.paths[2].clone()));
+    assert_eq!(panes(&state), (Some(diff), Some(files.key(1))));
+    assert_eq!(state.active_pane, Pane::Primary);
+
+    let _ = update(&mut state, Message::PaneFocused(Pane::Split));
+    let _ = update(&mut state, Message::FocusSearchTab);
+    assert_eq!(panes(&state), (Some(TabKey::Search), Some(files.key(1))));
+    assert_eq!(state.active_pane, Pane::Primary);
+}
+
+#[test]
+fn closing_the_split_returns_focus_to_the_primary_pane() {
+    let files = ManyFiles::new("split-close", 3);
+    let mut state = split_state(&files);
+    let _ = update(&mut state, Message::PaneFocused(Pane::Split));
+    let _ = update(&mut state, Message::ToggleSplitView);
+    assert_eq!(state.active_pane, Pane::Primary);
+
+    let _ = update(&mut state, Message::TabPressed(files.key(2)));
+    assert_eq!(panes(&state), (Some(files.key(2)), None));
+}

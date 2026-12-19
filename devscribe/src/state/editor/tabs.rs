@@ -157,11 +157,13 @@ pub fn reopen_closed_tab(state: &mut State) {
 /// ensures a backing `File` tab exists first (opening one if needed) since
 /// that's where the actual `DiffStatus` is computed and cached.
 pub fn open_or_focus_diff(state: &mut State, path: PathBuf) {
-    open_or_focus_file(state, path.clone());
-    if find_editor(state, &path).is_none() {
+    // Not `open_or_focus_file`: that would also swap the file itself into
+    // the focused pane, when only the diff is wanted on screen.
+    if !open_file_tab(state, &path) {
         // The file failed to open (e.g. deleted on disk) — nothing to diff.
         return;
     }
+    touch_tab_mru(state, &TabKey::File(path.clone()));
     let key = TabKey::Diff(path.clone());
     if !state.open_tabs.iter().any(|t| t.key() == key) {
         state.open_tabs.push(OpenTab::Diff(path));
@@ -169,7 +171,7 @@ pub fn open_or_focus_diff(state: &mut State, path: PathBuf) {
             state.tab_opening.insert(key.clone(), Instant::now());
         }
     }
-    state.active_tab = Some(key.clone());
+    show_tab(state, key.clone());
     touch_tab_mru(state, &key);
     enforce_tab_limit(state);
     persist_session(state);
@@ -198,7 +200,7 @@ pub fn begin_untitled_buffer(state: &mut State) {
     let key = TabKey::File(path.clone());
     state.open_tabs.push(OpenTab::File(Box::new(EditorState::new(Document::empty(), path))));
     state.tab_opening.insert(key.clone(), Instant::now());
-    state.active_tab = Some(key.clone());
+    show_tab(state, key.clone());
     touch_tab_mru(state, &key);
     enforce_tab_limit(state);
 }
@@ -359,7 +361,7 @@ pub fn switch_to_tab(state: &mut State, key: &TabKey) -> iced::Task<Message> {
         }
         _ => {
             if state.open_tabs.iter().any(|t| &t.key() == key) {
-                state.active_tab = Some(key.clone());
+                show_tab(state, key.clone());
                 touch_tab_mru(state, key);
                 persist_session(state);
             }

@@ -87,7 +87,7 @@ pub fn center_line_in_viewport(
     word_wrap: bool,
     line: usize,
 ) -> iced::Task<Message> {
-    let line_height = editor_canvas::line_height_px(font_size);
+    let line_height = editor_canvas::line_height_px(font_size * editor.md_live().shape(line).scale());
     editor.reveal_line(line);
     editor.scroll_anim = None;
     let line_top = row_top_in(editor, font_size, word_wrap, line, 0);
@@ -124,7 +124,8 @@ pub fn center_line_in_viewport(
 /// The top of the visual row `(line, col)` is drawn on in `editor`,
 /// through word wrap and folded lines.
 pub(crate) fn row_top_in(editor: &EditorState, font_size: f32, word_wrap: bool, line: usize, col: usize) -> f32 {
-    if !word_wrap && editor.hidden.is_empty() {
+    let md = editor.md_live();
+    if !word_wrap && editor.hidden.is_empty() && !md.scaled {
         return editor_canvas::line_top(line, font_size);
     }
     let wrap_cols = word_wrap.then(|| {
@@ -133,8 +134,8 @@ pub(crate) fn row_top_in(editor: &EditorState, font_size: f32, word_wrap: bool, 
             font_size,
         )
     });
-    let offsets = editor_canvas::row_offsets(&editor.document, wrap_cols, &editor.hidden);
-    editor_canvas::row_top(&editor.document, &offsets, wrap_cols, line, col, font_size)
+    let offsets = editor_canvas::row_offsets(&editor.document, wrap_cols, &editor.hidden, &md);
+    editor_canvas::row_top(&editor.document, &offsets, wrap_cols, &md, line, col, font_size)
 }
 
 /// Assumed editor viewport width (px) when `EditorState::viewport_width`
@@ -173,7 +174,9 @@ pub fn scroll_cursor_into_view(state: &mut State, pane: Pane) -> iced::Task<Mess
 
     editor.reveal_line(editor.cursor.line);
     let line_top = row_top_in(editor, font_size, word_wrap, editor.cursor.line, editor.cursor.col);
-    let line_bottom = line_top + editor_canvas::line_height_px(font_size);
+    // The size this line's text is drawn at: bigger for a Markdown heading.
+    let line_font_size = font_size * editor.md_live().shape(editor.cursor.line).scale();
+    let line_bottom = line_top + editor_canvas::line_height_px(line_font_size);
     let viewport_height = if editor.viewport_height > 0.0 {
         editor.viewport_height
     } else {
@@ -199,8 +202,8 @@ pub fn scroll_cursor_into_view(state: &mut State, pane: Pane) -> iced::Task<Mess
         // Treats the caret as one char wide rather than a zero-width point,
         // so the char just typed at the far edge is fully in view, not just
         // the caret's own leading pixel.
-        let char_width = editor_canvas::char_width_px(font_size);
-        let col_left = editor_canvas::col_left(editor.cursor.col, font_size);
+        let char_width = editor_canvas::char_width_px(line_font_size);
+        let col_left = editor_canvas::col_left(editor.cursor.col, line_font_size);
         let col_right = col_left + char_width;
         let viewport_width = if editor.viewport_width > 0.0 {
             editor.viewport_width
@@ -316,15 +319,13 @@ pub(crate) fn max_scroll(editor: &EditorState, font_size: f32, word_wrap: bool) 
     let viewport_width = if editor.viewport_width > 0.0 { editor.viewport_width } else { ASSUMED_VIEWPORT_WIDTH };
     let viewport_height = if editor.viewport_height > 0.0 { editor.viewport_height } else { ASSUMED_VIEWPORT_HEIGHT };
     let wrap_cols = word_wrap.then(|| editor_canvas::wrap_cols_for_pane(viewport_width, font_size));
-    let rows = match editor_canvas::row_offsets(&editor.document, wrap_cols, &editor.hidden).last() {
-        Some(&rows) => rows as usize,
-        None => editor.document.line_count(),
-    };
-    let max_y = editor_canvas::content_height(rows, font_size) - viewport_height;
+    let md = editor.md_live();
+    let offsets = editor_canvas::row_offsets(&editor.document, wrap_cols, &editor.hidden, &md);
+    let max_y = editor_canvas::content_height_in(&offsets, editor.document.line_count(), font_size) - viewport_height;
     let max_x = if word_wrap {
         0.0
     } else {
-        editor_canvas::content_width(editor.max_line_chars(), font_size) - viewport_width
+        editor_canvas::content_width(editor.max_line_chars().max(md.max_cols), font_size) - viewport_width
     };
     (max_x.max(0.0), max_y.max(0.0))
 }

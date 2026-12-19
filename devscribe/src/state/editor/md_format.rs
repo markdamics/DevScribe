@@ -31,7 +31,7 @@ pub enum MdFormat {
 const TABLE_TEMPLATE: &str = "| Column | Column |\n| ------ | ------ |\n|        |        |";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListKind {
+pub(super) enum ListKind {
     Bullet,
     Numbered,
     Task,
@@ -39,7 +39,7 @@ enum ListKind {
 
 /// The list marker at the start of `rest` (the line after its indent), as
 /// `(kind, length in chars including the trailing space)`.
-fn parse_list_marker(rest: &str) -> Option<(ListKind, usize)> {
+pub(super) fn parse_list_marker(rest: &str) -> Option<(ListKind, usize)> {
     for bullet in ["- ", "* ", "+ "] {
         if let Some(after) = rest.strip_prefix(bullet) {
             for task in ["[ ] ", "[x] ", "[X] "] {

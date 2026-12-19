@@ -20,7 +20,7 @@ use crate::color::color;
 use crate::fonts;
 use crate::state::{
     first_word_occurrence, word_range_at, word_text_at, CursorPos, Direction, EditorDiagnostic, EditorInlayHint,
-    Message, Pane,
+    LineShape, MdLive, MdRole, MdStyle, Message, Pane, ROW_UNITS,
 };
 
 /// The font-size-to-`line_height`/`char_width` ratios the original static
@@ -109,13 +109,15 @@ pub struct EditorCanvas {
     /// with the unwrapped case (a line is just "one row" there) rather than
     /// duplicating all the position math per mode.
     pub word_wrap: bool,
-    /// Cumulative visual-row count before each buffer line, plus a trailing
-    /// total (`row_offsets`'s own doc comment) — `shell.rs` computes
+    /// Cumulative height before each buffer line, in `ROW_UNITS`ths of a
+    /// row, plus a trailing total (`row_offsets`'s own doc comment) — `shell.rs` computes
     /// this once per view rebuild (it needs `Document` access anyway, to
     /// size the canvas) and both `draw` and `hit_test` reuse the same copy
-    /// rather than each re-deriving it. Empty and unused whenever
-    /// `word_wrap` is off.
+    /// rather than each re-deriving it. Empty and unused while every line is
+    /// one normal row (no word wrap, folds or Markdown headings).
     pub wrap_offsets: Rc<Vec<u32>>,
+    /// Live Markdown styling and row heights; empty for other languages.
+    pub md: Rc<MdLive>,
     /// Set from the settings panel's font-size stepper.
     pub font_size: f32,
     /// In-file find (Ctrl+F) match ranges, as absolute char ranges — same
@@ -199,6 +201,32 @@ pub struct EditorCanvas {
     /// Ctrl+Shift+X format text (`Message::MdFormat`) instead of falling
     /// through to the app-wide shortcuts.
     pub markdown_keys: bool,
+}
+
+/// The text size one buffer line is drawn at.
+#[derive(Debug, Clone, Copy)]
+struct LineMetrics {
+    font_size: f32,
+    char_width: f32,
+    line_height: f32,
+}
+
+impl LineMetrics {
+    fn new(font_size: f32, shape: LineShape) -> Self {
+        let font_size = font_size * shape.scale();
+        Self { font_size, char_width: font_size * CHAR_WIDTH_RATIO, line_height: font_size * LINE_HEIGHT_RATIO }
+    }
+}
+
+/// How one run of text is painted.
+#[derive(Clone, Copy)]
+struct Ink {
+    color: Color,
+    font: iced::Font,
+    /// Draw it twice, a hair apart: there's no bold italic face bundled.
+    embolden: bool,
+    /// Let bracket-pair colours override `color`.
+    brackets: bool,
 }
 
 /// Local interaction state, plus the tessellated-geometry cache — neither is
@@ -312,21 +340,30 @@ struct CacheSig {
     semantic_ptr: usize,
     fold_ranges_ptr: usize,
     folded_ptr: usize,
+    md_ptr: usize,
     sticky_scopes: Vec<(String, usize)>,
 }
 
 impl EditorCanvas {
-    fn line_height(&self) -> f32 {
-        self.font_size * LINE_HEIGHT_RATIO
+    fn metrics(&self, line: usize) -> LineMetrics {
+        LineMetrics::new(self.font_size, self.md.shape(line))
+    }
+
+    /// Where the caret before `(line, col)` is drawn: the top-left corner
+    /// of that cell, in canvas coordinates.
+    fn cell_point(&self, line: usize, col: usize, canvas_width: f32) -> Point {
+        let wrap_cols = self.word_wrap.then(|| self.row_cols(canvas_width));
+        let row = row_position(&self.document, &self.md, wrap_cols, line, col);
+        let shape = self.md.shape(line);
+        Point::new(
+            GUTTER_WIDTH + TEXT_INSET + row.visual_col(col) as f32 * self.metrics(line).char_width,
+            units_top(line_units_top(&self.wrap_offsets, line) + row.row_in_line as u32 * shape.units, self.font_size),
+        )
     }
 
     /// The caret's top-left corner in canvas coordinates.
     fn caret_point(&self, bounds_width: f32) -> Point {
-        let (row_in_line, row_start_char, base_row) = self.wrap_row_for_line(self.cursor.line, self.cursor.col, bounds_width);
-        Point::new(
-            GUTTER_WIDTH + TEXT_INSET + self.cursor.col.saturating_sub(row_start_char) as f32 * self.char_width(),
-            TOP_PAD + (base_row + row_in_line) as f32 * self.line_height(),
-        )
+        self.cell_point(self.cursor.line, self.cursor.col, bounds_width)
     }
 
     /// Runs on every frame this canvas draws: notices the caret has moved
@@ -354,8 +391,8 @@ impl EditorCanvas {
         }
     }
 
-    /// Whether lines and visual rows differ (word wrap, or folded lines),
-    /// so positions go through `wrap_offsets`.
+    /// Whether lines and visual rows differ (word wrap, folded lines or
+    /// enlarged headings), so positions go through `wrap_offsets`.
     fn has_row_map(&self) -> bool {
         !self.wrap_offsets.is_empty()
     }
@@ -365,17 +402,14 @@ impl EditorCanvas {
         self.has_row_map() && self.wrap_offsets.get(line + 1).is_some_and(|&next| next == self.wrap_offsets[line])
     }
 
-    /// The wrap width in chars, or effectively unlimited without word wrap.
+    /// The wrap width in normal-sized chars, or effectively unlimited
+    /// without word wrap.
     fn row_cols(&self, canvas_width: f32) -> usize {
         if self.word_wrap {
-            wrap_cols_for(canvas_width - GUTTER_WIDTH - TEXT_INSET, self.char_width())
+            wrap_cols_for(canvas_width - GUTTER_WIDTH - TEXT_INSET, self.font_size * CHAR_WIDTH_RATIO)
         } else {
             usize::MAX
         }
-    }
-
-    fn char_width(&self) -> f32 {
-        self.font_size * CHAR_WIDTH_RATIO
     }
 
     /// See `CacheSig`'s own doc comment for what this is and why each field
@@ -420,6 +454,7 @@ impl EditorCanvas {
             semantic_ptr: Rc::as_ptr(&self.semantic) as usize,
             fold_ranges_ptr: Rc::as_ptr(&self.fold_ranges) as usize,
             folded_ptr: Rc::as_ptr(&self.folded) as usize,
+            md_ptr: Rc::as_ptr(&self.md) as usize,
             sticky_scopes: self.sticky_scopes.clone(),
         }
     }
@@ -430,50 +465,36 @@ impl EditorCanvas {
     /// canvas's own width (a line's column is just `x / char_width`
     /// regardless of how wide the canvas is).
     fn hit_test(&self, position: Point, canvas_width: f32) -> (usize, usize) {
-        let line_height = self.line_height();
-        let char_width = self.char_width();
         let total_lines = self.document.line_count().max(1);
+        let x = (position.x - GUTTER_WIDTH - TEXT_INSET).max(0.0);
 
         if self.has_row_map() {
-            let total_rows = self.wrap_offsets.last().copied().unwrap_or(1).max(1);
-            let row = (((position.y - TOP_PAD) / line_height).floor().max(0.0) as u32)
-                .min(total_rows - 1);
-            // Last buffer line whose starting row is still `<= row`.
-            let line = self
-                .wrap_offsets
-                .partition_point(|&o| o <= row)
-                .saturating_sub(1)
-                .min(total_lines - 1);
-            let row_in_line = (row - self.wrap_offsets[line]) as usize;
+            let total_units = self.wrap_offsets.last().copied().unwrap_or(ROW_UNITS).max(1);
+            let unit = units_at(position.y, self.font_size).min(total_units - 1);
+            let line = line_at_unit(&self.wrap_offsets, unit).min(total_lines - 1);
+            let shape = self.md.shape(line);
+            let col_in_row = (x / self.metrics(line).char_width).round() as usize;
+            if !self.word_wrap {
+                return (line, col_in_row.min(self.document.line_len_chars(line)));
+            }
 
-            let wrap_cols = self.row_cols(canvas_width);
+            let row_in_line = ((unit - self.wrap_offsets[line]) / shape.units) as usize;
+            let (cols, hang) = wrap_budget(shape, self.row_cols(canvas_width));
             let text = self.document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-            let row_starts = wrap_row_starts(&text, wrap_cols);
+            let row_starts = wrap_row_starts(&text, cols, hang);
             let row_in_line = row_in_line.min(row_starts.len() - 1);
             let row_start_char = byte_to_char(&text, row_starts[row_in_line]);
             let row_end_char = row_starts
                 .get(row_in_line + 1)
                 .map(|&b| byte_to_char(&text, b))
                 .unwrap_or_else(|| text.chars().count());
-
-            let x = position.x - GUTTER_WIDTH - TEXT_INSET;
-            let col_in_row = if x <= 0.0 { 0 } else { (x / char_width).round() as usize };
-            let col = row_start_char + col_in_row.min(row_end_char - row_start_char);
-            let col = if self.word_wrap { col } else { (row_start_char + col_in_row).min(self.document.line_len_chars(line)) };
-            return (line, col);
+            let col_in_row = if row_in_line > 0 { col_in_row.saturating_sub(hang) } else { col_in_row };
+            return (line, row_start_char + col_in_row.min(row_end_char - row_start_char));
         }
 
-        let line = ((position.y - TOP_PAD) / line_height).floor();
-        let line = (line.max(0.0) as usize).min(total_lines - 1);
-
-        let x = position.x - GUTTER_WIDTH - TEXT_INSET;
-        let col = if x <= 0.0 {
-            0
-        } else {
-            (x / char_width).round() as usize
-        };
-        let col = col.min(self.document.line_len_chars(line));
-        (line, col)
+        let line = ((units_at(position.y, self.font_size) / ROW_UNITS) as usize).min(total_lines - 1);
+        let col = (x / self.metrics(line).char_width).round() as usize;
+        (line, col.min(self.document.line_len_chars(line)))
     }
 
     /// Draws `content` (the exact bytes `[content_start_byte,
@@ -492,25 +513,30 @@ impl EditorCanvas {
         content_start_byte: usize,
         base_x: f32,
         y: f32,
-        base_color: Color,
-        font_size: f32,
-        line_height: f32,
-        mono: iced::Font,
+        metrics: LineMetrics,
+        ink: Ink,
     ) {
+        let base_color = ink.color;
         let fill = |frame: &mut Frame, piece: &str, x: f32, color: Color| {
-            frame.fill_text(Text {
-                content: piece.to_string(),
-                position: Point::new(x, y),
-                color,
-                size: Pixels(font_size),
-                line_height: LineHeight::Absolute(Pixels(line_height)),
-                font: mono,
-                align_y: Vertical::Top,
-                ..Text::default()
-            });
+            let mut draw = |x: f32| {
+                frame.fill_text(Text {
+                    content: piece.to_string(),
+                    position: Point::new(x, y),
+                    color,
+                    size: Pixels(metrics.font_size),
+                    line_height: LineHeight::Absolute(Pixels(metrics.line_height)),
+                    font: ink.font,
+                    align_y: Vertical::Top,
+                    ..Text::default()
+                });
+            };
+            draw(x);
+            if ink.embolden {
+                draw(x + metrics.font_size * 0.04);
+            }
         };
 
-        if !self.bracket_colorization_enabled || self.bracket_depths.is_empty() {
+        if !ink.brackets || !self.bracket_colorization_enabled || self.bracket_depths.is_empty() {
             fill(frame, content, base_x, base_color);
             return;
         }
@@ -521,7 +547,7 @@ impl EditorCanvas {
             return;
         }
 
-        let char_width = self.char_width();
+        let char_width = metrics.char_width;
         let palette = self.palette.bracket_pair_colors;
         let mut cursor_byte = 0usize;
         let mut cursor_chars = 0usize;
@@ -554,21 +580,60 @@ impl EditorCanvas {
         }
     }
 
+    /// Draws one visual row of a Markdown buffer from its live styling:
+    /// `row_text` starts at buffer byte `row_start`, drawn from `x0`.
+    fn draw_markdown_row(&self, frame: &mut Frame, row_text: &str, row_start: usize, x0: f32, y: f32, metrics: LineMetrics) {
+        let p = self.palette;
+        let LineMetrics { char_width, line_height, .. } = metrics;
+        let row_end = row_start + row_text.len();
+        let first = self.md.spans.partition_point(|s| s.end <= row_start);
+        let mut x = x0;
+        for span in self.md.spans[first..].iter().take_while(|s| s.start < row_end) {
+            let (start, end) = (span.start.max(row_start), span.end.min(row_end));
+            // Same guard as `fill_span_text`'s: never slice off a boundary.
+            let Some(piece) = row_text.get(start - row_start..end - row_start) else { continue };
+            let width = piece.chars().count() as f32 * char_width;
+            if !piece.trim().is_empty() {
+                let ink = markdown_ink(span.style, p);
+                if span.style.role == MdRole::Code {
+                    // Translucent, so a selection or find match under it
+                    // still shows.
+                    let pill = Path::rounded_rectangle(
+                        Point::new(x - 2.0, y + line_height * 0.08),
+                        Size::new(width + 4.0, line_height * 0.84),
+                        (line_height * 0.22).into(),
+                    );
+                    frame.fill(&pill, tint(p.text_muted, 0.12));
+                    frame.stroke(
+                        &pill,
+                        Stroke { style: Style::Solid(tint(p.text_muted, 0.3)), width: 1.0, ..Stroke::default() },
+                    );
+                }
+                self.fill_span_text(frame, piece, start, x, y, metrics, ink);
+                if span.style.strike {
+                    frame.fill(&Path::rectangle(Point::new(x, y + line_height * 0.52), Size::new(width, 1.0)), ink.color);
+                }
+            }
+            x += width;
+        }
+    }
+
     /// mini.diff's overlay, body half: a full-width tint behind a changed
     /// line — green for added, the warning hue for modified — and a red rule
     /// along the top of a line that has `HEAD` lines deleted above it.
     fn draw_diff_overlay_band(&self, frame: &mut Frame, line: usize, y: f32, width: f32) {
         let p = self.palette;
+        let line_height = self.metrics(line).line_height;
         let Some(mark) = self.gutter_marks.get(line).and_then(Option::as_ref) else {
             return;
         };
         let text_w = width - GUTTER_WIDTH;
         match mark {
             GutterMark::Added => {
-                frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, self.line_height())), tint(p.status_success, 0.14));
+                frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, line_height)), tint(p.status_success, 0.14));
             }
             GutterMark::Modified { .. } => {
-                frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, self.line_height())), tint(p.status_warning, 0.12));
+                frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, line_height)), tint(p.status_warning, 0.12));
             }
             GutterMark::RemovedAbove { .. } => {
                 frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, 1.5)), tint(p.status_danger, 0.8));
@@ -591,7 +656,8 @@ impl EditorCanvas {
             }
             _ => return,
         };
-        let x = end_x + self.char_width() * 2.0;
+        let metrics = self.metrics(line);
+        let x = end_x + metrics.char_width * 2.0;
         if x > width {
             return;
         }
@@ -599,8 +665,8 @@ impl EditorCanvas {
             content: label,
             position: Point::new(x, y),
             color: tint(p.status_danger, 0.75),
-            size: Pixels(self.font_size),
-            line_height: LineHeight::Absolute(Pixels(self.line_height())),
+            size: Pixels(metrics.font_size),
+            line_height: LineHeight::Absolute(Pixels(metrics.line_height)),
             font: fonts::mono_italic(),
             align_y: Vertical::Top,
             ..Text::default()
@@ -623,7 +689,17 @@ impl EditorCanvas {
     /// cover the syntax-colored glyphs underneath rather than blending
     /// with them — which is also why this runs after the row's text, not
     /// before it.
-    fn draw_row_overlays(&self, frame: &mut Frame, row_text: &str, row_start_byte_abs: usize, x0: f32, y: f32, max_x: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row_overlays(
+        &self,
+        frame: &mut Frame,
+        row_text: &str,
+        row_start_byte_abs: usize,
+        x0: f32,
+        y: f32,
+        max_x: f32,
+        metrics: LineMetrics,
+    ) {
         if !self.look.todo_highlights && !self.look.color_previews {
             return;
         }
@@ -649,8 +725,7 @@ impl EditorCanvas {
             return;
         }
 
-        let char_width = self.char_width();
-        let line_height = self.line_height();
+        let LineMetrics { font_size, char_width, line_height } = metrics;
         let bold = fonts::mono(iced::font::Weight::Bold);
         for (start, end, fill, fg) in badges {
             let col = row_text[..start].chars().count();
@@ -668,7 +743,7 @@ impl EditorCanvas {
                 content: piece.to_string(),
                 position: Point::new(bx, y),
                 color: color(fg),
-                size: Pixels(self.font_size),
+                size: Pixels(font_size),
                 line_height: LineHeight::Absolute(Pixels(line_height)),
                 font: bold,
                 align_y: Vertical::Top,
@@ -686,14 +761,14 @@ impl EditorCanvas {
     /// Underlines the mutable bindings (semantic tokens with the `mutable`
     /// modifier) in one visual row — `row_text` starts at buffer byte
     /// `row_start`, drawn from `x0`.
-    fn draw_mutable_underlines(&self, frame: &mut Frame, row_text: &str, row_start: usize, x0: f32, y: f32) {
+    fn draw_mutable_underlines(&self, frame: &mut Frame, row_text: &str, row_start: usize, x0: f32, y: f32, metrics: LineMetrics) {
         let ranges = &self.semantic.mutable;
         if ranges.is_empty() {
             return;
         }
         let row_end = row_start + row_text.len();
-        let char_width = self.char_width();
-        let underline_y = y + self.line_height() - 3.0;
+        let char_width = metrics.char_width;
+        let underline_y = y + metrics.line_height - 3.0;
         let first = ranges.partition_point(|&(_, end)| end <= row_start);
         for &(start, end) in ranges[first..].iter().take_while(|&&(start, _)| start < row_end) {
             let (start, end) = (start.max(row_start) - row_start, end.min(row_end) - row_start);
@@ -941,9 +1016,8 @@ impl EditorCanvas {
     /// just because 530ms passed.
     fn draw_content(&self, frame: &mut Frame, bounds: Rectangle) {
         let p = self.palette;
-        let font_size = self.font_size;
-        let line_height = self.line_height();
-        let char_width = self.char_width();
+        // Normal-sized rows; each line's own metrics shadow these below.
+        let LineMetrics { char_width, line_height, .. } = LineMetrics::new(self.font_size, LineShape::default());
 
         let mono = fonts::mono(iced::font::Weight::Normal);
         let mono_italic = fonts::mono_italic();
@@ -954,15 +1028,15 @@ impl EditorCanvas {
         // scroll tick.
         const OVERSCAN_LINES: usize = 8;
         let total_lines = self.document.line_count();
-        let text_x0 = GUTTER_WIDTH + TEXT_INSET;
+        let line_x0 = GUTTER_WIDTH + TEXT_INSET;
         let wrap_cols = self.row_cols(bounds.width);
 
-        // Visible range in *visual rows* — for an unwrapped document a row
+        // Visible range in *normal-height rows* — for an unwrapped document a row
         // is a buffer line, so `total_rows == total_lines` and
         // `first_line..last_line` below is identical to the pre-wrap
         // arithmetic; wrapping just means the two can diverge.
         let total_rows = if self.has_row_map() {
-            self.wrap_offsets.last().copied().unwrap_or(0) as usize
+            self.wrap_offsets.last().copied().unwrap_or(0).div_ceil(ROW_UNITS) as usize
         } else {
             total_lines
         };
@@ -973,14 +1047,15 @@ impl EditorCanvas {
         let last_row = (first_onscreen_row + onscreen_rows + OVERSCAN_LINES).min(total_rows);
 
         let (first_line, last_line) = if self.has_row_map() {
+            let (first_unit, last_unit) = (first_row * ROW_UNITS as usize, last_row * ROW_UNITS as usize);
             let first_line = self
                 .wrap_offsets
-                .partition_point(|&o| (o as usize) <= first_row)
+                .partition_point(|&o| (o as usize) <= first_unit)
                 .saturating_sub(1)
                 .min(total_lines.saturating_sub(1));
             let last_line = self
                 .wrap_offsets
-                .partition_point(|&o| (o as usize) < last_row)
+                .partition_point(|&o| (o as usize) < last_unit)
                 .min(total_lines);
             (first_line, last_line.max(first_line))
         } else {
@@ -1018,7 +1093,7 @@ impl EditorCanvas {
         } else {
             // +1 so a glyph straddling the right edge is still drawn, not
             // clipped to nothing.
-            (((bounds.width - text_x0).max(0.0) / char_width).ceil() as usize) + 1
+            (((bounds.width - line_x0).max(0.0) / char_width).ceil() as usize) + 1
         };
         // Clamps a column-derived x to the visible strip, so a rect or
         // underline spanning a pathological line stays a screen wide rather
@@ -1078,6 +1153,10 @@ impl EditorCanvas {
             if self.line_is_hidden(line) {
                 continue;
             }
+            let shape = self.md.shape(line);
+            let metrics = self.metrics(line);
+            let LineMetrics { font_size, char_width, line_height } = metrics;
+            let (line_cols, hang) = wrap_budget(shape, wrap_cols);
             let is_cursor_line = line == self.cursor.line;
             let line_start_idx = self.document.char_index(line, 0);
             let line_len = self.document.line_len_chars(line);
@@ -1101,8 +1180,8 @@ impl EditorCanvas {
             // modes instead of duplicating everything below per mode. See
             // `wrap_row_starts`'s own doc comment for the wrapped case.
             let row_starts: Vec<usize> =
-                if self.word_wrap { wrap_row_starts(&text, wrap_cols) } else { vec![0] };
-            let base_row = if self.has_row_map() { self.wrap_offsets[line] as usize } else { line };
+                if self.word_wrap { wrap_row_starts(&text, line_cols, hang) } else { vec![0] };
+            let base_units = line_units_top(&self.wrap_offsets, line);
             let text_len_bytes = text.len();
 
             for (row_in_line, &row_start_byte) in row_starts.iter().enumerate() {
@@ -1110,7 +1189,8 @@ impl EditorCanvas {
                 let row_end_byte = row_starts.get(row_in_line + 1).copied().unwrap_or(text_len_bytes);
                 let row_start_char = byte_to_char(&text, row_start_byte);
                 let row_end_char = if row_is_last { line_len.min(byte_to_char(&text, text_len_bytes)) } else { byte_to_char(&text, row_end_byte) };
-                let y = TOP_PAD + (base_row + row_in_line) as f32 * line_height;
+                let y = units_top(base_units + row_in_line as u32 * shape.units, self.font_size);
+                let text_x0 = if row_in_line > 0 { line_x0 + hang as f32 * char_width } else { line_x0 };
 
                 if is_cursor_line {
                     frame.fill(
@@ -1349,17 +1429,17 @@ impl EditorCanvas {
                     let row_start_byte_abs = line_start_byte + row_start_byte;
                     let row_end_byte_abs = line_start_byte + row_end_byte;
 
-                    if self.highlights.is_empty() {
+                    if !self.md.spans.is_empty() {
+                        self.draw_markdown_row(frame, row_text, row_start_byte_abs, text_x0, y, metrics);
+                    } else if self.highlights.is_empty() {
                         self.fill_span_text(
                             frame,
                             row_text,
                             row_start_byte_abs,
                             text_x0,
                             y,
-                            color(p.syntax_text),
-                            font_size,
-                            line_height,
-                            mono,
+                            metrics,
+                            Ink { color: color(p.syntax_text), font: mono, embolden: false, brackets: true },
                         );
                     } else {
                         // Spans are document-ordered and non-overlapping, so a
@@ -1399,21 +1479,26 @@ impl EditorCanvas {
                                     line_start_byte + seg_start,
                                     text_x0 + (walked_chars - row_start_char) as f32 * char_width,
                                     y,
-                                    highlight_color(span.kind, p),
-                                    font_size,
-                                    line_height,
-                                    if self.look.italic_syntax && matches!(span.kind, HighlightKind::Comment | HighlightKind::Keyword) {
-                                        mono_italic
-                                    } else {
-                                        mono
+                                    metrics,
+                                    Ink {
+                                        color: highlight_color(span.kind, p),
+                                        font: if self.look.italic_syntax
+                                            && matches!(span.kind, HighlightKind::Comment | HighlightKind::Keyword)
+                                        {
+                                            mono_italic
+                                        } else {
+                                            mono
+                                        },
+                                        embolden: false,
+                                        brackets: true,
                                     },
                                 );
                             }
                             idx += 1;
                         }
                     }
-                    self.draw_row_overlays(frame, row_text, row_start_byte_abs, text_x0, y, bounds.width);
-                    self.draw_mutable_underlines(frame, row_text, row_start_byte_abs, text_x0, y);
+                    self.draw_row_overlays(frame, row_text, row_start_byte_abs, text_x0, y, bounds.width, metrics);
+                    self.draw_mutable_underlines(frame, row_text, row_start_byte_abs, text_x0, y, metrics);
                 }
                 if row_is_last && self.folded.contains_key(&line) {
                     let end_x = text_x0 + (row_end_char - row_start_char) as f32 * char_width;
@@ -1525,7 +1610,7 @@ impl EditorCanvas {
         }
         let p = self.palette;
         let font_size = self.font_size;
-        let line_height = self.line_height();
+        let line_height = line_height_px(font_size);
         let mono = fonts::mono(iced::font::Weight::Medium);
         let text_x0 = GUTTER_WIDTH + TEXT_INSET;
 
@@ -1553,27 +1638,6 @@ impl EditorCanvas {
         );
     }
 
-    /// `(row_in_line, row_start_char, base_row)` for `col` on `line` —
-    /// word-wrap-aware positioning shared by `draw_caret_and_ghost` (for the
-    /// primary cursor) and `draw_extra_cursors` (for every multi-cursor
-    /// caret/selection edge), so neither has to duplicate the wrap-row scan.
-    fn wrap_row_for_line(&self, line: usize, col: usize, bounds_width: f32) -> (usize, usize, usize) {
-        if !self.has_row_map() {
-            return (0, 0, line);
-        }
-        if !self.word_wrap {
-            return (0, 0, self.wrap_offsets.get(line).copied().unwrap_or(0) as usize);
-        }
-        let text = self.document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-        let wrap_cols = self.row_cols(bounds_width);
-        let row_starts = wrap_row_starts(&text, wrap_cols);
-        let col_byte = char_to_byte(&text, col);
-        let row_in_line = row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1);
-        let row_start_char = byte_to_char(&text, row_starts[row_in_line]);
-        let base_row = self.wrap_offsets.get(line).copied().unwrap_or(0) as usize;
-        (row_in_line, row_start_char, base_row)
-    }
-
     /// The caret and ghost-text suggestion — the only parts of the editor
     /// that change on their own (the 530ms `CaretTick` blink) without any
     /// other input changing, so they're drawn fresh every `draw` call
@@ -1591,15 +1655,8 @@ impl EditorCanvas {
             return;
         }
         let p = self.palette;
-        let font_size = self.font_size;
-        let line_height = self.line_height();
-        let char_width = self.char_width();
-        let text_x0 = GUTTER_WIDTH + TEXT_INSET;
-
-        let (row_in_line, row_start_char, base_row) = self.wrap_row_for_line(line, self.cursor.col, bounds.width);
-
-        let y = TOP_PAD + (base_row + row_in_line) as f32 * line_height;
-        let x = text_x0 + (self.cursor.col - row_start_char) as f32 * char_width;
+        let LineMetrics { font_size, line_height, .. } = self.metrics(line);
+        let Point { x, y } = self.cell_point(line, self.cursor.col, bounds.width);
         if x > bounds.width {
             return;
         }
@@ -1643,9 +1700,6 @@ impl EditorCanvas {
             return;
         }
         let p = self.palette;
-        let line_height = self.line_height();
-        let char_width = self.char_width();
-        let text_x0 = GUTTER_WIDTH + TEXT_INSET;
 
         for (cursor, selection) in &self.extra_cursors {
             if let Some((start, end)) = selection {
@@ -1655,13 +1709,12 @@ impl EditorCanvas {
                     let line_len = self.document.line_len_chars(line);
                     let col0 = if line == start_line { start_col } else { 0 };
                     let col1 = if line == end_line { end_col } else { line_len + 1 };
-                    let (row_in_line, row_start_char, base_row) = self.wrap_row_for_line(line, col0, bounds.width);
-                    let y = TOP_PAD + (base_row + row_in_line) as f32 * line_height;
-                    let x0 = text_x0 + col0.saturating_sub(row_start_char) as f32 * char_width;
+                    let LineMetrics { char_width, line_height, .. } = self.metrics(line);
+                    let Point { x: x0, y } = self.cell_point(line, col0, bounds.width);
                     if x0 > bounds.width {
                         continue;
                     }
-                    let x1 = text_x0 + col1.saturating_sub(row_start_char) as f32 * char_width;
+                    let x1 = x0 + col1.saturating_sub(col0) as f32 * char_width;
                     frame.fill(
                         &Path::rectangle(Point::new(x0, y), Size::new((x1 - x0).max(char_width * 0.4), line_height)),
                         tint(p.accent_solid, 0.6),
@@ -1671,9 +1724,8 @@ impl EditorCanvas {
             if !self.caret_visible || cursor.line >= self.document.line_count() {
                 continue;
             }
-            let (row_in_line, row_start_char, base_row) = self.wrap_row_for_line(cursor.line, cursor.col, bounds.width);
-            let y = TOP_PAD + (base_row + row_in_line) as f32 * line_height;
-            let x = text_x0 + cursor.col.saturating_sub(row_start_char) as f32 * char_width;
+            let line_height = self.metrics(cursor.line).line_height;
+            let Point { x, y } = self.cell_point(cursor.line, cursor.col, bounds.width);
             if x > bounds.width {
                 continue;
             }
@@ -1784,7 +1836,7 @@ impl canvas::Program<Message> for EditorCanvas {
                 // A fold chevron, or the `⋯` after a folded line.
                 if self.fold_ranges.binary_search_by_key(&line, |&(start, _)| start).is_ok() {
                     let on_chevron = (FOLD_CHEVRON_X - 6.0..GUTTER_WIDTH).contains(&position.x);
-                    let text_end = col_left(self.document.line_len_chars(line), self.font_size);
+                    let text_end = col_left(self.document.line_len_chars(line), self.metrics(line).font_size);
                     let on_marker = self.folded.contains_key(&line) && position.x > text_end;
                     if on_chevron || on_marker {
                         return Some(canvas::Action::publish(Message::ToggleFold { line, pane: self.pane }).and_capture());
@@ -2291,10 +2343,42 @@ pub(crate) fn highlight_color(kind: HighlightKind, p: Palette) -> Color {
     }
 }
 
+/// The color and face a piece of live-styled Markdown is drawn in.
+fn markdown_ink(style: MdStyle, p: Palette) -> Ink {
+    let ink = match style.role {
+        MdRole::Text if style.bold => p.text_strong,
+        MdRole::Text => p.syntax_text,
+        MdRole::Marker => p.text_muted,
+        MdRole::Bullet => p.accent_solid,
+        MdRole::Heading => p.syntax_keyword,
+        MdRole::Code | MdRole::CodeBlock => p.syntax_string,
+        MdRole::Link => p.syntax_attribute,
+    };
+    Ink {
+        color: color(ink),
+        font: match (style.italic, style.bold) {
+            (true, _) => fonts::mono_italic(),
+            (false, true) => fonts::mono(iced::font::Weight::Bold),
+            (false, false) => fonts::mono(iced::font::Weight::Normal),
+        },
+        embolden: style.italic && style.bold,
+        // Muted link and task brackets shouldn't turn rainbow.
+        brackets: matches!(style.role, MdRole::Text | MdRole::CodeBlock),
+    }
+}
+
 /// Total content height for `line_count` lines at `font_size` — used to size
 /// the `Canvas` so it can sit inside a `scrollable` for vertical scrolling.
 pub fn content_height(line_count: usize, font_size: f32) -> f32 {
     TOP_PAD * 2.0 + line_count as f32 * font_size * LINE_HEIGHT_RATIO
+}
+
+/// `content_height` through `row_offsets`' output.
+pub fn content_height_in(offsets: &[u32], line_count: usize, font_size: f32) -> f32 {
+    match offsets.last() {
+        Some(&units) => units_top(units, font_size) + TOP_PAD,
+        None => content_height(line_count, font_size),
+    }
 }
 
 /// Total content width for a document whose longest line is
@@ -2324,13 +2408,80 @@ pub fn line_height_px(font_size: f32) -> f32 {
     font_size * LINE_HEIGHT_RATIO
 }
 
-/// The buffer line currently scrolled to the top of the viewport, at
-/// `scroll_offset`/`font_size` — `line_top`'s own inverse. Feeds
-/// `EditorState::sticky_scopes_at_line` (roadmap item 18): only meaningful
-/// without word wrap, where one buffer line is exactly one visual row (see
-/// `EditorCanvas::sticky_scopes`'s own doc comment).
-pub fn first_visible_line(scroll_offset: f32, font_size: f32) -> usize {
-    ((scroll_offset - TOP_PAD).max(0.0) / line_height_px(font_size)).floor() as usize
+/// The buffer line at canvas position `y` (e.g. the scroll offset, for the
+/// first visible line), given `row_offsets`' output. Not clamped to the
+/// document when `offsets` is empty.
+pub fn line_at_y(offsets: &[u32], y: f32, font_size: f32) -> usize {
+    line_at_unit(offsets, units_at(y, font_size))
+}
+
+fn line_at_unit(offsets: &[u32], unit: u32) -> usize {
+    if offsets.is_empty() {
+        return (unit / ROW_UNITS) as usize;
+    }
+    offsets.partition_point(|&o| o <= unit).saturating_sub(1).min(offsets.len().saturating_sub(2))
+}
+
+/// How many `ROW_UNITS`ths of a row lie above canvas position `y`.
+fn units_at(y: f32, font_size: f32) -> u32 {
+    ((y - TOP_PAD).max(0.0) * ROW_UNITS as f32 / line_height_px(font_size)).floor() as u32
+}
+
+/// The canvas position `units` below the first row's top.
+fn units_top(units: u32, font_size: f32) -> f32 {
+    TOP_PAD + units as f32 / ROW_UNITS as f32 * line_height_px(font_size)
+}
+
+/// How far down `line` starts, in `ROW_UNITS`ths of a row.
+fn line_units_top(offsets: &[u32], line: usize) -> u32 {
+    if offsets.is_empty() {
+        line as u32 * ROW_UNITS
+    } else {
+        offsets.get(line).copied().unwrap_or(0)
+    }
+}
+
+/// The columns a wrapped row of a `shape`d line holds, given how many
+/// normal-sized ones fit, and how many of them continuation rows leave
+/// blank.
+fn wrap_budget(shape: LineShape, wrap_cols: usize) -> (usize, usize) {
+    let cols = if shape.units == ROW_UNITS {
+        wrap_cols
+    } else {
+        (wrap_cols.saturating_mul(ROW_UNITS as usize) / shape.units as usize).max(1)
+    };
+    (cols, shape.hang.min(cols / 2))
+}
+
+/// Which visual row of its line a column is on.
+struct RowPosition {
+    row_in_line: usize,
+    row_start_char: usize,
+    /// Columns this row is indented by.
+    hang: usize,
+}
+
+impl RowPosition {
+    /// `col`'s distance from the text's left edge, in this line's columns.
+    fn visual_col(&self, col: usize) -> usize {
+        self.hang + col.saturating_sub(self.row_start_char)
+    }
+}
+
+fn row_position(document: &Document, md: &MdLive, wrap_cols: Option<usize>, line: usize, col: usize) -> RowPosition {
+    let Some(wrap_cols) = wrap_cols else {
+        return RowPosition { row_in_line: 0, row_start_char: 0, hang: 0 };
+    };
+    let (cols, hang) = wrap_budget(md.shape(line), wrap_cols);
+    let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
+    let col_byte = char_to_byte(&text, col);
+    let row_starts = wrap_row_starts(&text, cols, hang);
+    let row_in_line = row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1);
+    RowPosition {
+        row_in_line,
+        row_start_char: byte_to_char(&text, row_starts[row_in_line]),
+        hang: if row_in_line > 0 { hang } else { 0 },
+    }
 }
 
 /// Absolute x-position (canvas coordinates, what `scroll_offset_x` is
@@ -2382,6 +2533,7 @@ pub fn cursor_pixel_pos_wrapped(
     document: &Document,
     word_wrap: bool,
     hidden: &[(usize, usize)],
+    md: &MdLive,
     line: usize,
     col: usize,
     font_size: f32,
@@ -2390,39 +2542,28 @@ pub fn cursor_pixel_pos_wrapped(
     header_height: f32,
     pane_width: f32,
 ) -> (f32, f32) {
-    if !word_wrap && hidden.is_empty() {
+    if !word_wrap && hidden.is_empty() && !md.scaled {
         return cursor_pixel_pos(line, col, font_size, scroll_offset, scroll_offset_x, header_height);
     }
-    let char_width = font_size * CHAR_WIDTH_RATIO;
-    let line_height = font_size * LINE_HEIGHT_RATIO;
+    let LineMetrics { char_width, line_height, .. } = LineMetrics::new(font_size, md.shape(line));
     let wrap_cols = word_wrap.then(|| wrap_cols_for_pane(pane_width, font_size));
-    let row_start_char = match wrap_cols {
-        Some(cols) => {
-            let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-            let col_byte = char_to_byte(&text, col);
-            let row_starts = wrap_row_starts(&text, cols);
-            let row_in_line =
-                row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1);
-            byte_to_char(&text, row_starts[row_in_line])
-        }
-        None => 0,
-    };
-
-    let offsets = row_offsets(document, wrap_cols, hidden);
-    let row_top = row_top(document, &offsets, wrap_cols, line, col, font_size);
-    let x = GUTTER_WIDTH + TEXT_INSET + (col - row_start_char) as f32 * char_width - scroll_offset_x;
+    let offsets = row_offsets(document, wrap_cols, hidden, md);
+    let row_top = row_top(document, &offsets, wrap_cols, md, line, col, font_size);
+    let visual_col = row_position(document, md, wrap_cols, line, col).visual_col(col);
+    let x = GUTTER_WIDTH + TEXT_INSET + visual_col as f32 * char_width - scroll_offset_x;
     // +1 row so the popup appears *below* the row, not overlapping it.
     let y = header_height + row_top + line_height - scroll_offset;
     (x, y)
 }
 
-/// Visual-row offsets for a document laid out with optional word wrap
-/// (`wrap_cols`) and folded lines (`hidden`: sorted, disjoint, inclusive
-/// line ranges, which take no rows) — the same shape as `row_offsets`.
-/// Empty when neither applies: every line is then exactly one row, and
-/// callers use the plain line arithmetic instead.
-pub fn row_offsets(document: &Document, wrap_cols: Option<usize>, hidden: &[(usize, usize)]) -> Vec<u32> {
-    if wrap_cols.is_none() && hidden.is_empty() {
+/// How far down each buffer line starts, plus a trailing total, in
+/// `ROW_UNITS`ths of a normal row — for a document laid out with optional
+/// word wrap (`wrap_cols`), folded lines (`hidden`: sorted, disjoint,
+/// inclusive line ranges, which take no rows) and enlarged Markdown
+/// headings (`md`). Empty when none apply: every line is then exactly one
+/// normal row, and callers use the plain line arithmetic instead.
+pub fn row_offsets(document: &Document, wrap_cols: Option<usize>, hidden: &[(usize, usize)], md: &MdLive) -> Vec<u32> {
+    if wrap_cols.is_none() && hidden.is_empty() && !md.scaled {
         return Vec::new();
     }
     let line_count = document.line_count();
@@ -2437,13 +2578,16 @@ pub fn row_offsets(document: &Document, wrap_cols: Option<usize>, hidden: &[(usi
         if next_hidden < hidden.len() && hidden[next_hidden].0 <= line {
             continue;
         }
-        total += match wrap_cols {
-            Some(cols) => {
+        let shape = md.shape(line);
+        let rows = match wrap_cols {
+            Some(wrap_cols) => {
+                let (cols, hang) = wrap_budget(shape, wrap_cols);
                 let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-                wrap_row_starts(&text, cols).len() as u32
+                wrap_row_starts(&text, cols, hang).len() as u32
             }
             None => 1,
         };
+        total += rows * shape.units;
     }
     offsets.push(total);
     offsets
@@ -2451,30 +2595,20 @@ pub fn row_offsets(document: &Document, wrap_cols: Option<usize>, hidden: &[(usi
 
 /// The top of the visual row `(line, col)` lands on, given `row_offsets`'
 /// output for the same layout — `line_top` when `offsets` is empty.
-pub fn row_top(document: &Document, offsets: &[u32], wrap_cols: Option<usize>, line: usize, col: usize, font_size: f32) -> f32 {
+pub fn row_top(
+    document: &Document,
+    offsets: &[u32],
+    wrap_cols: Option<usize>,
+    md: &MdLive,
+    line: usize,
+    col: usize,
+    font_size: f32,
+) -> f32 {
     if offsets.is_empty() {
         return line_top(line, font_size);
     }
-    let row_in_line = match wrap_cols {
-        Some(cols) => {
-            let text = document.line_text_capped(line, crate::state::MAX_RENDERED_LINE_CHARS);
-            let col_byte = char_to_byte(&text, col);
-            let row_starts = wrap_row_starts(&text, cols);
-            row_starts.partition_point(|&b| b <= col_byte).saturating_sub(1).min(row_starts.len() - 1)
-        }
-        None => 0,
-    };
-    let rows_before_line = offsets.get(line).copied().unwrap_or(0) as usize;
-    TOP_PAD + (rows_before_line + row_in_line) as f32 * font_size * LINE_HEIGHT_RATIO
-}
-
-/// The buffer line shown on visual row `row`, given `row_offsets`' output
-/// (`row` itself when `offsets` is empty).
-pub fn line_at_row(offsets: &[u32], row: usize) -> usize {
-    if offsets.is_empty() {
-        return row;
-    }
-    offsets.partition_point(|&o| (o as usize) <= row).saturating_sub(1).min(offsets.len().saturating_sub(2))
+    let row_in_line = row_position(document, md, wrap_cols, line, col).row_in_line as u32;
+    units_top(line_units_top(offsets, line) + row_in_line * md.shape(line).units, font_size)
 }
 
 /// Characters that fit in one wrapped row, given the *text* width already
@@ -2502,11 +2636,13 @@ pub fn wrap_cols_for_pane(pane_width: f32, font_size: f32) -> usize {
 /// breaks at the byte just past the row's last space when the row has one,
 /// otherwise hard-breaks at exactly `wrap_cols` chars — so one unbroken
 /// token (a long URL, a minified identifier) still can't grow a row past
-/// its column budget. The row *count* this produces is what
+/// its column budget. Rows after the first hold `hang` fewer, for their
+/// indent (see `LineShape::hang`). The row *count* this produces is what
 /// `row_offsets` keys the vertical layout on, so any change here has
 /// to stay consistent with it.
-fn wrap_row_starts(text: &str, wrap_cols: usize) -> Vec<usize> {
-    let wrap_cols = wrap_cols.max(1);
+fn wrap_row_starts(text: &str, wrap_cols: usize, hang: usize) -> Vec<usize> {
+    let hanging_cols = wrap_cols.saturating_sub(hang).max(1);
+    let mut wrap_cols = wrap_cols.max(1);
     let mut starts = vec![0usize];
     let mut row_start_byte = 0usize;
     let mut row_chars = 0usize;
@@ -2520,6 +2656,7 @@ fn wrap_row_starts(text: &str, wrap_cols: usize) -> Vec<usize> {
                 _ => byte_idx,
             };
             starts.push(break_at);
+            wrap_cols = hanging_cols;
             // At most `wrap_cols` chars can sit in `[break_at, byte_idx)` —
             // the row that just ended was exactly `wrap_cols` chars, and
             // `break_at` is somewhere inside it — so this recount is
@@ -2558,19 +2695,19 @@ mod tests {
 
     #[test]
     fn wrap_row_starts_does_not_break_a_line_shorter_than_wrap_cols() {
-        assert_eq!(wrap_row_starts("hello", 80), vec![0]);
+        assert_eq!(wrap_row_starts("hello", 80, 0), vec![0]);
     }
 
     #[test]
     fn wrap_row_starts_does_not_break_a_line_exactly_wrap_cols_long() {
-        assert_eq!(wrap_row_starts("abcde", 5), vec![0]);
+        assert_eq!(wrap_row_starts("abcde", 5, 0), vec![0]);
     }
 
     #[test]
     fn wrap_row_starts_hard_breaks_an_unbroken_token_with_no_space() {
         // "abcdef" has no space to break at, so it hard-breaks at exactly
         // `wrap_cols` chars rather than growing past its budget.
-        assert_eq!(wrap_row_starts("abcdef", 5), vec![0, 5]);
+        assert_eq!(wrap_row_starts("abcdef", 5, 0), vec![0, 5]);
     }
 
     #[test]
@@ -2578,19 +2715,19 @@ mod tests {
         // wrap_cols=5: "ab cdef" overflows at the 6th char ('e'); the row's
         // last space is right after "ab", so it breaks there (byte 3) and
         // "cdef" moves to the next row, rather than hard-breaking mid-word.
-        assert_eq!(wrap_row_starts("ab cdef", 5), vec![0, 3]);
+        assert_eq!(wrap_row_starts("ab cdef", 5, 0), vec![0, 3]);
     }
 
     #[test]
     fn wrap_row_starts_treats_an_empty_line_as_a_single_row() {
-        assert_eq!(wrap_row_starts("", 80), vec![0]);
+        assert_eq!(wrap_row_starts("", 80, 0), vec![0]);
     }
 
     #[test]
     fn wrap_row_starts_clamps_wrap_cols_to_at_least_one() {
         // A pathologically narrow pane still makes progress one char per
         // row instead of never breaking (or panicking on a divide by zero).
-        assert_eq!(wrap_row_starts("abc", 0), vec![0, 1, 2]);
+        assert_eq!(wrap_row_starts("abc", 0, 0), vec![0, 1, 2]);
     }
 
     #[test]
@@ -2598,7 +2735,7 @@ mod tests {
         // Each of these three chars is 3 bytes; breaking at a byte offset
         // that isn't a char boundary would panic the moment `draw`/
         // `hit_test` tried to slice `text` with it.
-        let starts = wrap_row_starts("日本語", 2);
+        let starts = wrap_row_starts("日本語", 2, 0);
         assert_eq!(starts, vec![0, 6]);
         assert!("日本語".is_char_boundary(6));
     }
@@ -2609,14 +2746,14 @@ mod tests {
         // into several, "" is 1 row.
         let document = Document::from_str("short\na much longer line here\n\n");
         let wrap_cols = 5;
-        let offsets = row_offsets(&document, Some(wrap_cols), &[]);
+        let offsets = row_offsets(&document, Some(wrap_cols), &[], &MdLive::default());
 
         assert_eq!(offsets.len(), document.line_count() + 1);
         assert_eq!(offsets[0], 0);
         for line in 0..document.line_count() {
             let text = document.line_text_capped(line, MAX_RENDERED_LINE_CHARS_TEST);
-            let rows = wrap_row_starts(&text, wrap_cols).len() as u32;
-            assert_eq!(offsets[line + 1], offsets[line] + rows, "line {line}");
+            let rows = wrap_row_starts(&text, wrap_cols, 0).len() as u32;
+            assert_eq!(offsets[line + 1], offsets[line] + rows * ROW_UNITS, "line {line}");
         }
     }
 
@@ -2637,21 +2774,21 @@ mod tests {
     fn folded_lines_take_no_rows() {
         let document = Document::from_str("a\nb\nc\nd\ne\n");
         // Lines 1-2 hidden (a fold on line 0), and the trailing empty line.
-        let offsets = row_offsets(&document, None, &[(1, 2)]);
-        assert_eq!(offsets, vec![0, 1, 1, 1, 2, 3, 4]);
-        assert_eq!(line_at_row(&offsets, 0), 0);
-        assert_eq!(line_at_row(&offsets, 1), 3, "row 1 is the first line after the fold");
-        assert_eq!(line_at_row(&offsets, 2), 4);
-        assert_eq!(row_top(&document, &offsets, None, 3, 0, 10.0), line_top(1, 10.0));
-        assert!(row_offsets(&document, None, &[]).is_empty(), "no folds, no wrap: plain line arithmetic");
+        let offsets = row_offsets(&document, None, &[(1, 2)], &MdLive::default());
+        assert_eq!(offsets, vec![0, 20, 20, 20, 40, 60, 80]);
+        assert_eq!(line_at_unit(&offsets, 0), 0);
+        assert_eq!(line_at_unit(&offsets, ROW_UNITS), 3, "row 1 is the first line after the fold");
+        assert_eq!(line_at_unit(&offsets, 2 * ROW_UNITS), 4);
+        assert_eq!(row_top(&document, &offsets, None, &MdLive::default(), 3, 0, 10.0), line_top(1, 10.0));
+        assert!(row_offsets(&document, None, &[], &MdLive::default()).is_empty(), "no folds, no wrap: plain line arithmetic");
     }
 
     #[test]
     fn folds_and_wrap_combine() {
         let document = Document::from_str("aaaa aaaa\nb\ncccc cccc\n");
-        let offsets = row_offsets(&document, Some(5), &[(1, 1)]);
+        let offsets = row_offsets(&document, Some(5), &[(1, 1)], &MdLive::default());
         // Two rows, the hidden line, two rows, the empty last line.
-        assert_eq!(offsets, vec![0, 2, 2, 4, 5]);
+        assert_eq!(offsets, vec![0, 40, 40, 80, 100]);
     }
 
     const MAX_RENDERED_LINE_CHARS_TEST: usize = crate::state::MAX_RENDERED_LINE_CHARS;
@@ -2716,5 +2853,126 @@ mod tests {
     fn swatch_text_contrasts_with_its_fill() {
         assert_eq!(contrast_text(Rgba::hex(0xFFFFFF)), Rgba::BLACK);
         assert_eq!(contrast_text(Rgba::hex(0x001419)), Rgba::WHITE);
+    }
+
+    /// A bare canvas over `text`, laid out `width` px wide like `shell.rs`
+    /// does it.
+    fn markdown_canvas(text: &str, word_wrap: bool, hidden: &[(usize, usize)], width: f32) -> EditorCanvas {
+        use devscribe_core::theme::{palette, Accent, ThemeMode};
+        let font_size = 13.0;
+        let document = Document::from_str(text);
+        let md = Rc::new(MdLive::parse(&document));
+        let wrap_cols = word_wrap.then(|| wrap_cols_for_pane(width, font_size));
+        let wrap_offsets = Rc::new(row_offsets(&document, wrap_cols, hidden, &md));
+        EditorCanvas {
+            look: EditorLook::default(),
+            leader_active: false,
+            focus_request: None,
+            diff_overlay: false,
+            document,
+            cursor: CursorPos::default(),
+            selection: None,
+            palette: palette(ThemeMode::Dark, Accent::default()),
+            caret_visible: true,
+            highlights: Rc::default(),
+            diagnostics: Rc::default(),
+            bracket_depths: Rc::default(),
+            bracket_colorization_enabled: false,
+            inlay_hints: Rc::default(),
+            gutter_marks: Rc::default(),
+            content_revision: 0,
+            pending_revert_line: None,
+            problem_lens_enabled: false,
+            show_line_numbers: true,
+            word_wrap,
+            wrap_offsets,
+            md,
+            font_size,
+            find_matches: Vec::new(),
+            find_current: 0,
+            bracket_match: None,
+            occurrences: Vec::new(),
+            scroll_offset: 0.0,
+            viewport_height: 800.0,
+            ghost_text: None,
+            pane: Pane::Primary,
+            extra_cursors: Vec::new(),
+            bookmarks: Default::default(),
+            lightbulb_line: None,
+            semantic: Rc::default(),
+            fold_ranges: Rc::default(),
+            folded: Rc::default(),
+            smooth_scrolling: false,
+            smooth_caret: false,
+            sticky_scopes: Vec::new(),
+            markdown_keys: false,
+        }
+    }
+
+    const MARKDOWN: &str = "# A first heading long enough that it has to wrap\n\n\
+        plain **bold** text that is also long enough to wrap onto more rows\n\
+        ## Second\n\
+        - a list item with `code` in it, going on for long enough to wrap twice over in a narrow pane\n\
+        \x20 - nested \u{e1}\u{e9}\u{65e5}\u{672c} item that also wraps around somewhere past the edge of it\n\
+        ### Third\n\
+        last";
+
+    #[test]
+    fn clicking_a_drawn_cell_lands_on_that_cell() {
+        let width = 360.0;
+        for word_wrap in [false, true] {
+            for hidden in [&[][..], &[(1, 2)][..]] {
+                let canvas = markdown_canvas(MARKDOWN, word_wrap, hidden, width);
+                let mut previous_bottom = TOP_PAD;
+                for line in 0..canvas.document.line_count() {
+                    if canvas.line_is_hidden(line) {
+                        continue;
+                    }
+                    let height = canvas.metrics(line).line_height;
+                    let top = canvas.cell_point(line, 0, width).y;
+                    assert!((top - previous_bottom).abs() < 0.01, "line {line} starts where the one above ends");
+                    for col in 0..=canvas.document.line_len_chars(line) {
+                        let point = canvas.cell_point(line, col, width);
+                        for dy in [0.5, height - 0.5] {
+                            let hit = canvas.hit_test(Point::new(point.x, point.y + dy), width);
+                            assert_eq!(hit, (line, col), "wrap {word_wrap}, hidden {hidden:?}");
+                        }
+                        if word_wrap {
+                            assert!(point.x <= width + 0.01, "({line}, {col}) is cut off at {}", point.x);
+                        }
+                        previous_bottom = point.y + height;
+                    }
+                }
+                let total = content_height_in(&canvas.wrap_offsets, canvas.document.line_count(), canvas.font_size);
+                assert!((total - TOP_PAD - previous_bottom).abs() < 0.01, "the canvas ends under the last line");
+            }
+        }
+    }
+
+    #[test]
+    fn popups_open_under_the_drawn_cell() {
+        let width = 360.0;
+        for word_wrap in [false, true] {
+            let canvas = markdown_canvas(MARKDOWN, word_wrap, &[], width);
+            for (line, col) in [(0, 4), (0, 40), (4, 60), (6, 5), (7, 2)] {
+                let cell = canvas.cell_point(line, col, width);
+                let (x, y) = cursor_pixel_pos_wrapped(
+                    &canvas.document, word_wrap, &[], &canvas.md, line, col, canvas.font_size, 0.0, 0.0, 0.0, width,
+                );
+                assert!((x - cell.x).abs() < 0.01, "({line}, {col})");
+                assert!((y - cell.y - canvas.metrics(line).line_height).abs() < 0.01, "({line}, {col})");
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_list_rows_hang_under_their_text() {
+        let canvas = markdown_canvas("- aaaa bbbb cccc dddd eeee ffff\n", true, &[], 200.0);
+        let second_row = canvas.cell_point(0, 22, 200.0);
+        assert!(second_row.y > canvas.cell_point(0, 0, 200.0).y);
+        assert_eq!(wrap_row_starts("- aaaa bbbb cccc", 8, 2), vec![0, 7, 12]);
+        let text_x = canvas.cell_point(0, 2, 200.0).x;
+        let starts = wrap_row_starts("- aaaa bbbb cccc dddd eeee ffff", wrap_cols_for_pane(200.0, 13.0), 2);
+        assert_eq!(canvas.cell_point(0, starts[1], 200.0).x, text_x);
     }
 }

@@ -122,15 +122,13 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     let hidden = editor.hidden.clone();
     let fold_ranges = editor.fold_ranges.clone();
     let folded = editor.folded.clone();
+    let md = editor.md_live();
     let unwrapped_offsets = std::rc::Rc::new(if word_wrap {
         Vec::new()
     } else {
-        editor_canvas::row_offsets(&document, None, &hidden)
+        editor_canvas::row_offsets(&document, None, &hidden, &md)
     });
-    let first_visible = editor_canvas::line_at_row(
-        &unwrapped_offsets,
-        editor_canvas::first_visible_line(view.scroll_offset, font_size),
-    );
+    let first_visible = editor_canvas::line_at_y(&unwrapped_offsets, view.scroll_offset, font_size);
     // incline.nvim hides a window's label while the cursor is on the line
     // it would cover — the first visible one.
     let incline_hidden = first_visible == view.cursor.line;
@@ -148,7 +146,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     } else {
         editor.sticky_scopes_at_line(first_visible)
     };
-    let max_line_chars = editor.max_line_chars();
+    let max_line_chars = editor.max_line_chars().max(md.max_cols);
     // Position-checked here (not trusted from storage) — see
     // `GhostCompletion`'s own doc comment. Only the suggestion's first line
     // is shown; see `EditorCanvas::ghost_text`'s own doc comment for why.
@@ -176,7 +174,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         // length) cost this accepts whenever it's actually on.
         let wrap_offsets = if word_wrap {
             let wrap_cols = editor_canvas::wrap_cols_for_pane(size.width, font_size);
-            std::rc::Rc::new(editor_canvas::row_offsets(&document, Some(wrap_cols), &hidden))
+            std::rc::Rc::new(editor_canvas::row_offsets(&document, Some(wrap_cols), &hidden, &md))
         } else {
             unwrapped_offsets.clone()
         };
@@ -203,6 +201,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
             show_line_numbers,
             word_wrap,
             wrap_offsets: wrap_offsets.clone(),
+            md: md.clone(),
             font_size,
             find_matches: find_matches.clone(),
             find_current,
@@ -235,16 +234,14 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         } else {
             editor_canvas::content_width(max_line_chars, font_size).max(size.width)
         };
-        let content_rows = match wrap_offsets.last() {
-            Some(&rows) => rows as usize,
-            None => line_count,
-        };
+        let content_height = editor_canvas::content_height_in(&wrap_offsets, line_count, font_size);
+        // In whatever unit `row_for_line` below counts in: plain lines, or
+        // `row_offsets`' fractions of a row.
+        let content_rows = wrap_offsets.last().map_or(line_count, |&units| units as usize);
 
         let canvas_widget = canvas(program)
             .width(Length::Fixed(canvas_width))
-            .height(Length::Fixed(editor_canvas::content_height(
-                content_rows, font_size,
-            )));
+            .height(Length::Fixed(content_height));
 
         let scroll = scrollable(canvas_widget)
             .id(match pane {
@@ -306,7 +303,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
             palette: p,
             pane,
             total_rows: content_rows.max(1),
-            content_height: editor_canvas::content_height(content_rows, font_size),
+            content_height,
             viewport_height: size.height,
             scroll_offset,
             cursor_row: row_for_line(cursor.line),
@@ -550,13 +547,19 @@ pub(crate) fn split_resize_handle(p: Palette) -> Element<'static, Message> {
     .into()
 }
 
+/// Makes a press anywhere in `pane` focus it, including on content with no
+/// text editor of its own to report the click (previews, diffs, the header).
+fn focusable_pane(content: Element<'_, Message>, pane: Pane) -> Element<'_, Message> {
+    mouse_area(content).on_press(Message::PaneFocused(pane)).into()
+}
+
 fn content_area(state: &State, p: Palette) -> Element<'_, Message> {
     let primary = primary_content(state, p);
     match split_pane_view(state, p) {
         Some(split) => row![
-            container(primary).width(Length::Fixed(state.split_primary_width)).height(Length::Fill),
+            container(focusable_pane(primary, Pane::Primary)).width(Length::Fixed(state.split_primary_width)).height(Length::Fill),
             split_resize_handle(p),
-            container(split).width(Length::Fill).height(Length::Fill),
+            container(focusable_pane(split, Pane::Split)).width(Length::Fill).height(Length::Fill),
         ]
         .width(Length::Fill)
         .height(Length::Fill)

@@ -176,7 +176,7 @@ pub fn cycle_tab(state: &mut State, step: i32) -> iced::Task<Message> {
     if keys.is_empty() {
         return iced::Task::none();
     }
-    let current = state.active_tab.as_ref().and_then(|k| keys.iter().position(|x| x == k));
+    let current = focused_tab(state).and_then(|k| keys.iter().position(|x| x == k));
     let next = match current {
         Some(i) => (i as i32 + step).rem_euclid(keys.len() as i32) as usize,
         None => 0,

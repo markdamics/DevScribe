@@ -20,6 +20,7 @@ mod open;
 mod lsp_glue;
 mod folding;
 mod md_format;
+mod md_live;
 
 pub use text_utils::*;
 pub use layout::*;
@@ -31,6 +32,7 @@ pub use panes::*;
 pub use open::*;
 pub use lsp_glue::*;
 pub use md_format::MdFormat;
+pub use md_live::{LineShape, MdLive, MdRole, MdStyle, ROW_UNITS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CursorPos {
@@ -414,6 +416,8 @@ pub struct EditorState {
     /// text it was computed from is still the text on screen. See
     /// `HighlightJob`.
     edit_seq: u64,
+    /// See `EditorState::md_live`.
+    md_live_cache: md_live::MdLiveCache,
     /// A `textDocument/formatting` request in flight for this buffer — see
     /// `FormatRequest`.
     pub format_request: Option<FormatRequest>,

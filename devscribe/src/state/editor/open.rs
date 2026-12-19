@@ -215,40 +215,49 @@ pub fn open_file_paths(state: &State) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Opens `path` as a `File` tab, or focuses it if already open. Shared by
+/// Opens `path` as a `File` tab, or focuses it if already open — in the
+/// focused pane when the editor is split (see `show_tab`). Shared by
 /// `SelectFile`, `SearchResultSelected`, and the palette's file-open entries
 /// — this is what makes opening a second file additive instead of a
 /// replace.
 pub fn open_or_focus_file(state: &mut State, path: PathBuf) {
+    if !open_file_tab(state, &path) {
+        return;
+    }
+    let key = TabKey::File(path);
+    show_tab(state, key.clone());
+    touch_tab_mru(state, &key);
+    enforce_tab_limit(state);
+    persist_session(state);
+}
+
+/// The "make sure it has a tab" half of `open_or_focus_file`, without
+/// showing it in any pane. Returns whether `path` is now open as a tab.
+pub(super) fn open_file_tab(state: &mut State, path: &Path) -> bool {
     // The Notes window keeps Markdown tabs only.
-    if state.app_mode == AppMode::Markdown && !is_markdown_path(&path) {
-        open_non_markdown_externally(state, &path);
-        return;
+    if state.app_mode == AppMode::Markdown && !is_markdown_path(path) {
+        open_non_markdown_externally(state, path);
+        return false;
     }
-    let key = TabKey::File(path.clone());
+    let key = TabKey::File(path.to_path_buf());
     if state.open_tabs.iter().any(|t| t.key() == key) {
-        state.active_tab = Some(key.clone());
-        touch_tab_mru(state, &key);
-        persist_session(state);
-        return;
+        return true;
     }
-    if let Ok(document) = Document::open(&path) {
-        state.open_tabs.push(OpenTab::File(Box::new(EditorState::new(document, path.clone()))));
-        // Not while restoring a session at startup — every restored tab
-        // goes through this same "not already open" branch in one tight
-        // loop, and none of them should animate in; only a tab opened by a
-        // live `Message` during this session should.
-        if !state.restoring_session {
-            state.tab_opening.insert(key.clone(), Instant::now());
-        }
-        state.active_tab = Some(key.clone());
-        touch_tab_mru(state, &key);
-        send_did_open_for(state, &path);
-        send_copilot_did_open_for(state, &path);
-        recompute_diff_for(state, &path);
-        enforce_tab_limit(state);
-        persist_session(state);
+    let Ok(document) = Document::open(path) else {
+        return false;
+    };
+    state.open_tabs.push(OpenTab::File(Box::new(EditorState::new(document, path.to_path_buf()))));
+    // Not while restoring a session at startup — every restored tab
+    // goes through this same "not already open" branch in one tight
+    // loop, and none of them should animate in; only a tab opened by a
+    // live `Message` during this session should.
+    if !state.restoring_session {
+        state.tab_opening.insert(key, Instant::now());
     }
+    send_did_open_for(state, path);
+    send_copilot_did_open_for(state, path);
+    recompute_diff_for(state, path);
+    true
 }
 
 /// Opens `path` as a `File` tab if it isn't one already, same as

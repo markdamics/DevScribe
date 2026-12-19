@@ -1252,7 +1252,17 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     let chat_was_visible = chat_thread_visible(state);
     let tab_layout_before = tab_bar_layout_signature(state);
     let active_file_before = active_file_path(state);
+    let active_tab_before = state.active_tab.clone();
     let mut task = update_impl(state, message);
+    // Chat, search and diffs only ever open in the primary pane; going to
+    // one takes focus there, whichever route it was opened by.
+    if state.active_pane == Pane::Split
+        && state.split_tab.is_some()
+        && state.active_tab != active_tab_before
+        && !matches!(state.active_tab, None | Some(TabKey::File(_)))
+    {
+        request_pane_focus(state, Pane::Primary);
+    }
     // Split's preview follows the editor however the editor got scrolled.
     task = iced::Task::batch([task, sync_preview_to_editor(state)]);
     // The tree follows the active file (when that setting is on).
@@ -1302,17 +1312,20 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     {
         state.split_tab = None;
     }
+    // With the split gone its focus goes too, or the next split opened
+    // would start out with the wrong pane focused.
+    state.active_pane = leader_pane(state);
     task
 }
 
 /// What the tab strip's scroll extent depends on — compared before and
-/// after each `update` to decide whether to re-measure it. The active tab
+/// after each `update` to decide whether to re-measure it. The focused tab
 /// comes first: `update` reveals it when (only) that part changes.
 type TabBarLayoutSignature = (Option<TabKey>, Vec<TabKey>, bool, u32, u32, bool, u32, bool, bool);
 
 fn tab_bar_layout_signature(state: &State) -> TabBarLayoutSignature {
     (
-        state.active_tab.clone(),
+        focused_tab(state).cloned(),
         state.open_tabs.iter().map(OpenTab::key).collect(),
         state.chat_tab_open,
         state.window_width.to_bits(),
@@ -1555,7 +1568,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.tab_hover = None;
             state.tab_ctx_menu = None;
             if state.open_tabs.iter().any(|t| t.key() == key) {
-                state.active_tab = Some(key.clone());
+                show_tab(state, key.clone());
                 touch_tab_mru(state, &key);
                 persist_session(state);
                 state.tab_drag = Some(TabDrag { key, last_target: None, moved: false });
@@ -1644,7 +1657,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 // Nothing to switch *between* with 0 or 1 open tabs.
                 if entries.len() >= 2 {
                     let current =
-                        entries.iter().position(|k| Some(k) == state.active_tab.as_ref()).unwrap_or(0);
+                        entries.iter().position(|k| Some(k) == focused_tab(state)).unwrap_or(0);
                     let selected = (current as i32 + delta).rem_euclid(entries.len() as i32) as usize;
                     state.tab_switcher = Some(TabSwitcherState { entries, selected });
                 }
@@ -2421,6 +2434,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
             return scroll_cursor_into_view(state, pane);
         }
+        Message::PaneFocused(pane) => state.active_pane = pane,
         Message::EditorClick { line, col, extend, pane } => {
             state.code_actions = None;
             state.active_pane = pane;
@@ -2508,6 +2522,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::JumpToFirstOccurrence { line, col, pane } => {
+            state.active_pane = pane;
             if let Some(path) = pane_file_path(state, pane)
                 && let Some(editor) = find_editor_mut(state, &path)
             {
@@ -3998,6 +4013,9 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::FindReferences { line, col } => {
+            // Always asked from the primary pane (Ctrl+click there, or its
+            // caret), so a single result opens there too.
+            state.active_pane = Pane::Primary;
             if let Some(path) = active_file_path(state)
                 && lsp_ready_for(state, &path)
                 && let Some(uri) = lsp_uri(&path)
@@ -4031,9 +4049,11 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             if let Some(editor) = find_editor_mut(state, &path) {
                 editor.click(pos.line, pos.col, false);
             }
-            return scroll_cursor_into_view(state, Pane::Primary);
+            return scroll_cursor_into_view(state, leader_pane(state));
         }
         Message::OpenEditorContext { line, col, x, y } => {
+            // Only the primary pane has this menu.
+            state.active_pane = Pane::Primary;
             state.ctx_menu = None;
             state.editor_ctx_menu = Some(EditorContextMenu { line, col, x, y });
         }

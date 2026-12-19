@@ -582,7 +582,12 @@ pub enum Message {
     /// `EditorHoverMove`/`EditorHoverLeave`'s shape.
     TabHoverStart(TabKey),
     TabHoverEnd(TabKey),
-    /// Left press on a tab: selects it and starts a possible drag
+    /// A left press anywhere in a pane of the split view that nothing inside
+    /// it handled (a preview's body, a pane's header) — makes it the pane
+    /// the next tab or file opens in. Clicks in the text editor do the same
+    /// through `EditorClick`.
+    PaneFocused(Pane),
+    /// Left press on a tab: shows it in the focused pane and starts a possible drag
     /// (`State::tab_drag`), ended by `TabDragEnded` on any button release.
     TabPressed(TabKey),
     TabDragEnded,

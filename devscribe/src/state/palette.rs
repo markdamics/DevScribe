@@ -195,7 +195,7 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
             if let Some(editor) = find_editor_mut(state, &path) {
                 editor.click(line, col, false);
             }
-            return scroll_cursor_into_view(state, Pane::Primary);
+            return scroll_cursor_into_view(state, leader_pane(state));
         }
         PaletteAction::OrganizeImports => return update(state, Message::OrganizeImports),
         PaletteAction::FormatDocument => return update(state, Message::FormatDocument),

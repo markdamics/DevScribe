@@ -24,6 +24,7 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
         &anchor.document,
         state.word_wrap,
         &anchor.hidden,
+        &anchor.md_live(),
         peek.anchor_line,
         0,
         font_size,
