@@ -759,7 +759,7 @@ fn shields_color(name: &str) -> (u8, u8, u8) {
                 6 => u32::from_str_radix(digits, 16).ok().map(hex),
                 3 => u32::from_str_radix(digits, 16).ok().map(|v| {
                     let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
-                    hex((r * 17) << 16 | (g * 17) << 8 | b * 17)
+                    hex((r * 17) << 16 | (g * 17) << 8 | (b * 17))
                 }),
                 _ => None,
             }

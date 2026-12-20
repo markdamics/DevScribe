@@ -661,6 +661,7 @@ pub fn view(state: &State, window: iced::window::Id) -> Element<'_, Message> {
     layers.extend(chat_panel::view_menu(state, p));
     layers.extend(chat_panel::actions_menu(state, p));
     layers.extend(which_key::view(state, p));
+    layers.extend(crate::ui::safety_prompts::view(state, p));
     layers.extend(toast::view(state));
     layers.extend(flash::view(state));
 

@@ -349,20 +349,18 @@ fn parse_event_line(v: &Value, model: &mut Option<String>) -> Vec<ClaudeEvent> {
     match v.get("type").and_then(Value::as_str) {
         Some("assistant") => {
             let message = v.get("message");
-            if model.is_none() {
-                if let Some(m) = message.and_then(|m| m.get("model")).and_then(Value::as_str) {
+            if model.is_none()
+                && let Some(m) = message.and_then(|m| m.get("model")).and_then(Value::as_str) {
                     *model = Some(m.to_string());
                 }
-            }
             if let Some(content) = message.and_then(|m| m.get("content")).and_then(Value::as_array) {
                 for block in content {
                     match block.get("type").and_then(Value::as_str) {
                         Some("text") => {
-                            if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
+                            if let Some(text) = block.get("text").and_then(Value::as_str)
+                                && !text.is_empty() {
                                     events.push(ClaudeEvent::AssistantText(text.to_string()));
                                 }
-                            }
                         }
                         Some("tool_use") => {
                             let id = block.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -724,9 +722,10 @@ pub async fn run(root: PathBuf, binary: PathBuf, devscribe_exe: PathBuf, options
                 }
             }
             perm_event = perm_rx.next().fuse() => {
-                match perm_event {
-                    Some(event) => { if output.send(event).await.is_err() { break; } }
-                    None => {} // listener thread panicked/exited — permission requests just won't surface anymore
+                // `None`: the listener thread panicked/exited — permission
+                // requests just won't surface anymore.
+                if let Some(event) = perm_event && output.send(event).await.is_err() {
+                    break;
                 }
             }
             command = command_rx.next().fuse() => {

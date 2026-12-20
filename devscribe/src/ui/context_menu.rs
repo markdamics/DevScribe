@@ -81,14 +81,14 @@ fn confirm_delete_rows(target: &Path, p: Palette) -> Vec<Element<'static, Messag
             .size(crate::text_scale::px(13.0))
             .color(color(p.text_muted))
             .into(),
-        text("This can't be undone.")
+        text("You can get it back from the trash.")
             .font(fonts::sans(iced::font::Weight::Medium))
             .size(crate::text_scale::px(13.0))
-            .color(color(p.status_danger))
+            .color(color(p.text_muted))
             .into(),
         widgets::hline(color(p.border_hairline)),
         menu_row("Cancel", "", Message::CloseTreeContext, p),
-        danger_menu_row("Delete permanently", Message::DeletePath(target.to_path_buf()), p),
+        danger_menu_row("Move to trash", Message::DeletePath(target.to_path_buf()), p),
     ]
 }
 

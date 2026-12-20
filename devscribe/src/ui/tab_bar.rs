@@ -832,9 +832,7 @@ fn switcher_row(state: &State, key: &TabKey, selected: bool, p: Palette) -> Elem
         .style(move |_theme, status| {
             let hovered = status == button::Status::Hovered;
             button::Style {
-                background: if selected {
-                    Some(color(p.surface_hover).into())
-                } else if hovered {
+                background: if selected || hovered {
                     Some(color(p.surface_hover).into())
                 } else {
                     None

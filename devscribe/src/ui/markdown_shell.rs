@@ -537,6 +537,7 @@ pub fn view(state: &State, p: Palette) -> Element<'_, Message> {
     layers.extend(tab_bar::switcher_view(state, p));
     layers.extend(context_menu::editor_menu_view(state, p));
     layers.extend(context_menu::tab_menu_view(state, p));
+    layers.extend(crate::ui::safety_prompts::view(state, p));
     layers.extend(toast::view(state));
     layers.extend(flash::view(state));
 

@@ -46,10 +46,22 @@ pub fn save_current_file(state: &mut State) -> iced::Task<Message> {
     iced::Task::none()
 }
 
-/// Writes the open buffer for `path` to disk, with a toast either way.
-pub fn save_file_now(state: &mut State, path: &Path) {
+/// Saves the open buffer for `path`, unless the file changed on disk since
+/// it was loaded: then nothing is written, and the user is asked which
+/// version to keep. Returns whether it was saved.
+pub fn save_file_now(state: &mut State, path: &Path) -> bool {
+    if find_editor_mut(state, path).is_some_and(EditorState::changed_on_disk) {
+        open_disk_conflict(state, path);
+        return false;
+    }
+    write_file(state, path)
+}
+
+/// Writes the open buffer for `path` to disk whatever is there now, with a
+/// toast either way. Returns whether that worked.
+pub fn write_file(state: &mut State, path: &Path) -> bool {
     let Some(editor) = find_editor_mut(state, path) else {
-        return;
+        return false;
     };
     let name = editor
         .path
@@ -60,8 +72,12 @@ pub fn save_file_now(state: &mut State, path: &Path) {
         Ok(()) => {
             push_toast(state, ToastKind::Success, format!("Saved {name}"));
             refresh_changed_files(state);
+            true
         }
-        Err(err) => push_toast(state, ToastKind::Error, format!("Couldn't save {name}: {err}")),
+        Err(err) => {
+            push_toast(state, ToastKind::Error, format!("Couldn't save {name}: {err}"));
+            false
+        }
     }
 }
 
@@ -217,6 +233,11 @@ pub fn save_all_dirty_files(state: &mut State) {
         let Some(editor) = find_editor_mut(state, path) else {
             continue;
         };
+        // Nobody asked for this save, so don't put a dialog in their way.
+        if editor.changed_on_disk() {
+            notify_disk_conflict(state, path);
+            continue;
+        }
         match editor.save() {
             Ok(()) => saved += 1,
             Err(err) => {

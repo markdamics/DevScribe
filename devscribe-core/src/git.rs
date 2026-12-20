@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::atomic_write::{self, Durability};
+
 pub struct Repo {
     inner: gix::Repository,
     root: PathBuf,
@@ -188,7 +190,7 @@ impl Repo {
                 let content = self.head_text(absolute_path).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "no HEAD version to restore")
                 })?;
-                std::fs::write(absolute_path, content)
+                atomic_write::write(absolute_path, Durability::Synced, content.as_bytes())
             }
             ChangeKind::Added | ChangeKind::Untracked => std::fs::remove_file(absolute_path),
         }

@@ -571,7 +571,7 @@ pub async fn run(
     // Redirect stderr to a per-language log file so startup errors are
     // diagnosable. Path: ~/.local/share/devscribe/logs/<lang>.stderr.log
     let log_path = dirs::data_dir()
-        .unwrap_or_else(|| std::env::temp_dir())
+        .unwrap_or_else(std::env::temp_dir)
         .join("devscribe")
         .join("logs")
         .join(format!("{}.stderr.log", language.language_id()));
@@ -607,8 +607,7 @@ pub async fn run(
         // <prefix>/lib/node_modules/ (npm ≥7) or <prefix>/node_modules/.
         if matches!(language, LspLanguage::TypeScript | LspLanguage::JavaScript)
             && binary.is_absolute()
-        {
-            if let Some(prefix) = binary.parent().and_then(|p| p.parent()) {
+            && let Some(prefix) = binary.parent().and_then(|p| p.parent()) {
                 for modules_dir in &[
                     prefix.join("lib").join("node_modules"),
                     prefix.join("node_modules"),
@@ -619,7 +618,6 @@ pub async fn run(
                     }
                 }
             }
-        }
         cmd
     };
 
@@ -806,25 +804,23 @@ pub async fn run(
             })
             .fuse();
         futures::pin_mut!(init_fut);
-        loop {
-            futures::select! {
-                r = init_fut => break r,
-                r = mainloop_fut => {
-                    if let Err(err) = r {
-                        let line = format!("\n[lsp-mainloop] error: {err:?}\n");
-                        let _ = std::fs::OpenOptions::new()
-                            .append(true)
-                            .open(&log_path)
-                            .and_then(|mut f| { use std::io::Write; f.write_all(line.as_bytes()) });
-                    }
-                    let _ = output
-                        .send(LspEvent::Unavailable(format!(
-                            "initialize failed: service stopped — see {}",
-                            log_path.display()
-                        )))
-                        .await;
-                    return;
+        futures::select! {
+            r = init_fut => r,
+            r = mainloop_fut => {
+                if let Err(err) = r {
+                    let line = format!("\n[lsp-mainloop] error: {err:?}\n");
+                    let _ = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&log_path)
+                        .and_then(|mut f| { use std::io::Write; f.write_all(line.as_bytes()) });
                 }
+                let _ = output
+                    .send(LspEvent::Unavailable(format!(
+                        "initialize failed: service stopped — see {}",
+                        log_path.display()
+                    )))
+                    .await;
+                return;
             }
         }
     };
@@ -884,19 +880,17 @@ pub async fn run(
         ($fut:expr) => {{
             let fut = $fut.fuse();
             futures::pin_mut!(fut);
-            let result = loop {
-                futures::select! {
-                    r = fut => break Some(r),
-                    r = mainloop_fut => {
-                        if let Err(err) = r {
-                            let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                            let _ = std::fs::OpenOptions::new()
-                                .append(true)
-                                .open(&log_path)
-                                .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                        }
-                        break None;
+            let result = futures::select! {
+                r = fut => Some(r),
+                r = mainloop_fut => {
+                    if let Err(err) = r {
+                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                        let _ = std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&log_path)
+                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                     }
+                    None
                 }
             };
             match result {
@@ -996,19 +990,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(comp_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = comp_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = comp_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1041,19 +1033,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(hover_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = hover_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = hover_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1078,19 +1068,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(sig_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = sig_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = sig_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1119,19 +1107,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(def_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = def_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = def_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1160,19 +1146,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(refs_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = refs_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = refs_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1195,19 +1179,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(rename_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = rename_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = rename_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1227,19 +1209,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(symbol_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = symbol_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = symbol_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1260,19 +1240,17 @@ pub async fn run(
                             })
                             .fuse();
                         futures::pin_mut!(hint_fut);
-                        let result = loop {
-                            futures::select! {
-                                r = hint_fut => break Some(r),
-                                r = mainloop_fut => {
-                                    if let Err(err) = r {
-                                        let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
-                                        let _ = std::fs::OpenOptions::new()
-                                            .append(true)
-                                            .open(&log_path)
-                                            .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
-                                    }
-                                    break None;
+                        let result = futures::select! {
+                            r = hint_fut => Some(r),
+                            r = mainloop_fut => {
+                                if let Err(err) = r {
+                                    let line_str = format!("\n[lsp-mainloop] error: {err:?}\n");
+                                    let _ = std::fs::OpenOptions::new()
+                                        .append(true)
+                                        .open(&log_path)
+                                        .and_then(|mut f| { use std::io::Write; f.write_all(line_str.as_bytes()) });
                                 }
+                                None
                             }
                         };
                         let Some(result) = result else { return; };
@@ -1337,11 +1315,10 @@ pub async fn run(
                         let (title, edit, command) = match action {
                             CodeActionOrCommand::Command(command) => (command.title.clone(), None, Some(command)),
                             CodeActionOrCommand::CodeAction(mut action) => {
-                                if action.edit.is_none() && action.data.is_some() {
-                                    if let Ok(resolved) = request!(server.code_action_resolve(action.clone())) {
+                                if action.edit.is_none() && action.data.is_some()
+                                    && let Ok(resolved) = request!(server.code_action_resolve(action.clone())) {
                                         action = resolved;
                                     }
-                                }
                                 (action.title, action.edit, action.command)
                             }
                         };
@@ -1599,7 +1576,7 @@ fn jdtls_command(install_dir: &std::path::Path, root: &std::path::Path) -> Optio
     let config_dir = install_dir.join(jdtls_config_dir());
 
     let workspace = dirs::data_dir()
-        .unwrap_or_else(|| std::env::temp_dir())
+        .unwrap_or_else(std::env::temp_dir)
         .join("devscribe")
         .join("jdtls-workspaces")
         .join(fnv_hex(&root.to_string_lossy()));

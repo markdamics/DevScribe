@@ -17,10 +17,11 @@ use super::*;
 /// current then — matters much more here than for an ordinary rename
 /// (going from no-extension-so-no-highlighting to a real language is the
 /// whole point of this flow), so those get explicitly recomputed after.
-pub fn complete_save_as(state: &mut State, old_path: PathBuf, new_path: PathBuf) {
+/// Returns whether the file was written.
+pub fn complete_save_as(state: &mut State, old_path: PathBuf, new_path: PathBuf) -> bool {
     rename_open_tab(state, &old_path, &new_path);
     let Some(editor) = find_editor_mut(state, &new_path) else {
-        return;
+        return false;
     };
     editor.language = new_path.extension().and_then(|e| e.to_str()).and_then(syntax::Language::from_extension);
     editor.resync_after_edit();
@@ -31,8 +32,12 @@ pub fn complete_save_as(state: &mut State, old_path: PathBuf, new_path: PathBuf)
             refresh_tree(state);
             refresh_changed_files(state);
             push_toast(state, ToastKind::Success, format!("Saved {name}"));
+            true
         }
-        Err(err) => push_toast(state, ToastKind::Error, format!("Couldn't save {name}: {err}")),
+        Err(err) => {
+            push_toast(state, ToastKind::Error, format!("Couldn't save {name}: {err}"));
+            false
+        }
     }
 }
 
@@ -85,18 +90,16 @@ pub fn enforce_tab_limit(state: &mut State) {
 
 /// Closes every tab to the right of `key` in the tab bar (pinned ones
 /// excepted, same as `close_other_tabs`).
-pub fn close_tabs_to_right(state: &mut State, key: &TabKey) {
+pub fn close_tabs_to_right(state: &mut State, key: &TabKey) -> iced::Task<Message> {
     let Some(pos) = state.open_tabs.iter().position(|t| &t.key() == key) else {
-        return;
+        return iced::Task::none();
     };
     let right: Vec<TabKey> = state.open_tabs[pos + 1..]
         .iter()
         .map(|t| t.key())
         .filter(|k| !is_tab_pinned(state, k))
         .collect();
-    for k in right {
-        close_tab(state, &k);
-    }
+    request_close(state, CloseAction::Tabs(right))
 }
 
 /// Moves the tab `from` so it sits where `to` currently is (dragging a tab
@@ -116,9 +119,9 @@ pub fn move_tab(state: &mut State, from: &TabKey, to: &TabKey) {
     persist_session(state);
 }
 
-pub fn close_other_tabs(state: &mut State) {
+pub fn close_other_tabs(state: &mut State) -> iced::Task<Message> {
     let Some(active) = state.active_tab.clone() else {
-        return;
+        return iced::Task::none();
     };
     // Pinned tabs are exempt, same as a direct close click on one of them —
     // "close others" shouldn't be a back door around the pin.
@@ -128,9 +131,7 @@ pub fn close_other_tabs(state: &mut State) {
         .map(|t| t.key())
         .filter(|k| *k != active && !is_tab_pinned(state, k))
         .collect();
-    for key in others {
-        close_tab(state, &key);
-    }
+    request_close(state, CloseAction::Tabs(others))
 }
 
 /// Pops and reopens the most recently closed tab — the tab-bar overflow
@@ -226,8 +227,8 @@ pub fn is_tab_pinned(state: &State, key: &TabKey) -> bool {
     matches!(key, TabKey::File(path) if state.pinned_tabs.contains(path))
 }
 
-/// The guarded entry point for every *user-initiated* close
-/// (`Message::CloseTab`/`CloseActiveTab`/`close_other_tabs`) — a no-op (with
+/// The pin guard for *user-initiated* closes, which get here through
+/// `request_close_tab` (it asks about unsaved changes) — a no-op (with
 /// a flash explaining why) for a pinned tab, which must be explicitly
 /// unpinned first. Closes that happen because the underlying file is gone
 /// (a discard that deletes a newly-added file, deleting the file from the

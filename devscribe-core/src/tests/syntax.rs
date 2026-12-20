@@ -10,7 +10,7 @@ fn language_from_extension() {
     assert_eq!(Language::from_extension("py"), Some(Language::Python));
     assert_eq!(Language::from_extension("js"), Some(Language::JavaScript));
     assert_eq!(Language::from_extension("ts"), Some(Language::TypeScript));
-    assert_eq!(Language::from_extension("tsx"), Some(Language::TypeScript));
+    assert_eq!(Language::from_extension("tsx"), Some(Language::Tsx));
     assert_eq!(Language::from_extension("cpp"), Some(Language::Cpp));
     assert_eq!(Language::from_extension("h"), Some(Language::Cpp));
     assert_eq!(Language::from_extension("yml"), Some(Language::Yaml));

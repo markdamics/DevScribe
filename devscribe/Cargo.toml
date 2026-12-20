@@ -28,6 +28,9 @@ lang-xml = ["devscribe-core/lang-xml"]
 lang-ini = ["devscribe-core/lang-ini"]
 lang-markdown = ["devscribe-core/lang-markdown"]
 
+[lints]
+workspace = true
+
 [dependencies]
 devscribe-core = { path = "../devscribe-core", default-features = false }
 ropey.workspace = true
@@ -49,12 +52,14 @@ ureq = "3"
 # Deflate only: the default bzip2 support links the system libbz2, whose
 # soname differs between Debian (libbz2.so.1.0) and Fedora/openSUSE
 # (libbz2.so.1), so a Debian-built binary would not start on RPM distros.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
 flate2 = "1"
 tar = "0.4"
 opener = "0.7"
 # The window handles `iced::window::run` passes in (`external_open`).
 raw-window-handle = "0.6"
+trash = "5.4"
 
 # Wayland xdg-activation tokens, so a file manager that's already open comes
 # to the front when we open a folder in it (`external_open`). These are the

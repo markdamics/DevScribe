@@ -74,7 +74,9 @@ pub fn rebuild_editor_from_disk(state: &mut State, path: &Path) {
         let markdown_text_mode = editor.markdown_text_mode;
         let markdown_toc_open = editor.markdown_toc_open;
         let json_text_mode = editor.json_text_mode;
+        let view = editor.view_snapshot();
         *editor = EditorState::new(document, path.to_path_buf());
+        editor.restore_view(view);
         editor.markdown_text_mode = markdown_text_mode;
         editor.markdown_toc_open = markdown_toc_open;
         editor.json_text_mode = json_text_mode;
@@ -84,20 +86,22 @@ pub fn rebuild_editor_from_disk(state: &mut State, path: &Path) {
 }
 
 /// Reloads an open, *unmodified* buffer's content from disk after
-/// `Message::FilesChanged` reports an external change to `path` — a dirty
-/// buffer is left alone rather than clobbering in-progress local edits;
-/// the git-changes panel and the tab's own modified indicator already make
-/// that divergence visible without DevScribe silently picking a side.
+/// `Message::FilesChanged` reports an external change to `path`. A dirty
+/// buffer is left alone rather than clobbering in-progress local edits, with
+/// a toast offering to sort it out (`notify_disk_conflict`).
 ///
 /// Also a no-op when the file on disk already matches the buffer — most
 /// commonly the watcher echoing DevScribe's own save back at it. Rebuilding
 /// there would gain nothing and would throw away the cursor, scroll
 /// position, and undo history the user just saved from.
 pub fn reload_editor_from_disk(state: &mut State, path: &Path) {
-    let Some(editor) = find_editor(state, path) else {
+    let Some(editor) = find_editor_mut(state, path) else {
         return;
     };
     if editor.document.is_dirty() {
+        if editor.changed_on_disk() {
+            notify_disk_conflict(state, path);
+        }
         return;
     }
     if Document::open(path).is_ok_and(|on_disk| on_disk.text() == editor.document.text()) {
@@ -119,7 +123,13 @@ pub fn discard_change(state: &mut State, path: PathBuf) {
     let Some(kind) = state.changed_files.iter().find(|e| e.path == path).map(|e| e.kind) else {
         return;
     };
-    let result = state.repo.as_ref().map(|repo| repo.discard_file(&path, kind));
+    let result = match kind {
+        // Not in `HEAD`, so there would be no way back from deleting it.
+        ChangeKind::Added | ChangeKind::Untracked => Some(move_to_trash(&path)),
+        ChangeKind::Modified | ChangeKind::Deleted => {
+            state.repo.as_ref().map(|repo| repo.discard_file(&path, kind).map_err(|err| err.to_string()))
+        }
+    };
     match result {
         Some(Ok(())) => {
             if path.exists() {
@@ -266,7 +276,7 @@ pub(super) fn open_file_tab(state: &mut State, path: &Path) -> bool {
 /// touches files the user never opened (or has open in neither pane), and
 /// jumping the primary pane to each one in turn as its edit lands would
 /// yank focus away from wherever the user actually is mid-rename.
-pub(super) fn ensure_file_open(state: &mut State, path: &Path) {
+pub fn ensure_file_open(state: &mut State, path: &Path) {
     let key = TabKey::File(path.to_path_buf());
     if state.open_tabs.iter().any(|t| t.key() == key) {
         return;

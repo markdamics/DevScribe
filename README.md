@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.5.2-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.5.4-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -90,6 +90,7 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - Several projects open at once
 - Recent projects and session restore
 - Watches for changes made outside the editor
+- Unsaved work is protected: asks before closing, recovers after a crash
 
 </td>
 <td valign="top">
@@ -162,7 +163,7 @@ Inline styles act on the selection, or on the word under the caret if nothing is
 - Find in the note (`Ctrl+F`), plus Copy to copy the Markdown source
 - **Code** opens the note's folder as a project in the DevScribe code editor. The tab menu has the same option, along with Copy Path
 - A status bar with the file path, cursor position, word count, reading time and saved state
-- Your open notes come back next time. When you close the window, every changed note that already has a file is saved
+- Your open notes come back next time. When you close the window, every changed note that already has a file is saved, and you're asked about untitled ones
 
 ### Supported languages
 
@@ -179,7 +180,7 @@ All of these have syntax highlighting.
 | C++ | clangd |
 | JSON · TOML · YAML · XML · INI · Markdown | — |
 
-> The complete list is in [docs/features.md](docs/features.md), and what's still planned is in [docs/missing-features.md](docs/missing-features.md).
+> The complete list of features is in [docs/features.md](docs/features.md).
 
 ## Screenshots
 
@@ -277,7 +278,7 @@ DevScribe/
 
 ## Contributing
 
-Contributions are very welcome, whether that's bug reports, feature ideas or pull requests. [docs/missing-features.md](docs/missing-features.md) is a good place to find something to work on.
+Contributions are very welcome, whether that's bug reports, feature ideas or pull requests. Pull requests need to pass the checks described in [docs/building-and-running.md](docs/building-and-running.md#checks). When reporting a bug, run "Copy Diagnostics" from the command palette and paste the result into the report.
 
 ## License
 

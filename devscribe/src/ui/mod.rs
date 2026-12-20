@@ -19,6 +19,7 @@ pub mod peek_view;
 pub mod quick_open;
 pub mod references_panel;
 pub mod run_icon;
+pub mod safety_prompts;
 pub mod search_icon;
 pub mod search_view;
 pub mod settings_panel;

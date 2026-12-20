@@ -1749,7 +1749,7 @@ impl canvas::Program<Message> for EditorCanvas {
     ) -> Option<canvas::Action<Message>> {
         match event {
             canvas::Event::Window(iced::window::Event::RedrawRequested(now)) => {
-                return self.track_caret(state, *now, bounds.width);
+                self.track_caret(state, *now, bounds.width)
             }
             // Mouse wheels (whole notches, `Lines`) glide; touchpads already
             // send smooth `Pixels` and keep the scrollable's own handling,
@@ -1764,10 +1764,10 @@ impl canvas::Program<Message> for EditorCanvas {
                 // horizontal.
                 let (x, y) = if state.modifiers.shift() { (*y, *x) } else { (*x, *y) };
                 let notch = crate::state::WHEEL_NOTCH_PX;
-                return Some(
+                Some(
                     canvas::Action::publish(Message::EditorWheel { pane: self.pane, dx: -x * notch, dy: -y * notch })
                         .and_capture(),
-                );
+                )
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 // A press outside this canvas hands focus away. Nothing used

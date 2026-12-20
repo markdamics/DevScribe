@@ -132,7 +132,7 @@ pub fn effective_view(state: &State, editor: &EditorState, pane: Pane) -> ViewSn
 }
 
 impl EditorState {
-    fn view_snapshot(&self) -> ViewSnapshot {
+    pub(super) fn view_snapshot(&self) -> ViewSnapshot {
         ViewSnapshot {
             cursor: self.cursor,
             selection_anchor: self.selection_anchor,
@@ -142,6 +142,14 @@ impl EditorState {
             viewport_width: self.viewport_width,
             goal_col: self.goal_col,
         }
+    }
+
+    /// Puts `view` back after the buffer was reloaded with possibly shorter
+    /// content.
+    pub(super) fn restore_view(&mut self, view: ViewSnapshot) {
+        let line = view.cursor.line.min(self.document.line_count().saturating_sub(1));
+        let col = view.cursor.col.min(self.document.line_len_chars(line));
+        self.swap_view(ViewSnapshot { cursor: CursorPos { line, col }, selection_anchor: None, goal_col: None, ..view });
     }
 
     /// Swaps `view`'s fields in, returning whatever was there before — the

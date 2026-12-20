@@ -11,6 +11,7 @@
 use crate::density::Density;
 use crate::state::ChatMode;
 use devscribe_core::theme::{Accent, SyntaxTheme, ThemeMode};
+use devscribe_core::atomic_write::{self, Durability};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -382,23 +383,65 @@ pub(crate) fn chat_mode_from_key(key: &str) -> Option<ChatMode> {
     ChatMode::ALL.into_iter().find(|mode| chat_mode_key(*mode) == key)
 }
 
-/// The persisted settings, falling back to `Settings::default()` wholesale
-/// (missing file, unreadable file, corrupt JSON) or field-by-field (an
-/// unrecognized enum key — including every key from the pre-Maho
-/// ten-named-theme era) rather than treating either as a hard failure. Only
-/// called from `state.rs`'s non-test `startup_settings()` (see that
-/// function's doc), so this is unreachable dead code in the test build
-/// specifically, not in the real binary.
-#[cfg_attr(test, allow(dead_code))]
-pub fn load() -> Settings {
-    store_path().and_then(|path| load_from(&path)).unwrap_or_default()
+/// What [`load`] found.
+pub struct Loaded {
+    pub settings: Settings,
+    /// Set when there was a file but it couldn't be used.
+    pub problem: Option<LoadProblem>,
 }
 
-fn load_from(path: &Path) -> Option<Settings> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let file: SettingsFile = serde_json::from_str(&text).ok()?;
+/// Why the settings were reset, for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadProblem {
+    pub reason: String,
+    /// Where the unusable file was copied to; `None` if that failed too, in
+    /// which case [`save`] leaves the file alone.
+    pub backup: Option<PathBuf>,
+}
+
+/// The persisted settings, falling back to `Settings::default()` wholesale
+/// (missing file, or a broken one, which is backed up and reported) or
+/// field-by-field (an unrecognized enum key — including every key from the
+/// pre-Maho ten-named-theme era). Only called from `state.rs`'s non-test
+/// `startup_settings()` (see that function's doc), so this is unreachable
+/// dead code in the test build specifically, not in the real binary.
+#[cfg_attr(test, allow(dead_code))]
+pub fn load() -> Loaded {
+    match store_path() {
+        Some(path) => load_or_back_up(&path),
+        None => Loaded { settings: Settings::default(), problem: None },
+    }
+}
+
+fn load_or_back_up(path: &Path) -> Loaded {
+    match load_from(path) {
+        Ok(settings) => Loaded { settings: settings.unwrap_or_default(), problem: None },
+        Err(reason) => {
+            let backup = back_up(path).inspect_err(|err| crate::logging::error(format!("couldn't back up {}: {err}", path.display())));
+            crate::logging::error(format!("couldn't load {}: {reason}", path.display()));
+            Loaded { settings: Settings::default(), problem: Some(LoadProblem { reason, backup: backup.ok() }) }
+        }
+    }
+}
+
+/// Copies an unusable settings file to `settings.json.bak`.
+fn back_up(path: &Path) -> std::io::Result<PathBuf> {
+    let backup = path.with_extension("json.bak");
+    std::fs::copy(path, &backup)?;
+    Ok(backup)
+}
+
+/// `Ok(None)` if there's no file yet, `Err` if there is one that can't be
+/// read or parsed.
+fn load_from(path: &Path) -> Result<Option<Settings>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let file: SettingsFile = serde_json::from_str(&text).map_err(|err| err.to_string())?;
     let defaults = Settings::default();
-    Some(Settings {
+    Ok(Some(Settings {
         theme_mode: mode_from_key(&file.theme_mode).unwrap_or(defaults.theme_mode),
         accent: accent_from_key(&file.accent).unwrap_or(defaults.accent),
         custom_accent: file.custom_accent,
@@ -443,7 +486,7 @@ fn load_from(path: &Path) -> Option<Settings> {
         word_wrap: file.word_wrap,
         bracket_pair_colorization: file.bracket_pair_colorization,
         inlay_hints_disabled_languages: file.inlay_hints_disabled_languages,
-    })
+    }))
 }
 
 /// Best-effort: a write failure (read-only config dir, disk full) is
@@ -470,6 +513,14 @@ fn save_to(path: &Path, settings: &Settings) {
         return;
     };
     if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    // Someone may have broken the file by hand since it was loaded. Without
+    // a copy of it, don't overwrite it.
+    if load_from(path).is_err()
+        && let Err(err) = back_up(path)
+    {
+        crate::logging::error(format!("settings not saved, couldn't back up {}: {err}", path.display()));
         return;
     }
     let file = SettingsFile {
@@ -519,7 +570,7 @@ fn save_to(path: &Path, settings: &Settings) {
         inlay_hints_disabled_languages: settings.inlay_hints_disabled_languages.clone(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&file) {
-        let _ = std::fs::write(path, json);
+        let _ = atomic_write::write(path, Durability::Fast, json.as_bytes());
     }
 }
 

@@ -25,6 +25,7 @@ impl EditorState {
         // no text materialized), and there's no settle-debounced moment
         // before the very first `draw()` to defer it to.
         let max_line_chars = scan_max_line_chars(&document);
+        let disk = super::disk::DiskBase::current(&document);
         let mut this = Self {
             document,
             path,
@@ -102,6 +103,8 @@ impl EditorState {
             goal_col: None,
             revision: 0,
             saved_revision: 0,
+            disk,
+            disk_conflict_notified: false,
         };
         let text = text.as_deref().unwrap_or("");
         this.remerge_highlights();
@@ -838,7 +841,7 @@ impl EditorState {
                 (start, end, edit.new_text.as_str())
             })
             .collect();
-        spans.sort_by(|a, b| b.0.cmp(&a.0));
+        spans.sort_by_key(|span| std::cmp::Reverse(span.0));
 
         self.record_undo_boundary(EditKind::Other);
         for (start, end, new_text) in spans {

@@ -100,6 +100,7 @@ fn serve(mut stream: std::os::unix::net::UnixStream) -> Vec<PathBuf> {
 /// itself runs on its own OS thread, as `claude_agent`'s permission socket
 /// does, and feeds an unbounded channel this stream drains.
 #[cfg(unix)]
+#[allow(clippy::ptr_arg)] // `Subscription::run_with` hands over the key as stored
 pub fn listen(socket: &PathBuf) -> impl iced::futures::Stream<Item = Vec<PathBuf>> + use<> {
     use iced::futures::{SinkExt, StreamExt};
     let socket = socket.clone();

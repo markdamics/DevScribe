@@ -576,7 +576,7 @@ impl EditorState {
                 .map(|l| self.document.line_text(l).trim_end_matches(['\n', '\r']).to_string())
                 .collect();
             let original = lines.clone();
-            lines.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+            lines.sort_by_key(|a| a.to_ascii_lowercase());
             lines.dedup();
             if lines == original {
                 continue;
@@ -788,6 +788,8 @@ impl EditorState {
     pub fn save(&mut self) -> std::io::Result<()> {
         self.document.save()?;
         self.saved_revision = self.revision;
+        self.disk = super::disk::DiskBase::current(&self.document);
+        self.disk_conflict_notified = false;
         Ok(())
     }
 }

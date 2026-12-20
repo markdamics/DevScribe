@@ -129,21 +129,21 @@ fn save_to_and_load_from_round_trips_every_field() {
 
     save_to(&store, &sample_settings());
 
-    assert_eq!(load_from(&store), Some(sample_settings()));
+    assert_eq!(load_from(&store), Ok(Some(sample_settings())));
 }
 
 #[test]
 fn load_from_a_missing_file_is_none_not_an_error() {
     let dir = TempDir::new("missing");
-    assert_eq!(load_from(&dir.path.join("does-not-exist.json")), None);
+    assert_eq!(load_from(&dir.path.join("does-not-exist.json")), Ok(None));
 }
 
 #[test]
-fn load_from_malformed_json_is_none_not_a_panic() {
+fn load_from_malformed_json_is_an_error_not_a_panic() {
     let dir = TempDir::new("malformed");
     let store = dir.path.join("settings.json");
     std::fs::write(&store, "not json").unwrap();
-    assert_eq!(load_from(&store), None);
+    assert!(load_from(&store).is_err());
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn load_from_a_pre_maho_key_defaults_every_field_not_a_panic() {
     let dir = TempDir::new("pre-maho");
     let store = dir.path.join("settings.json");
     std::fs::write(&store, r#"{"theme":"NullGrid"}"#).unwrap();
-    assert_eq!(load_from(&store), Some(Settings::default()));
+    assert_eq!(load_from(&store), Ok(Some(Settings::default())));
 }
 
 #[test]
@@ -167,10 +167,59 @@ fn load_from_a_partial_file_defaults_only_the_missing_fields() {
     let store = dir.path.join("settings.json");
     std::fs::write(&store, r#"{"theme_mode":"Light","accent":"NotARealAccent"}"#).unwrap();
 
-    let loaded = load_from(&store).expect("a partially-recognized file should still load");
+    let loaded = load_from(&store).unwrap().expect("a partially-recognized file should still load");
 
     assert_eq!(loaded.theme_mode, ThemeMode::Light, "the recognized field should be kept");
     assert_eq!(loaded.accent, Settings::default().accent, "the unrecognized field should fall back to its own default");
     assert_eq!(loaded.density, Settings::default().density);
     assert_eq!(loaded.ui_font_scale, Settings::default().ui_font_scale);
+}
+
+#[test]
+fn a_broken_file_is_backed_up_and_reported() {
+    let dir = TempDir::new("broken");
+    let store = dir.path.join("settings.json");
+    std::fs::write(&store, r#"{"theme_mode":"Light",}"#).unwrap();
+
+    let loaded = load_or_back_up(&store);
+
+    assert_eq!(loaded.settings, Settings::default());
+    let backup = loaded.problem.expect("must be reported").backup.expect("must be backed up");
+    assert_eq!(backup, dir.path.join("settings.json.bak"));
+    save_to(&store, &sample_settings());
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), r#"{"theme_mode":"Light",}"#);
+    assert_eq!(load_from(&store), Ok(Some(sample_settings())));
+}
+
+#[test]
+fn a_good_or_missing_file_is_neither_reported_nor_backed_up() {
+    let dir = TempDir::new("good");
+    let store = dir.path.join("settings.json");
+    assert!(load_or_back_up(&store).problem.is_none());
+    save_to(&store, &sample_settings());
+    save_to(&store, &sample_settings());
+    assert!(load_or_back_up(&store).problem.is_none());
+    assert!(!dir.path.join("settings.json.bak").exists());
+}
+
+#[test]
+fn a_file_broken_while_the_app_runs_is_backed_up_before_saving() {
+    let dir = TempDir::new("broken-later");
+    let store = dir.path.join("settings.json");
+    std::fs::write(&store, "oops").unwrap();
+    save_to(&store, &sample_settings());
+    assert_eq!(std::fs::read_to_string(dir.path.join("settings.json.bak")).unwrap(), "oops");
+    assert_eq!(load_from(&store), Ok(Some(sample_settings())));
+}
+
+#[test]
+fn a_broken_file_that_cannot_be_backed_up_is_not_overwritten() {
+    let dir = TempDir::new("no-backup");
+    let store = dir.path.join("settings.json");
+    std::fs::write(&store, "oops").unwrap();
+    // A folder in the way makes the copy fail.
+    std::fs::create_dir(dir.path.join("settings.json.bak")).unwrap();
+    assert_eq!(load_or_back_up(&store).problem.unwrap().backup, None);
+    save_to(&store, &sample_settings());
+    assert_eq!(std::fs::read_to_string(&store).unwrap(), "oops");
 }

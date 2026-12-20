@@ -14,6 +14,7 @@ mod keymap;
 mod logging;
 mod md_instance;
 mod recent_projects;
+mod recovery;
 mod server_install;
 mod session;
 mod settings;
@@ -96,6 +97,9 @@ fn boot(launch: LaunchMode) -> (State, Task<Message>) {
         maximized: state.app_mode == AppMode::Code,
         size: if state.app_mode == AppMode::Code { (1280.0, 800.0) } else { (1100.0, 820.0) }.into(),
         platform_specific: platform_specific(),
+        // Closing goes through `Message::WindowCloseRequested`, which asks
+        // about unsaved changes first.
+        exit_on_close_request: false,
         ..window::Settings::default()
     });
     state.main_window_id = Some(id);
@@ -110,6 +114,7 @@ fn boot(launch: LaunchMode) -> (State, Task<Message>) {
     {
         tasks.push(state::start_loading_project(&mut state, path, false));
     }
+    state::show_settings_problem(&mut state);
     (state, Task::batch(tasks))
 }
 

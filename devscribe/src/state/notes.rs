@@ -157,6 +157,7 @@ pub fn enter_markdown_mode(state: &mut State, files: Vec<PathBuf>) {
     if state.active_tab.is_none() {
         state.active_tab = state.open_tabs.iter().map(OpenTab::key).next_back();
     }
+    offer_recovery(state);
 }
 
 /// A new untitled Markdown buffer (`Untitled-N.md`) — `begin_untitled_buffer`

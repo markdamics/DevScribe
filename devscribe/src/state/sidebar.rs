@@ -163,8 +163,8 @@ pub struct ProjectSnapshot {
 /// `Message::ProjectLoaded`.
 #[derive(Debug, Clone)]
 pub struct LoadedProject {
-    root: PathBuf,
-    snapshot: ProjectSnapshot,
+    pub(super) root: PathBuf,
+    pub(super) snapshot: ProjectSnapshot,
 }
 
 /// Walks `root`'s file tree and computes its git summary — the expensive
@@ -450,22 +450,70 @@ pub fn rename_open_tab(state: &mut State, old_path: &Path, new_path: &Path) {
 /// Closes every open tab except `active_tab` — the tab-bar overflow menu's
 /// "Close others". Reuses `close_tab` per key (rather than a bulk `retain`)
 /// so LSP `didClose` notifications and diff-tab cleanup still happen.
-/// Removes `target` (file, or recursively for a directory) from disk —
-/// the confirmed "Delete" action. Closes every open tab under `target`
-/// first (reusing `close_tab`, so LSP `didClose`/diff-tab cleanup/
-/// `active_tab` reassignment all happen the same way `CloseActiveTab`
-/// already does), then does the actual removal.
+/// Moves `path` (a file, or a folder with everything in it) to the desktop's
+/// trash, from where the file manager can restore it.
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    // Tests delete for real instead of littering the developer's trash.
+    if cfg!(test) {
+        return delete_for_good(path).map_err(|err| err.to_string());
+    }
+    trash::delete(path).map_err(|err| {
+        // The crate's own messages are debug dumps: log that, say it plainly.
+        crate::logging::error(format!("couldn't move {} to the trash: {err}", path.display()));
+        "it can't be moved to the trash".to_string()
+    })
+}
+
+fn delete_for_good(path: &Path) -> std::io::Result<()> {
+    // Not `is_dir()`, which follows links: a link to a folder is a file.
+    if std::fs::symlink_metadata(path)?.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+}
+
+/// The confirmed "Delete" action: moves `target` to the trash. Where there
+/// is none (some network and removable drives), nothing is deleted until
+/// the user agrees to that separately, through the error toast's button.
 pub fn delete_path(state: &mut State, target: PathBuf) {
+    let result = move_to_trash(&target);
+    let still_there = std::fs::symlink_metadata(&target).is_ok();
+    finish_delete(state, &target, &result);
+    if result.is_err()
+        && still_there
+        && let Some(toast) = state.toasts.last_mut()
+    {
+        toast.action = Some(ToastAction {
+            label: "Delete permanently".into(),
+            message: Box::new(Message::DeletePathForGood(target)),
+        });
+    }
+}
+
+/// `delete_path` without the trash.
+pub fn delete_path_for_good(state: &mut State, target: PathBuf) {
+    let result = delete_for_good(&target).map_err(|err| err.to_string());
+    finish_delete(state, &target, &result);
+}
+
+/// Brings everything else in line once `target` was deleted, or reports why
+/// it wasn't. Closes every open tab under `target` (reusing `close_tab`, so
+/// LSP `didClose`/diff-tab cleanup/`active_tab` reassignment all happen the
+/// same way `CloseActiveTab` already does). Only after the fact: a failed
+/// delete must not take unsaved edits with it.
+fn finish_delete(state: &mut State, target: &Path, result: &Result<(), String>) {
     state.ctx_menu = None;
-    let is_dir = target.is_dir();
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Err(err) = result {
+        push_toast(state, ToastKind::Error, format!("Couldn't delete {name}: {err}"));
+        // A folder can fail halfway through.
+        refresh_tree(state);
+        return;
+    }
 
     let affected: Vec<TabKey> = state
         .open_tabs
         .iter()
         .map(|t| t.key())
         .filter(|key| match key {
-            TabKey::File(path) | TabKey::Diff(path) => path == &target || path.starts_with(&target),
+            TabKey::File(path) | TabKey::Diff(path) => path.starts_with(target),
             TabKey::Search | TabKey::Chat => false,
         })
         .collect();
@@ -473,21 +521,15 @@ pub fn delete_path(state: &mut State, target: PathBuf) {
         close_tab(state, &key);
     }
 
-    if state.tree_cursor.as_deref().is_some_and(|c| c.starts_with(&target)) {
+    if state.tree_cursor.as_deref().is_some_and(|c| c.starts_with(target)) {
         state.tree_cursor = None;
     }
-    if state.tree_clipboard.as_ref().is_some_and(|c| c.path.starts_with(&target)) {
+    if state.tree_clipboard.as_ref().is_some_and(|c| c.path.starts_with(target)) {
         state.tree_clipboard = None;
     }
-    let result = if is_dir { std::fs::remove_dir_all(&target) } else { std::fs::remove_file(&target) };
-    match result {
-        Ok(()) => {
-            refresh_tree(state);
-            refresh_changed_files(state);
-            push_flash(state, format!("DELETED // {}", name.to_uppercase()));
-        }
-        Err(err) => push_toast(state, ToastKind::Error, format!("Couldn't delete {name}: {err}")),
-    }
+    refresh_tree(state);
+    refresh_changed_files(state);
+    push_flash(state, format!("DELETED // {}", name.to_uppercase()));
 }
 
 /// Expands every ancestor directory of the active file so it's visible in
@@ -825,10 +867,8 @@ pub fn spawn_project_window(state: &mut State, path: PathBuf) {
 /// Resets every field scoped to the *previous* project — open tabs, search,
 /// transient UI, LSP handle — shared by `apply_loaded_project` (switching to
 /// a new root) and `close_project` (returning to the welcome screen with no
-/// root at all). No confirm-before-discard prompt: the app has no
-/// dirty-file guard anywhere else either (`close_tab` already discards
-/// silently), so this matches existing precedent rather than introducing a
-/// new one.
+/// root at all). Drops unsaved edits without asking: callers go through
+/// `request_close`, which asks first.
 ///
 /// Checkpoints the outgoing project's session first (`persist_session`,
 /// using `state.root` before it's reassigned/cleared below) — otherwise
@@ -909,6 +949,8 @@ pub fn apply_loaded_project(state: &mut State, loaded: LoadedProject) {
     recent_projects::touch(&mut state.recent_projects, root);
     state.welcome_rows = compute_welcome_rows(&state.recent_projects);
     restore_session(state);
+    offer_recovery(state);
+    show_settings_problem(state);
 }
 
 pub fn close_project(state: &mut State) {

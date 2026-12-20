@@ -14,27 +14,73 @@
 //! - Npm    → `servers/npm/bin/<binary>`     (`--prefix`, avoids /usr/lib)
 //! - Rustup → `~/.cargo/bin/<binary>` (rustup's own, not DevScribe-managed)
 //! - Download → `servers/<binary>`
+//!
+//! Everything DevScribe downloads is a fixed version, checked against the
+//! SHA-256 written down here before any of it is unpacked or run. To move to
+//! a newer version, change the URL and the hash together, then run
+//! `cargo test -p devscribe -- --ignored pinned_servers_install`. Rustup is
+//! the exception: it verifies its own downloads.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use devscribe_core::lsp::LspLanguage;
+use sha2::{Digest, Sha256};
+
+/// A file to download, and what it must contain.
+pub struct Download {
+    pub url: &'static str,
+    /// Lowercase hex.
+    pub sha256: &'static str,
+}
+
+impl Download {
+    fn fetch(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        ureq::get(self.url)
+            .call()
+            .map_err(|e| format!("download failed: {e}"))?
+            .into_body()
+            .as_reader()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("download read error: {e}"))?;
+        self.verify(&bytes)?;
+        Ok(bytes)
+    }
+
+    fn verify(&self, bytes: &[u8]) -> Result<(), String> {
+        let actual = format!("{:x}", Sha256::digest(bytes));
+        if actual == self.sha256 {
+            return Ok(());
+        }
+        Err(format!(
+            "{} isn't the file DevScribe expects, so it was not installed (SHA-256 {actual}, expected {})",
+            self.url, self.sha256
+        ))
+    }
+
+    fn file_name(&self) -> &'static str {
+        self.url.rsplit('/').next().unwrap_or(self.url)
+    }
+}
 
 /// How a server gets installed when it isn't already available.
 pub enum InstallMethod {
-    /// Create a dedicated Python venv and `pip install <package>` into it.
-    Pip { package: &'static str },
-    /// Run `npm install --prefix <managed_dir>` (avoids needing root for `-g`).
-    Npm { packages: &'static [&'static str] },
-    /// Download a pre-built binary from a GitHub release.
+    /// Create a dedicated Python venv named after `package` and install
+    /// `requirements` into it: pip's own format, every package (dependencies
+    /// included) with its version and hash.
+    Pip { package: &'static str, requirements: &'static str },
+    /// Run `npm install --prefix <managed_dir>` (avoids needing root for
+    /// `-g`) on these package tarballs. They must have no dependencies, as
+    /// npm would fetch those unpinned.
+    Npm { packages: &'static [Download] },
+    /// Download a zip from a GitHub release and take the one binary out of
+    /// it. Linux x86_64 only.
     GithubRelease {
-        /// URL with `{version}` and `{triple}` placeholders.
-        url_template: &'static str,
+        download: Download,
         /// Path inside the archive where the binary lives.
         binary_in_archive: &'static str,
-        /// Pinned version string to use.
-        version: &'static str,
     },
     /// Installs via `rustup component add rust-analyzer`. Rustup places a
     /// proxy binary for the active toolchain at `~/.cargo/bin/rust-analyzer`,
@@ -47,7 +93,7 @@ pub enum InstallMethod {
     /// subdirectory. `binary_relative` is the path to the executable within
     /// the unpacked tree (e.g. `"bin/jdtls"`).
     TarGzDirectory {
-        url: &'static str,
+        download: Download,
         binary_relative: &'static str,
     },
     /// Download a `.zip` and unpack the entire archive into a managed
@@ -58,7 +104,7 @@ pub enum InstallMethod {
     /// itself, since there's no jdtls-style special launch command to build
     /// — the unpacked script can be spawned directly.
     ZipDirectory {
-        url: &'static str,
+        download: Download,
         binary_relative: &'static str,
     },
     /// No automatic install — the server ships as part of a larger toolchain
@@ -82,32 +128,54 @@ pub fn spec_for(language: LspLanguage) -> ServerSpec {
         },
         LspLanguage::Java => ServerSpec {
             binary_name: "jdtls",
-            // Eclipse's "latest" snapshot URL always resolves to the newest build.
+            // A milestone: unlike the snapshots, these stay available. The
+            // hash is also published next to the archive (`.sha256`).
             // The archive extracts flat (no top-level wrapper dir) so bin/jdtls
             // is directly inside the unpack destination.
             method: InstallMethod::TarGzDirectory {
-                url: "https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz",
+                download: Download {
+                    url: "https://download.eclipse.org/jdtls/milestones/1.64.0/jdt-language-server-1.64.0-202612071418.tar.gz",
+                    sha256: "3621cbc4649c676873676bfde8bcf07bf3ed08da19e04bd98ab8aff5debdf6fd",
+                },
                 binary_relative: "bin/jdtls",
             },
         },
         LspLanguage::Python => ServerSpec {
             binary_name: "pyright-langserver",
-            method: InstallMethod::Pip { package: "pyright" },
+            method: InstallMethod::Pip {
+                package: "pyright",
+                requirements: "\
+pyright==1.1.414 --hash=sha256:2a6b4b3298c9eec174c5ed83bd338de6eee82df2992f3e1930e6199d381be36f
+nodeenv==1.12.0 --hash=sha256:80644d65c10cc2be12e3e4b54b3367ff288c7ad24ae75c2dcc65454fc7449d4d
+typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+",
+            },
         },
         LspLanguage::JavaScript | LspLanguage::TypeScript => ServerSpec {
             binary_name: "typescript-language-server",
             method: InstallMethod::Npm {
-                // typescript@7+ (Go rewrite) has no tsserver.js — pin to 5.x
-                // which is what typescript-language-server requires.
-                packages: &["typescript-language-server", "typescript@5"],
+                packages: &[
+                    Download {
+                        url: "https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-6.1.0.tgz",
+                        sha256: "7e32f3958f4ce9f6e5d7169dd091602456896d2768a62a32b5abc62ea51767b0",
+                    },
+                    // typescript@7+ (Go rewrite) has no tsserver.js — stay
+                    // on 5.x, which typescript-language-server requires.
+                    Download {
+                        url: "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+                        sha256: "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3",
+                    },
+                ],
             },
         },
         LspLanguage::Cpp => ServerSpec {
             binary_name: "clangd",
             method: InstallMethod::GithubRelease {
-                url_template: "https://github.com/clangd/clangd/releases/download/{version}/clangd-linux-{version}.zip",
+                download: Download {
+                    url: "https://github.com/clangd/clangd/releases/download/18.1.3/clangd-linux-18.1.3.zip",
+                    sha256: "775f6ac798d9c599258e3f4fa14d0af908b1801d38250e72a18fb907b28a1be6",
+                },
                 binary_in_archive: "clangd_18.1.3/bin/clangd",
-                version: "18.1.3",
             },
         },
         LspLanguage::Kotlin => ServerSpec {
@@ -115,7 +183,10 @@ pub fn spec_for(language: LspLanguage) -> ServerSpec {
             // Asset is always `server.zip` (no per-platform or per-version
             // name changes); unpacks to a top-level `server/` dir.
             method: InstallMethod::ZipDirectory {
-                url: "https://github.com/fwcd/kotlin-language-server/releases/download/1.3.13/server.zip",
+                download: Download {
+                    url: "https://github.com/fwcd/kotlin-language-server/releases/download/1.3.13/server.zip",
+                    sha256: "4fe7d71d087b307c7869036171bd9d8c6a4284cd7c25b89098b0a24eb2d9b6d2",
+                },
                 binary_relative: "server/bin/kotlin-language-server",
             },
         },
@@ -143,7 +214,7 @@ pub fn spec_for(language: LspLanguage) -> ServerSpec {
 /// - Download → `~/.local/share/devscribe/servers/<binary>`
 pub fn managed_binary_path(spec: &ServerSpec) -> Option<PathBuf> {
     match &spec.method {
-        InstallMethod::Pip { package } => Some(
+        InstallMethod::Pip { package, .. } => Some(
             dirs::data_dir()?
                 .join("devscribe")
                 .join("venvs")
@@ -210,25 +281,27 @@ pub fn which_binary(name: &str) -> bool {
 pub fn install(spec: &ServerSpec) -> Result<(), String> {
     match &spec.method {
         InstallMethod::Rustup => install_via_rustup(),
-        InstallMethod::TarGzDirectory { url, binary_relative } => {
-            install_tar_gz_directory(spec, url, binary_relative)
+        InstallMethod::TarGzDirectory { download, binary_relative } => {
+            install_directory(spec, download, binary_relative, unpack_tar_gz)
         }
-        InstallMethod::Pip { package } => install_via_pip(package),
+        InstallMethod::Pip { package, requirements } => install_via_pip(package, requirements),
         InstallMethod::Npm { packages } => install_via_npm(packages),
-        InstallMethod::GithubRelease { url_template, binary_in_archive, version } => {
-            install_binary_release(spec, url_template, binary_in_archive, version)
+        InstallMethod::GithubRelease { download, binary_in_archive } => {
+            install_binary_release(spec, download, binary_in_archive)
         }
-        InstallMethod::ZipDirectory { url, binary_relative } => {
-            install_zip_directory(spec, url, binary_relative)
+        InstallMethod::ZipDirectory { download, binary_relative } => {
+            install_directory(spec, download, binary_relative, unpack_zip)
         }
         InstallMethod::Manual { instructions } => Err(instructions.to_string()),
     }
 }
 
-/// Creates a dedicated Python venv and `pip install`s the package into it.
+/// Creates a dedicated Python venv and `pip install`s `requirements` into it.
+/// `--require-hashes` makes pip refuse anything not listed there, and wheels
+/// only, since building a source package would fetch unpinned build tools.
 /// Avoids the PEP 668 "externally-managed-environment" error that blocks
 /// `pip install --user` on modern distros (openSUSE, Ubuntu 23.04+, etc.).
-fn install_via_pip(package: &str) -> Result<(), String> {
+fn install_via_pip(package: &str, requirements: &str) -> Result<(), String> {
     let python = find_on_path(&["python3", "python"]).ok_or_else(|| {
         "python3 not found — install Python first: https://python.org".to_string()
     })?;
@@ -256,8 +329,12 @@ fn install_via_pip(package: &str) -> Result<(), String> {
 
     // Use the venv's own pip — no system-wide permissions needed.
     let venv_pip = venv_dir.join("bin").join("pip");
+    let requirements_file = venv_dir.join("devscribe-requirements.txt");
+    std::fs::write(&requirements_file, requirements)
+        .map_err(|e| format!("cannot write the requirements file: {e}"))?;
     let out = Command::new(&venv_pip)
-        .args(["install", package])
+        .args(["install", "--require-hashes", "--only-binary", ":all:", "-r"])
+        .arg(&requirements_file)
         .output()
         .map_err(|e| format!("failed to run venv pip: {e}"))?;
 
@@ -295,7 +372,7 @@ fn install_via_rustup() -> Result<(), String> {
 /// Installs via `npm install --prefix <managed_dir>` to avoid the EACCES
 /// error that `npm install -g` causes when `/usr/lib/node_modules` is
 /// root-owned.
-fn install_via_npm(packages: &[&str]) -> Result<(), String> {
+fn install_via_npm(packages: &[Download]) -> Result<(), String> {
     let npm = find_on_path(&["npm"]).ok_or_else(|| {
         "npm not found — install Node.js first: https://nodejs.org".to_string()
     })?;
@@ -309,17 +386,26 @@ fn install_via_npm(packages: &[&str]) -> Result<(), String> {
     std::fs::create_dir_all(&prefix)
         .map_err(|e| format!("cannot create npm prefix dir: {e}"))?;
 
+    // Downloaded and checked here, so npm only ever sees verified files.
+    let downloads = prefix.join("downloads");
+    std::fs::create_dir_all(&downloads)
+        .map_err(|e| format!("cannot create download dir: {e}"))?;
+
     let mut cmd = Command::new(&npm);
     // -g installs binaries into <prefix>/bin/ (not node_modules/.bin/).
     // --prefix redirects the global root to our user-owned dir, no root needed.
     cmd.arg("install").arg("-g").arg("--prefix").arg(&prefix);
-    for pkg in packages {
-        cmd.arg(pkg);
+    for package in packages {
+        let tarball = downloads.join(package.file_name());
+        std::fs::write(&tarball, package.fetch()?)
+            .map_err(|e| format!("write failed: {e}"))?;
+        cmd.arg(tarball);
     }
 
     let out = cmd
         .output()
         .map_err(|e| format!("failed to run npm: {e}"))?;
+    let _ = std::fs::remove_dir_all(&downloads);
 
     if out.status.success() {
         Ok(())
@@ -330,159 +416,105 @@ fn install_via_npm(packages: &[&str]) -> Result<(), String> {
 
 fn install_binary_release(
     spec: &ServerSpec,
-    url_template: &str,
+    download: &Download,
     binary_in_archive: &str,
-    version: &str,
 ) -> Result<(), String> {
-    let triple = current_platform_triple()?;
-    let url = url_template
-        .replace("{version}", version)
-        .replace("{triple}", &triple);
-
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(format!("no automatic install of {} for this system", spec.binary_name));
+    }
     let dest = managed_binary_path(spec)
         .ok_or_else(|| "no data directory available".to_string())?;
-
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create install dir: {e}"))?;
     }
 
-    // Download to memory.
-    let mut body = ureq::get(&url)
-        .call()
-        .map_err(|e| format!("download failed: {e}"))?
-        .into_body();
+    let bytes = download.fetch()?;
+    let partial = partial_path(&dest);
+    extract_from_zip(&bytes, binary_in_archive, &partial)?;
+    make_executable(&partial)?;
+    std::fs::rename(&partial, &dest).map_err(|e| format!("cannot move into place: {e}"))
+}
 
-    let mut bytes = Vec::new();
-    body.as_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("download read error: {e}"))?;
+/// Downloads an archive and unpacks its entire contents into
+/// `<devscribe_data>/servers/<binary_name>/`, preserving the directory tree.
+/// For servers like jdtls and kotlin-language-server, which need sibling
+/// directories (plugins, config, jars) at known relative paths.
+fn install_directory(
+    spec: &ServerSpec,
+    download: &Download,
+    binary_relative: &str,
+    unpack: fn(&[u8], &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let dest = dirs::data_dir()
+        .ok_or_else(|| "no data directory available".to_string())?
+        .join("devscribe")
+        .join("servers")
+        .join(spec.binary_name);
 
-    if url.ends_with(".zip") {
-        extract_from_zip(&bytes, binary_in_archive, &dest)?;
-    } else if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
-        extract_from_tar_gz(&bytes, binary_in_archive, &dest)?;
-    } else if url.ends_with(".gz") {
-        extract_gz(&bytes, &dest)?;
-    } else {
-        std::fs::write(&dest, &bytes)
-            .map_err(|e| format!("write failed: {e}"))?;
+    let bytes = download.fetch()?;
+    unpack_into_place(&bytes, &dest, binary_relative, unpack)
+}
+
+/// Unpacks next to `dest` and swaps it in at the end, so a failure halfway
+/// never looks like an installed server, and files of an older version don't
+/// mix with the new ones.
+fn unpack_into_place(
+    bytes: &[u8],
+    dest: &Path,
+    binary_relative: &str,
+    unpack: fn(&[u8], &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let partial = partial_path(dest);
+    let _ = std::fs::remove_dir_all(&partial);
+    std::fs::create_dir_all(&partial)
+        .map_err(|e| format!("cannot create install dir: {e}"))?;
+
+    let unpacked = unpack(bytes, &partial).and_then(|()| make_executable(&partial.join(binary_relative)));
+    if let Err(err) = unpacked {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(err);
     }
 
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)
+            .map_err(|e| format!("cannot remove the old version: {e}"))?;
+    }
+    std::fs::rename(&partial, dest).map_err(|e| format!("cannot move into place: {e}"))
+}
+
+fn partial_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".partial");
+    dest.with_file_name(name)
+}
+
+fn make_executable(path: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&dest)
-            .map_err(|e| format!("stat failed: {e}"))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&dest, perms)
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("chmod failed: {e}"))?;
     }
-
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
-/// Downloads a `.tar.gz` archive and unpacks its entire contents into
-/// `<devscribe_data>/servers/<binary_name>/`, preserving the directory tree.
-/// Used for servers like jdtls whose binary script needs sibling directories
-/// (plugins, config) to be present at known relative paths.
-fn install_tar_gz_directory(
-    spec: &ServerSpec,
-    url: &str,
-    binary_relative: &str,
-) -> Result<(), String> {
-    let dest_dir = dirs::data_dir()
-        .ok_or_else(|| "no data directory available".to_string())?
-        .join("devscribe")
-        .join("servers")
-        .join(spec.binary_name);
-
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("cannot create install dir: {e}"))?;
-
-    let mut body = ureq::get(url)
-        .call()
-        .map_err(|e| format!("download failed: {e}"))?
-        .into_body();
-
-    let mut bytes = Vec::new();
-    body.as_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("download read error: {e}"))?;
-
-    let gz = flate2::read::GzDecoder::new(&bytes[..]);
-    let mut archive = tar::Archive::new(gz);
-    archive
-        .unpack(&dest_dir)
-        .map_err(|e| format!("extract failed: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let binary = dest_dir.join(binary_relative);
-        if binary.exists() {
-            let mut perms = std::fs::metadata(&binary)
-                .map_err(|e| format!("stat failed: {e}"))?
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&binary, perms)
-                .map_err(|e| format!("chmod failed: {e}"))?;
-        }
-    }
-
-    Ok(())
+fn unpack_tar_gz(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    tar::Archive::new(flate2::read::GzDecoder::new(bytes))
+        .unpack(dest)
+        .map_err(|e| format!("extract failed: {e}"))
 }
 
-/// Downloads a `.zip` archive and unpacks its entire contents into
-/// `<devscribe_data>/servers/<binary_name>/`, preserving the directory tree —
-/// the zip counterpart of `install_tar_gz_directory`, for servers (e.g.
-/// kotlin-language-server) whose launch script needs sibling `lib/` jars
-/// present at known relative paths.
-fn install_zip_directory(spec: &ServerSpec, url: &str, binary_relative: &str) -> Result<(), String> {
-    let dest_dir = dirs::data_dir()
-        .ok_or_else(|| "no data directory available".to_string())?
-        .join("devscribe")
-        .join("servers")
-        .join(spec.binary_name);
-
-    std::fs::create_dir_all(&dest_dir)
-        .map_err(|e| format!("cannot create install dir: {e}"))?;
-
-    let mut body = ureq::get(url)
-        .call()
-        .map_err(|e| format!("download failed: {e}"))?
-        .into_body();
-
-    let mut bytes = Vec::new();
-    body.as_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("download read error: {e}"))?;
-
-    let cursor = std::io::Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(cursor).map_err(|e| format!("zip open failed: {e}"))?;
-    archive
-        .extract(&dest_dir)
-        .map_err(|e| format!("extract failed: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let binary = dest_dir.join(binary_relative);
-        if binary.exists() {
-            let mut perms = std::fs::metadata(&binary)
-                .map_err(|e| format!("stat failed: {e}"))?
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&binary, perms)
-                .map_err(|e| format!("chmod failed: {e}"))?;
-        }
-    }
-
-    Ok(())
+fn unpack_zip(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("zip open failed: {e}"))?
+        .extract(dest)
+        .map_err(|e| format!("extract failed: {e}"))
 }
 
-fn extract_from_zip(bytes: &[u8], path_in_archive: &str, dest: &PathBuf) -> Result<(), String> {
+fn extract_from_zip(bytes: &[u8], path_in_archive: &str, dest: &Path) -> Result<(), String> {
     let cursor = std::io::Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
         .map_err(|e| format!("zip open failed: {e}"))?;
@@ -499,42 +531,6 @@ fn extract_from_zip(bytes: &[u8], path_in_archive: &str, dest: &PathBuf) -> Resu
     Ok(())
 }
 
-fn extract_from_tar_gz(bytes: &[u8], path_in_archive: &str, dest: &PathBuf) -> Result<(), String> {
-    let gz = flate2::read::GzDecoder::new(bytes);
-    let mut archive = tar::Archive::new(gz);
-
-    for entry in archive.entries().map_err(|e| format!("tar error: {e}"))? {
-        let mut entry = entry.map_err(|e| format!("tar entry error: {e}"))?;
-        let entry_path = entry
-            .path()
-            .map_err(|e| format!("tar path error: {e}"))?
-            .to_string_lossy()
-            .into_owned();
-
-        if entry_path == path_in_archive
-            || entry_path.ends_with(&format!("/{}", path_in_archive))
-        {
-            let mut out = std::fs::File::create(dest)
-                .map_err(|e| format!("create failed: {e}"))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("extract failed: {e}"))?;
-            return Ok(());
-        }
-    }
-
-    Err(format!("'{path_in_archive}' not found in tar archive"))
-}
-
-fn extract_gz(bytes: &[u8], dest: &PathBuf) -> Result<(), String> {
-    let mut decoder = flate2::read::GzDecoder::new(bytes);
-    let mut decompressed = Vec::new();
-    decoder
-        .read_to_end(&mut decompressed)
-        .map_err(|e| format!("gzip decode failed: {e}"))?;
-    std::fs::write(dest, &decompressed).map_err(|e| format!("write failed: {e}"))?;
-    Ok(())
-}
-
 fn find_on_path(names: &[&str]) -> Option<String> {
     for name in names {
         if which_binary(name) {
@@ -544,17 +540,6 @@ fn find_on_path(names: &[&str]) -> Option<String> {
     None
 }
 
-fn current_platform_triple() -> Result<String, String> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    return Ok("linux-x64".into());
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    return Ok("linux-arm64".into());
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    return Ok("mac-x64".into());
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    return Ok("mac-arm64".into());
-    #[cfg(target_os = "windows")]
-    return Ok("windows".into());
-    #[allow(unreachable_code)]
-    Err("unsupported platform for automatic install".into())
-}
+#[cfg(test)]
+#[path = "tests/server_install.rs"]
+mod tests;

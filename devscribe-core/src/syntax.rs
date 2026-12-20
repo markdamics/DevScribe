@@ -721,6 +721,8 @@ impl Highlighter {
         let Some(config) = config_for(language) else {
             return Vec::new();
         };
+        // Passing the function itself doesn't satisfy the callback's lifetimes.
+        #[allow(clippy::redundant_closure)]
         let Ok(events) = self.inner.highlight(config, source.as_bytes(), None, |name| injection_config(name)) else {
             return Vec::new();
         };

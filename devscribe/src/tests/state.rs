@@ -290,7 +290,7 @@ fn close_other_tabs_leaves_pinned_tabs_open() {
     open_or_focus_file(&mut state, c.clone());
     let _ = update(&mut state, Message::ToggleTabPinned(TabKey::File(files.b.clone())));
     // `c` is active; closing "others" should skip pinned `b` but still take `a`.
-    close_other_tabs(&mut state);
+    let _ = close_other_tabs(&mut state);
 
     assert!(state.open_tabs.iter().any(|t| t.key() == TabKey::File(files.b.clone())), "pinned tab must survive close-others");
     assert!(!state.open_tabs.iter().any(|t| t.key() == TabKey::File(files.a.clone())), "unpinned tab must still close");
@@ -476,7 +476,7 @@ fn close_other_tabs_keeps_only_the_active_tab() {
     assert_eq!(state.open_tabs.len(), 2);
     assert_eq!(state.active_tab, Some(TabKey::File(files.b.clone())));
 
-    close_other_tabs(&mut state);
+    let _ = close_other_tabs(&mut state);
 
     assert_eq!(state.open_tabs.len(), 1);
     assert_eq!(
@@ -2705,7 +2705,7 @@ fn typing_defers_the_expensive_work_and_one_settle_covers_the_whole_burst() {
     assert!(state.edit_settled_at.is_none(), "nothing pending before any edit");
 
     for _ in 0..5 {
-        update(&mut state, Message::EditorInsertText { text: "x".into(), pane: Pane::Primary });
+        let _ = update(&mut state, Message::EditorInsertText { text: "x".into(), pane: Pane::Primary });
     }
     assert!(state.edit_settled_at.is_some(), "typing must arm the settle timer");
     assert_eq!(
@@ -2719,11 +2719,11 @@ fn typing_defers_the_expensive_work_and_one_settle_covers_the_whole_burst() {
     );
 
     // A tick before the buffer has settled must not fire.
-    update(&mut state, Message::EditSettleTick);
+    let _ = update(&mut state, Message::EditSettleTick);
     assert!(state.edit_settled_at.is_some(), "must not flush before EDIT_SETTLE elapses");
 
     state.edit_settled_at = Some(Instant::now() - EDIT_SETTLE);
-    update(&mut state, Message::EditSettleTick);
+    let _ = update(&mut state, Message::EditSettleTick);
     assert!(state.edit_settled_at.is_none(), "a settled buffer must flush");
     assert!(state.pending_edits.is_empty());
     assert!(!find_editor(&state, &files.a).unwrap().needs_reparse);
@@ -2737,7 +2737,7 @@ fn saving_flushes_pending_work_so_the_diff_is_not_left_stale() {
     let files = TempFiles::new("settle-save");
     let mut state = State::default();
     open_or_focus_file(&mut state, files.a.clone());
-    update(&mut state, Message::EditorInsertText { text: "x".into(), pane: Pane::Primary });
+    let _ = update(&mut state, Message::EditorInsertText { text: "x".into(), pane: Pane::Primary });
     assert!(state.edit_settled_at.is_some());
 
     let _ = save_current_file(&mut state);
@@ -4274,7 +4274,7 @@ fn accept_ghost_completion_inserts_text_and_notifies_the_worker() {
     assert_eq!(editor.document.text().to_string(), "bca", "'bc' inserted before the file's own initial 'a'");
     assert!(editor.ghost_completion.is_none(), "accepting must clear it, same as `close_ghost_completion`");
     assert!(
-        matches!(rx.try_next(), Ok(Some(CopilotCompletionCommand::Accepted { .. }))),
+        matches!(rx.try_recv(), Ok(CopilotCompletionCommand::Accepted { .. })),
         "acceptance telemetry must be sent to the worker"
     );
 }
@@ -6373,7 +6373,7 @@ fn close_tabs_to_right_skips_pinned_tabs() {
         open_or_focus_file(&mut state, path.clone());
     }
     state.pinned_tabs.insert(files.paths[3].clone());
-    close_tabs_to_right(&mut state, &files.key(1));
+    let _ = close_tabs_to_right(&mut state, &files.key(1));
     assert_eq!(tab_order(&state), vec![files.key(0), files.key(1), files.key(3)]);
 }
 

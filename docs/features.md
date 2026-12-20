@@ -35,7 +35,7 @@
 - Outline, preview zoom, find, copy Markdown source
 - "Code" button / tab menu entry that opens the note's folder in the code editor
 - Status bar: path, cursor position, word count, reading time, saved state
-- Restores the last open notes; saves changed notes that have a file when the window closes
+- Restores the last open notes; saves changed notes that have a file when the window closes, and asks about untitled ones
 - Reached from the code editor via "Open in Markdown Notes" (tab menu, command palette) or "Markdown notes" on the welcome screen
 
 ## Language Intelligence (LSP)
@@ -82,6 +82,14 @@
 - File system watcher (live external changes)
 - Hidden files toggle
 
+## Protecting Unsaved Work
+- Asks to save, discard or cancel before a tab, project or window with unsaved changes closes
+- Saving replaces a file in one step, so a crash or a full disk never leaves it empty or half-written
+- If a file changed on disk while you have unsaved edits, saving asks which version to keep and can show the differences; autosave never overwrites such a file
+- Crash recovery: unsaved and untitled buffers are backed up every few seconds to `~/.local/state/devscribe/recovery/` and offered the next time the project (or Notes) is opened
+- A broken `settings.json` is kept as `settings.json.bak` and reported, instead of being silently replaced by the defaults
+- Delete moves files and folders to the trash, as does discarding a file that was never committed
+
 ## Git Integration
 - Git status (changes, ahead/behind)
 - Working tree diff view
@@ -92,6 +100,7 @@
 
 ## UI / UX
 - Command palette (with keyboard-shortcut hints)
+- "Open Log" and "Copy Diagnostics" in the palette, for reporting problems; logs are in `~/.local/state/devscribe/logs/`
 - Settings panel (Explorer, Editor, Toolchains, Shortcuts, About)
 - Keyboard shortcuts reference
 - Context menus (sidebar file tree, editor code actions)

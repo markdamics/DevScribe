@@ -13,6 +13,7 @@ pub(super) fn load_wallpaper_scheme() -> Option<WallpaperScheme> {
 /// `watcher::watch_file`), plus once on start to close the gap between the
 /// synchronous read that turned the feature on and the watch being set up.
 /// Keyed on the path, so it lives exactly as long as `follow_wallpaper`.
+#[allow(clippy::ptr_arg)] // `Subscription::run_with` hands over the key as stored
 fn wallpaper_watcher(path: &PathBuf) -> impl iced::futures::Stream<Item = Option<WallpaperScheme>> + use<> {
     use iced::futures::{SinkExt, StreamExt};
     let path = path.clone();
@@ -30,6 +31,7 @@ fn wallpaper_watcher(path: &PathBuf) -> impl iced::futures::Stream<Item = Option
     })
 }
 
+#[allow(clippy::ptr_arg)] // `Subscription::run_with` hands over the key as stored
 fn file_watcher(root: &PathBuf) -> impl iced::futures::Stream<Item = Vec<WatchEvent>> + use<> {
     let root = root.clone();
     iced::stream::channel(32, async move |output| {
@@ -228,6 +230,7 @@ fn window_events((id, event): (iced::window::Id, iced::window::Event)) -> Messag
         iced::window::Event::Opened { size, .. } | iced::window::Event::Resized(size) => {
             Message::WindowResized(id, size.width, size.height)
         }
+        iced::window::Event::CloseRequested => Message::WindowCloseRequested(id),
         iced::window::Event::Closed => Message::WindowClosed(id),
         _ => Message::Noop,
     }
@@ -305,6 +308,10 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     // handler (`save_all_dirty_files`) is already a no-op with nothing dirty.
     if state.autosave_interval_secs > 0 {
         subs.push(iced::time::every(Duration::from_secs(state.autosave_interval_secs as u64)).map(|_| Message::AutosaveTick));
+    }
+    // Only while there's something to back up, or a backup to clear away.
+    if recovery_tick_needed(state) {
+        subs.push(iced::time::every(crate::recovery::BACKUP_INTERVAL).map(|_| Message::RecoveryTick));
     }
     // One worker per pooled language server (none while no project is open
     // or language servers are off) — see `lsp_pool`.

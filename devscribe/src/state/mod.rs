@@ -29,6 +29,7 @@ use crate::settings;
 use crate::ui::editor_canvas;
 
 mod chat;
+mod diagnostics;
 mod editor;
 mod leader;
 mod lsp_pool;
@@ -36,10 +37,12 @@ mod notes;
 mod sidebar;
 mod message;
 mod palette;
+mod safety;
 mod persistence;
 mod subscriptions;
 mod tree;
 pub use chat::*;
+pub use diagnostics::*;
 pub use editor::*;
 pub use leader::*;
 pub use lsp_pool::*;
@@ -47,6 +50,7 @@ pub use notes::*;
 pub use sidebar::*;
 pub use message::*;
 pub use palette::*;
+pub use safety::*;
 use persistence::*;
 pub use subscriptions::*;
 pub use tree::*;
@@ -498,6 +502,20 @@ pub struct State {
     /// project to protect, so `RecentProjectPicked`/`FolderDialogResult`
     /// load straight through instead of asking.
     pub pending_project_open: Option<PendingProjectOpen>,
+    /// The "Save changes?" dialog — see `request_close`.
+    pub close_prompt: Option<ClosePrompt>,
+    /// What to go on with once the Save As dialog for an untitled buffer is
+    /// answered — see `save_then_close`.
+    pub close_after_save: Option<CloseAction>,
+    /// The "changed on disk" dialog — see `save_file_now`.
+    pub disk_conflict: Option<DiskConflict>,
+    /// Set once the user agreed to the main window closing, so whatever is
+    /// still unsaved then is not worth keeping a backup of.
+    pub closing: bool,
+    /// This process's backups of unsaved buffers.
+    pub recovery: crate::recovery::Store,
+    /// The "recover unsaved changes?" dialog — see `offer_recovery`.
+    pub recovery_offer: Option<crate::recovery::Orphans>,
     /// The file `Message::OpenFileDialog` picked while no project was open
     /// yet (`welcome_open`) — since a project must have a folder root,
     /// picking a file there bootstraps one from the file's own parent
@@ -817,6 +835,9 @@ pub struct State {
     /// comment for why this is a blocklist.
     pub inlay_hints_disabled_languages: std::collections::BTreeSet<String>,
     pub toasts: Vec<Toast>,
+    /// The settings file couldn't be used and the user hasn't been told yet
+    /// — see `show_settings_problem`.
+    pub settings_problem: Option<settings::LoadProblem>,
     next_toast_id: u64,
     /// Non-`None` while the sidebar tree has an inline new-file/new-folder/
     /// rename draft open. See `Draft`.
@@ -1010,7 +1031,7 @@ pub const TAB_SIZE_STEP: u8 = 2;
 /// there yet. Global, not project-scoped, so this is independent of
 /// `startup()`/`Startup` above.
 #[cfg(not(test))]
-fn startup_settings() -> settings::Settings {
+fn startup_settings() -> settings::Loaded {
     settings::load()
 }
 
@@ -1019,13 +1040,13 @@ fn startup_settings() -> settings::Settings {
 /// that constructs `State::default()` would otherwise depend on whatever
 /// settings this machine's user last picked in the real app.
 #[cfg(test)]
-fn startup_settings() -> settings::Settings {
-    settings::Settings::default()
+fn startup_settings() -> settings::Loaded {
+    settings::Loaded { settings: settings::Settings::default(), problem: None }
 }
 
 impl Default for State {
     fn default() -> Self {
-        let settings = startup_settings();
+        let settings::Loaded { settings, problem: settings_problem } = startup_settings();
         let Startup { reopen, welcome_open, root, snapshot, repo, recent_projects, welcome_rows } = startup(settings.show_hidden_files);
 
         let mut state = Self {
@@ -1088,6 +1109,12 @@ impl Default for State {
             welcome_rows,
             loading_project: None,
             pending_project_open: None,
+            close_prompt: None,
+            close_after_save: None,
+            disk_conflict: None,
+            closing: false,
+            recovery: crate::recovery::Store::new(crate::recovery::default_dir()),
+            recovery_offer: None,
             pending_solo_open: None,
             startup_reopen: reopen,
             highlight_jobs: Vec::new(),
@@ -1180,6 +1207,7 @@ impl Default for State {
             word_wrap: settings.word_wrap,
             bracket_pair_colorization: settings.bracket_pair_colorization,
             inlay_hints_disabled_languages: settings.inlay_hints_disabled_languages,
+            settings_problem,
             toasts: Vec::new(),
             next_toast_id: 0,
             draft: None,
@@ -1356,24 +1384,20 @@ fn run_tab_menu_action(state: &mut State, action: TabMenuAction) -> iced::Task<M
             if key == TabKey::Chat {
                 return iced::Task::done(Message::ChatCloseTab);
             }
-            close_tab_unless_pinned(state, &key);
+            return request_close_tab(state, &key);
         }
         TabMenuAction::CloseOthers => {
             let task = switch_to_tab(state, &key);
-            close_other_tabs(state);
-            return task;
+            return iced::Task::batch([task, close_other_tabs(state)]);
         }
         TabMenuAction::CloseToRight => {
             if key == TabKey::Chat {
                 // Chat always sits first, so everything is to its right.
                 let all: Vec<TabKey> =
                     state.open_tabs.iter().map(OpenTab::key).filter(|k| !is_tab_pinned(state, k)).collect();
-                for k in all {
-                    close_tab(state, &k);
-                }
-            } else {
-                close_tabs_to_right(state, &key);
+                return request_close(state, CloseAction::Tabs(all));
             }
+            return close_tabs_to_right(state, &key);
         }
         TabMenuAction::CloseSaved => close_saved_tabs(state),
         TabMenuAction::CopyPath => {
@@ -1436,6 +1460,15 @@ fn chat_thread_visible(state: &State) -> bool {
 }
 
 fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
+    if safety_prompt_open(state) {
+        if matches!(message, Message::EscapePressed) {
+            dismiss_safety_prompt(state);
+            return iced::Task::none();
+        }
+        if blocked_by_modal(&message) {
+            return iced::Task::none();
+        }
+    }
     let message = match route(state, message) {
         Ok(message) => message,
         Err(task) => return task,
@@ -1533,10 +1566,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::ClearThemePreview => {
             state.theme_preview = None;
         }
-        Message::CloseTab(key) => close_tab_unless_pinned(state, &key),
+        Message::CloseTab(key) => return request_close_tab(state, &key),
         Message::CloseActiveTab => {
             if let Some(key) = state.active_tab.clone() {
-                close_tab_unless_pinned(state, &key);
+                return request_close_tab(state, &key);
             }
         }
         Message::ToggleTabPinned(key) => {
@@ -3011,14 +3044,13 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             // text (e.g. typing then backspacing back to it) doesn't
             // re-request. `filtered_palette_entries` renders whatever's in
             // `workspace_symbol_results` for as long as it's showing.
-            if let Some(rest) = state.palette_query.strip_prefix('#').map(|rest| rest.trim().to_string()) {
-                if !rest.is_empty() && rest != state.workspace_symbol_query && active_lsp_ready(state) {
+            if let Some(rest) = state.palette_query.strip_prefix('#').map(|rest| rest.trim().to_string())
+                && !rest.is_empty() && rest != state.workspace_symbol_query && active_lsp_ready(state) {
                     state.workspace_symbol_query = rest.clone();
                     if let Some(sender) = active_lsp_sender(state) {
                         let _ = sender.try_send(LspCommand::WorkspaceSymbol { query: rest });
                     }
                 }
-            }
         }
         // Also drives quick-open's arrow-key navigation: the two overlays
         // are mutually exclusive (see `ToggleQuickOpen`/`TogglePalette`), and
@@ -3201,6 +3233,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::WindowFocused => {
             state.window_focused = true;
+            check_open_files_on_disk(state);
             if !state.welcome_open {
                 refresh_tree(state);
                 refresh_changed_files(state);
@@ -3216,15 +3249,40 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.solo_windows.remove(&id);
             if state.main_window_id == Some(id) {
                 if state.app_mode == AppMode::Markdown {
-                    // Notes are prose people expect to survive a closed
-                    // window: write every dirty note that has a file.
-                    save_all_dirty_files(state);
+                    // Only if `request_close_window` didn't get to it.
+                    if !state.closing {
+                        save_all_dirty_files(state);
+                    }
                     persist_session(state);
                     crate::md_instance::cleanup();
                 }
+                shut_down_recovery(state);
                 return iced::exit();
             }
         }
+        Message::WindowCloseRequested(id) => {
+            // Other windows close by themselves; their files stay open here.
+            if state.main_window_id == Some(id) {
+                return request_close_window(state);
+            }
+        }
+        Message::ClosePromptSave => {
+            if let Some(prompt) = state.close_prompt.take() {
+                return save_then_close(state, prompt.action);
+            }
+        }
+        Message::ClosePromptDiscard => return close_without_saving(state),
+        Message::SafetyPromptDismiss => {
+            dismiss_safety_prompt(state);
+        }
+        Message::DiskConflictOpen(path) => open_disk_conflict(state, &path),
+        Message::DiskConflictReload => resolve_conflict_reload(state),
+        Message::DiskConflictOverwrite => resolve_conflict_overwrite(state),
+        Message::DiskConflictCompare => compare_conflict(state),
+        Message::RecoveryTick => back_up_unsaved(state),
+        Message::RecoveryRestore => restore_backups(state),
+        Message::RecoveryDiscard => discard_backups(state),
+        Message::DeletePathForGood(path) => delete_path_for_good(state, path),
         Message::OpenInNewWindow(path) => {
             state.ctx_menu = None;
             return open_in_new_window(state, path);
@@ -3532,7 +3590,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::CloseOtherTabs => {
             state.overflow_open = false;
-            close_other_tabs(state);
+            return close_other_tabs(state);
         }
         Message::RevealActiveInTree => {
             state.overflow_open = false;
@@ -3670,6 +3728,9 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::OpenProjectFolder => return sidebar::open_externally(state, state.root.clone(), "Couldn't open the project folder."),
+        Message::OpenLog => return open_log(state),
+        Message::CopyDiagnostics => return copy_diagnostics(state),
+        Message::OpenAppFile(path) => return open_app_file(state, path),
         Message::ExternalOpenFailed(text) => push_toast(state, ToastKind::Warning, text),
         Message::OpenFolderDialog => {
             state.projects_open = false;
@@ -3733,24 +3794,17 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::OpenPendingProjectInThisWindow => {
             if let Some(pending) = state.pending_project_open.take() {
-                return match pending {
-                    PendingProjectOpen::Recent(path) => start_loading_project(state, path, false),
-                    PendingProjectOpen::Folder(path, init_git) => start_loading_project(state, path, init_git),
-                };
+                return request_close(state, CloseAction::OpenProject(pending));
             }
         }
         Message::CancelPendingProjectOpen => state.pending_project_open = None,
-        Message::CloseProject => close_project(state),
+        Message::CloseProject => return request_close(state, CloseAction::Project),
         Message::ProjectLoaded(loaded) => {
-            apply_loaded_project(state, *loaded);
-            if let Some(path) = state.pending_solo_open.take() {
-                return open_in_new_window(state, path);
-            }
+            // Asks again about edits made while it was loading.
+            return request_close(state, CloseAction::ShowLoadedProject(loaded));
         }
         Message::SaveAsResult(old_path, new_path) => {
-            if let Some(new_path) = new_path {
-                complete_save_as(state, old_path, new_path);
-            }
+            return finish_save_as(state, old_path, new_path);
         }
         Message::EscapePressed if state.leader.is_some() => state.leader = None,
         Message::EscapePressed if tree_escape(state) => {}

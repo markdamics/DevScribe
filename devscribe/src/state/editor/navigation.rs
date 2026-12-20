@@ -213,8 +213,8 @@ impl EditorState {
                     run.clear();
                 }
                 run.push(c);
-            } else if let Some(start) = run_start.take() {
-                if run == word {
+            } else if let Some(start) = run_start.take()
+                && run == word {
                     hits.push((start, i));
                     // A safety net against a one- or two-character identifier
                     // (or, worse, a word that happens to match a comment/
@@ -225,7 +225,6 @@ impl EditorState {
                         return hits;
                     }
                 }
-            }
         }
         if let Some(start) = run_start
             && run == word

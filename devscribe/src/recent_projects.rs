@@ -4,6 +4,7 @@
 //! `last_opened_ms` — branch name, change count, and language glyph all go
 //! stale between launches, so those are recomputed live (`state.rs`'s
 //! `welcome_rows`) rather than persisted here.
+use devscribe_core::atomic_write::{self, Durability};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,7 +64,7 @@ fn save_to(path: &Path, list: &[RecentProject]) {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(list) {
-        let _ = std::fs::write(path, json);
+        let _ = atomic_write::write(path, Durability::Fast, json.as_bytes());
     }
 }
 

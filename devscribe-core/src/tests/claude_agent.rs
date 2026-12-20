@@ -378,8 +378,8 @@ fn approves_one_edit_and_denies_another_end_to_end() {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while std::time::Instant::now() < deadline && !(answered_allowed && answered_secret) {
         let batch = recv_within(&mut rx, Duration::from_millis(500));
-        if !answered_allowed {
-            if let Some(id) = find_permission_request(&batch, "allowed.txt") {
+        if !answered_allowed
+            && let Some(id) = find_permission_request(&batch, "allowed.txt") {
                 let id = id.to_string();
                 futures::executor::block_on(sender.send(ClaudeCommand::RespondPermission {
                     id,
@@ -389,9 +389,8 @@ fn approves_one_edit_and_denies_another_end_to_end() {
                 .unwrap();
                 answered_allowed = true;
             }
-        }
-        if !answered_secret {
-            if let Some(id) = find_permission_request(&batch, "secret.txt") {
+        if !answered_secret
+            && let Some(id) = find_permission_request(&batch, "secret.txt") {
                 let id = id.to_string();
                 futures::executor::block_on(sender.send(ClaudeCommand::RespondPermission {
                     id,
@@ -401,7 +400,6 @@ fn approves_one_edit_and_denies_another_end_to_end() {
                 .unwrap();
                 answered_secret = true;
             }
-        }
         all_events.extend(batch);
     }
     eprintln!("ALL EVENTS SO FAR:\n{all_events:#?}");

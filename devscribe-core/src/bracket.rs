@@ -66,14 +66,13 @@ fn find_bracket_partner(rope: &Rope, highlights: &[Span], idx: usize) -> Option<
     let mut i = idx;
     loop {
         let c = rope.char(i);
-        if c == own || c == partner {
-            if !is_string_or_comment(highlights, rope.char_to_byte(i)) {
+        if (c == own || c == partner)
+            && !is_string_or_comment(highlights, rope.char_to_byte(i)) {
                 depth += if c == own { 1 } else { -1 };
                 if depth == 0 {
                     return Some(if forward { (idx, i) } else { (i, idx) });
                 }
             }
-        }
         if forward {
             if i + 1 >= limit {
                 return None;

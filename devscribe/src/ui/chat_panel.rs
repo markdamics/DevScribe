@@ -923,7 +923,7 @@ fn composer_status(state: &State, p: Palette) -> Element<'static, Message> {
             .align_y(Alignment::Center)
             .into()
     } else if !state.chat.input.text().trim().is_empty() {
-        widgets::micro("DRAFT SAVED", color(p.text_muted)).into()
+        widgets::micro("DRAFT SAVED", color(p.text_muted))
     } else {
         Space::new().into()
     }

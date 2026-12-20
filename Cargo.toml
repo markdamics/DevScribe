@@ -3,8 +3,18 @@ resolver = "2"
 members = ["devscribe", "devscribe-core"]
 
 [workspace.package]
-version = "1.5.2"
+version = "1.5.4"
 edition = "2024"
+
+# CI runs clippy with `-D warnings`. These are matters of taste here: the big
+# message enums are passed by value on purpose, and tests build a default
+# `State` and then set the fields they care about.
+[workspace.lints.clippy]
+enum_variant_names = "allow"
+field_reassign_with_default = "allow"
+large_enum_variant = "allow"
+result_large_err = "allow"
+type_complexity = "allow"
 
 [workspace.dependencies]
 ropey = "1"

@@ -1,5 +1,7 @@
 use ropey::Rope;
 
+use crate::atomic_write::{self, Durability};
+
 /// A buffer's line-ending convention — for the status bar's EOL indicator
 /// (roadmap item 9). `open` never normalizes line endings (see
 /// `next_char_index`'s own doc comment on why CRLF is kept verbatim), so
@@ -72,14 +74,15 @@ impl Document {
 
     /// Writes the buffer back to `path()`, clearing the dirty flag on
     /// success. Errors (no path, permission denied, etc.) leave the buffer
-    /// untouched — the caller decides how to surface that.
+    /// untouched — the caller decides how to surface that. The file is
+    /// replaced in one step (`atomic_write`), so a failed save leaves the
+    /// previous version on disk intact too.
     pub fn save(&mut self) -> std::io::Result<()> {
         let path = self
             .path
             .as_ref()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "document has no path"))?;
-        let file = std::fs::File::create(path)?;
-        self.text.write_to(std::io::BufWriter::new(file))?;
+        atomic_write::write_with(path, Durability::Synced, |out| self.text.write_to(out))?;
         self.dirty = false;
         Ok(())
     }

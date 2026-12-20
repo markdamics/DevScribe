@@ -8,6 +8,7 @@
 //! here the same way they are for any other content-addressed cache — worst
 //! case two projects share a session file and one's layout loses to the
 //! other's, never a correctness problem, just a stale-looking restore.
+use devscribe_core::atomic_write::{self, Durability};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -122,7 +123,7 @@ fn save_to(path: &Path, session: &Session) {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(session) {
-        let _ = std::fs::write(path, json);
+        let _ = atomic_write::write(path, Durability::Fast, json.as_bytes());
     }
 }
 

@@ -51,11 +51,10 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
     // off by a "|" separator — see `breadcrumb_bar::title_crumbs`. `None`
     // with no active file (nothing to open a trail for) or an empty trail
     // (a landmark-less language, or the cursor sitting outside any scope).
-    if let Some(editor) = state::active_editor(state) {
-        if let Some(crumbs) = breadcrumb_bar::title_crumbs(editor, p) {
+    if let Some(editor) = state::active_editor(state)
+        && let Some(crumbs) = breadcrumb_bar::title_crumbs(editor, p) {
             brand = brand.push(pipe_sep(p)).push(crumbs);
         }
-    }
 
     // A bare icon button, not the mockup's wide "RUN ANYTHING ⌘K" pill —
     // that pill duplicated the tab bar's own fixed search icon in spirit

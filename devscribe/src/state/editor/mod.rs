@@ -11,6 +11,7 @@ mod navigation;
 mod popups;
 mod text_utils;
 mod layout;
+mod disk;
 mod files;
 mod markdown;
 mod tabs;
@@ -585,6 +586,11 @@ pub struct EditorState {
     /// and the only thing that can tell "undone back to exactly what's on
     /// disk" apart from "undone past the save point" — see `undo`.
     saved_revision: u64,
+    /// The file's content as of the last load or save — see `changed_on_disk`.
+    disk: disk::DiskBase,
+    /// Whether the user was already told that the file changed on disk under
+    /// their unsaved edits (`notify_disk_conflict`).
+    pub disk_conflict_notified: bool,
 }
 
 /// `EditorState::semantic`: the server's semantic tokens converted to

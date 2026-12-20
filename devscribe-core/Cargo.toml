@@ -32,6 +32,9 @@ lang-xml = ["dep:tree-sitter-xml"]
 lang-ini = ["dep:tree-sitter-ini"]
 lang-markdown = ["dep:tree-sitter-md"]
 
+[lints]
+workspace = true
+
 [dependencies]
 ropey.workspace = true
 tree-sitter = "0.26.12"

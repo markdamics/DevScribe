@@ -551,6 +551,28 @@ pub enum Message {
     /// the whole app (a `Daemon`, unlike the old single-window
     /// `Application`, doesn't do this on its own — see `main::main`).
     WindowClosed(iced::window::Id),
+    /// The close button (or the compositor) asks for a window to close. The
+    /// main window doesn't close by itself on this — see
+    /// `request_close_window`.
+    WindowCloseRequested(iced::window::Id),
+    /// The three answers to "Save changes?" (`State::close_prompt`).
+    ClosePromptSave,
+    ClosePromptDiscard,
+    /// Also dismisses the two dialogs below, changing nothing.
+    SafetyPromptDismiss,
+    /// The toast's "Resolve" for a file that changed on disk under unsaved
+    /// edits; the rest are the dialog's answers (`State::disk_conflict`).
+    DiskConflictOpen(PathBuf),
+    DiskConflictReload,
+    DiskConflictOverwrite,
+    DiskConflictCompare,
+    /// Copies unsaved buffers to the recovery folder.
+    RecoveryTick,
+    /// The answers to the recovery dialog (`State::recovery_offer`).
+    RecoveryRestore,
+    RecoveryDiscard,
+    /// "Delete permanently", offered when the trash didn't work.
+    DeletePathForGood(PathBuf),
     /// Opens `path` in a brand-new, minimal OS window — bare breadcrumb
     /// strip + editor canvas, no sidebar/tab bar/chat panel — for
     /// distraction-free editing of one file alongside the main window. Adds
@@ -799,6 +821,13 @@ pub enum Message {
     /// in the OS's default file manager. See
     /// `sidebar::open_externally`.
     OpenProjectFolder,
+    /// "Open Log": this run's log, or the newest earlier one.
+    OpenLog,
+    /// "Copy Diagnostics": version, system, language servers and the end of
+    /// the log, for a bug report.
+    CopyDiagnostics,
+    /// Opens one of DevScribe's own files — see `diagnostics::open_app_file`.
+    OpenAppFile(PathBuf),
     /// A `sidebar::open_externally` launch failed. Carries the toast text.
     ExternalOpenFailed(&'static str),
     /// "Open folder…" — welcome screen or the sidebar projects dropdown.
