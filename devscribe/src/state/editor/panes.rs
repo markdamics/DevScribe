@@ -87,10 +87,10 @@ pub fn open_or_focus_file_in_split(state: &mut State, path: PathBuf) {
     }
     let key = TabKey::File(path.clone());
     if !state.open_tabs.iter().any(|t| t.key() == key) {
-        let Ok(document) = Document::open(&path) else {
+        let Ok(editor) = EditorState::open(&path) else {
             return;
         };
-        state.open_tabs.push(OpenTab::File(Box::new(EditorState::new(document, path.clone()))));
+        state.open_tabs.push(OpenTab::File(Box::new(editor)));
         send_did_open_for(state, &path);
         send_copilot_did_open_for(state, &path);
         recompute_diff_for(state, &path);

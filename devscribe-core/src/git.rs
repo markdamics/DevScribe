@@ -3,7 +3,7 @@
 //! status scan (for the sidebar's Changes panel), and discarding a single
 //! file's working-tree changes back to `HEAD`. Still no staging — nothing
 //! here reads or writes the index.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::atomic_write::{self, Durability};
@@ -23,11 +23,17 @@ pub enum ChangeKind {
     Added,
     Untracked,
     Deleted,
+    /// Left with merge conflicts to resolve.
+    Conflicted,
 }
 
 pub struct ChangedFile {
     pub path: PathBuf,
     pub kind: ChangeKind,
+    /// The index differs from `HEAD`: a commit would include something.
+    pub staged: bool,
+    /// The working tree differs from the index: there's something to stage.
+    pub unstaged: bool,
 }
 
 impl Repo {
@@ -63,15 +69,18 @@ impl Repo {
     }
 
     /// `absolute_path`'s content as it was at `HEAD`. `None` if the path is
-    /// outside the repo, untracked, new (no `HEAD` entry yet), or not valid
-    /// UTF-8.
+    /// outside the repo, untracked, new (no `HEAD` entry yet), or not text.
     pub fn head_text(&self, absolute_path: &Path) -> Option<String> {
+        crate::encoding::decode_detected(self.head_bytes(absolute_path)?).ok().map(|(text, _)| text)
+    }
+
+    fn head_bytes(&self, absolute_path: &Path) -> Option<Vec<u8>> {
         let relative = absolute_path.strip_prefix(&self.root).ok()?;
         let commit = self.inner.head_commit().ok()?;
         let tree = commit.tree().ok()?;
         let entry = tree.lookup_entry_by_path(relative).ok()??;
         let object = entry.object().ok()?;
-        String::from_utf8(object.data.clone()).ok()
+        Some(object.data.clone())
     }
 
     /// Commits the current branch is ahead/behind its upstream (remote-
@@ -130,6 +139,8 @@ impl Repo {
         };
 
         let mut kinds: BTreeMap<PathBuf, ChangeKind> = BTreeMap::new();
+        let mut staged: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut unstaged: BTreeSet<PathBuf> = BTreeSet::new();
         for item in iter.flatten() {
             match item {
                 gix::status::Item::TreeIndex(change) => {
@@ -138,8 +149,16 @@ impl Repo {
                         ChangeRef::Addition { location, .. } => (location, ChangeKind::Added),
                         ChangeRef::Deletion { location, .. } => (location, ChangeKind::Deleted),
                         ChangeRef::Modification { location, .. } => (location, ChangeKind::Modified),
-                        _ => continue,
+                        ChangeRef::Rewrite { source_location, location, copy, .. } => {
+                            if !copy {
+                                let source = self.to_absolute(source_location);
+                                staged.insert(source.clone());
+                                kinds.entry(source).or_insert(ChangeKind::Deleted);
+                            }
+                            (location, ChangeKind::Added)
+                        }
                     };
+                    staged.insert(self.to_absolute(location));
                     kinds.entry(self.to_absolute(location)).or_insert(kind);
                 }
                 gix::status::Item::IndexWorktree(item) => {
@@ -152,15 +171,19 @@ impl Repo {
                                 EntryStatus::Change(WtChange::Modification { .. } | WtChange::Type { .. }) => {
                                     Some(ChangeKind::Modified)
                                 }
+                                EntryStatus::Conflict { .. } => Some(ChangeKind::Conflicted),
+                                EntryStatus::IntentToAdd => Some(ChangeKind::Added),
                                 _ => None,
                             };
                             if let Some(kind) = kind {
+                                unstaged.insert(self.to_absolute(&rela_path));
                                 // Worktree state is more current than a staged-only
                                 // classification from the tree-index pass above.
                                 kinds.insert(self.to_absolute(&rela_path), kind);
                             }
                         }
                         IwItem::DirectoryContents { entry, .. } => {
+                            unstaged.insert(self.to_absolute(&entry.rela_path));
                             kinds
                                 .entry(self.to_absolute(&entry.rela_path))
                                 .or_insert(ChangeKind::Untracked);
@@ -173,24 +196,22 @@ impl Repo {
 
         kinds
             .into_iter()
-            .map(|(path, kind)| ChangedFile { path, kind })
+            .map(|(path, kind)| ChangedFile { staged: staged.contains(&path), unstaged: unstaged.contains(&path), path, kind })
             .collect()
     }
 
     /// Reverts `absolute_path`'s working-tree content back to how `HEAD`
     /// (or "doesn't exist") sees it — the Changes panel's "discard changes"
     /// action. Only touches the working tree, never the index: `Modified`/
-    /// `Deleted` are restored from `HEAD`'s blob (reusing `head_text`, so a
-    /// binary or non-UTF-8 file's discard fails with `NotFound` rather than
-    /// corrupting it); `Added`/`Untracked` have no `HEAD` version to restore
+    /// `Deleted` are restored from `HEAD`'s blob; `Added`/`Untracked` have no `HEAD` version to restore
     /// to, so discarding one just deletes the working file.
     pub fn discard_file(&self, absolute_path: &Path, kind: ChangeKind) -> std::io::Result<()> {
         match kind {
-            ChangeKind::Modified | ChangeKind::Deleted => {
-                let content = self.head_text(absolute_path).ok_or_else(|| {
+            ChangeKind::Modified | ChangeKind::Deleted | ChangeKind::Conflicted => {
+                let content = self.head_bytes(absolute_path).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "no HEAD version to restore")
                 })?;
-                atomic_write::write(absolute_path, Durability::Synced, content.as_bytes())
+                atomic_write::write(absolute_path, Durability::Synced, &content)
             }
             ChangeKind::Added | ChangeKind::Untracked => std::fs::remove_file(absolute_path),
         }

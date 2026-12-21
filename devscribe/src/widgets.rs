@@ -4,7 +4,7 @@ use crate::fonts;
 use devscribe_core::theme::Palette;
 use iced::alignment::Vertical;
 use iced::border;
-use iced::widget::{column, container, scrollable, text, Space};
+use iced::widget::{button, column, container, scrollable, text, text_input, Space};
 use iced::{Alignment, Border, Color, Element, Length, Theme};
 
 /// Every scrollbar in the app shares this thickness — slim enough to read as
@@ -137,7 +137,7 @@ pub fn lang_badge<'a, Message: 'a>(
 }
 
 /// A `--type-micro` uppercase mono label: the system's most-used text treatment.
-pub fn micro<'a, Message: 'a>(content: &'a str, color: Color) -> Element<'a, Message> {
+pub fn micro<'a, Message: 'a>(content: impl text::IntoFragment<'a>, color: Color) -> Element<'a, Message> {
     text(content)
         .font(fonts::mono(iced::font::Weight::Medium))
         .size(crate::text_scale::px(13.0))
@@ -166,6 +166,103 @@ pub fn vline<'a, Message: 'a>(color: Color) -> Element<'a, Message> {
         .style(move |_theme| container::Style {
             background: Some(color.into()),
             ..container::Style::default()
+        })
+        .into()
+}
+
+/// The look of a one-line text field in a panel.
+pub fn field_style(p: Palette) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+    move |_theme, status| text_input::Style {
+        background: color(p.bg_canvas).into(),
+        border: Border {
+            // A visible sign of keyboard focus.
+            color: if matches!(status, text_input::Status::Focused { .. }) {
+                color(p.border_focus)
+            } else {
+                color(p.border_hairline)
+            },
+            width: 1.5,
+            radius: 3.0.into(),
+        },
+        icon: color(p.text_muted),
+        placeholder: color(p.text_muted),
+        value: color(p.text_strong),
+        selection: color(devscribe_core::theme::Rgba { a: 0.35, ..p.accent_solid }),
+    }
+}
+
+/// A one-line text field in a panel.
+pub fn field<'a, Message: Clone + 'a>(
+    placeholder: &str,
+    value: &str,
+    on_input: impl Fn(String) -> Message + 'a,
+    p: Palette,
+) -> text_input::TextInput<'a, Message> {
+    text_input(placeholder, value)
+        .font(fonts::mono(iced::font::Weight::Medium))
+        .size(crate::text_scale::px(13.0))
+        .padding([6.0, 10.0])
+        .on_input(on_input)
+        .style(field_style(p))
+}
+
+/// A small outlined button with a text label; greyed out without `on_press`.
+pub fn small_button<'a, Message: Clone + 'a>(
+    label: impl text::IntoFragment<'a>,
+    on_press: Option<Message>,
+    p: Palette,
+) -> Element<'a, Message> {
+    chip(label, on_press, false, p)
+}
+
+/// A `small_button` that can be shown as switched on.
+pub fn chip<'a, Message: Clone + 'a>(
+    label: impl text::IntoFragment<'a>,
+    on_press: Option<Message>,
+    active: bool,
+    p: Palette,
+) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
+    button(text(label).font(fonts::mono(iced::font::Weight::Medium)).size(crate::text_scale::px(12.0)))
+        .padding([5.0, 10.0])
+        .on_press_maybe(on_press)
+        .style(move |_theme, status| button::Style {
+            background: if active {
+                Some(color(p.accent_quiet).into())
+            } else if enabled && status == button::Status::Hovered {
+                Some(color(p.surface_hover).into())
+            } else {
+                None
+            },
+            text_color: if active {
+                color(p.text_accent)
+            } else if enabled {
+                color(p.text_body)
+            } else {
+                color(p.text_faint)
+            },
+            border: Border {
+                color: color(if active { p.border_accent } else { p.border_hairline }),
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            ..button::Style::default()
+        })
+        .into()
+}
+
+/// A button that's just its text, for use inside rows and headers.
+pub fn text_button<'a, Message: Clone + 'a>(
+    label: impl text::IntoFragment<'a>,
+    on_press: Message,
+    p: Palette,
+) -> Element<'a, Message> {
+    button(text(label).font(fonts::mono(iced::font::Weight::Medium)).size(crate::text_scale::px(12.0)))
+        .padding([1.0, 6.0])
+        .on_press(on_press)
+        .style(move |_theme, status| button::Style {
+            text_color: color(if status == button::Status::Hovered { p.text_strong } else { p.text_muted }),
+            ..button::Style::default()
         })
         .into()
 }

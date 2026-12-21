@@ -1,6 +1,7 @@
 //! The command palette and quick-open: actions, entries, filtering, and running an action.
 
 use super::*;
+use crate::keymap::ShortcutAction;
 
 /// A runnable entry in the command palette: file to open, theme to switch
 /// to, action to run.
@@ -45,9 +46,10 @@ pub enum PaletteAction {
     OpenInNotes(PathBuf),
     /// Markdown Notes: switch the Edit/Split/Preview layout.
     SetMdLayout(MdLayout),
-    /// Markdown Notes: a toolbar/sidebar action, run as its own message
-    /// (folder sidebar, scroll sync, formatting).
-    Notes(Box<Message>),
+    /// Anything that is just a message of its own.
+    Send(Box<Message>),
+    /// Anything that can have a shortcut, which the palette then shows.
+    Shortcut(ShortcutAction),
     /// The palette's `:N` syntax — see `filtered_palette_entries`. `N` is
     /// 1-based, matching the gutter's own line numbers.
     GoToLine(usize),
@@ -94,20 +96,26 @@ pub struct PaletteEntry {
     pub action: PaletteAction,
 }
 
-/// The keybinding shown next to a palette entry, if the action has one
-/// wired in `global_keys` — mirrors `settings_panel.rs`'s `shortcuts_content`
-/// reference table. `None` for actions only reachable through the palette
-/// itself (theme/accent pickers, file opens, ...).
-pub fn palette_shortcut(action: &PaletteAction) -> Option<&'static str> {
-    match action {
-        PaletteAction::CloseActiveTab => Some("\u{2318}W"),
-        PaletteAction::ChatToggle => Some("\u{2318}I"),
-        PaletteAction::ViewWorkingTreeDiff => Some("\u{21e7}\u{2318}D"),
-        PaletteAction::SaveFile => Some("\u{2318}S"),
-        PaletteAction::FocusSearchTab => Some("\u{21e7}\u{2318}F"),
-        PaletteAction::ToggleSplitView => Some("\u{2318}\\"),
-        _ => None,
-    }
+/// The shortcut shown next to a palette entry. `None` for actions only
+/// reachable through the palette itself (theme/accent pickers, file opens…)
+/// and for ones whose shortcut was taken away.
+pub fn palette_shortcut(state: &State, action: &PaletteAction) -> Option<String> {
+    use ShortcutAction as A;
+    let action = match action {
+        PaletteAction::Shortcut(action) => *action,
+        PaletteAction::CloseActiveTab => A::CloseTab,
+        PaletteAction::ChatToggle => A::ChatToggle,
+        PaletteAction::ViewWorkingTreeDiff => A::WorkingTreeDiff,
+        PaletteAction::SaveFile => A::Save,
+        PaletteAction::FocusSearchTab => A::FindInProject,
+        PaletteAction::ToggleSplitView => A::SplitEditor,
+        PaletteAction::OpenSettings => A::OpenSettings,
+        PaletteAction::FormatDocument => A::Format,
+        PaletteAction::ToggleBookmarkAtCursor => A::ToggleBookmark,
+        PaletteAction::Leader(crate::keymap::LeaderAction::CopyAbsolutePath) => A::CopyPath,
+        _ => return None,
+    };
+    state.keymap.chord(action).map(|chord| chord.label())
 }
 
 /// Returns a `Task` (rather than being `void` like most of `update`'s
@@ -176,7 +184,12 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
         PaletteAction::NewUntitledFile => begin_untitled_buffer(state),
         PaletteAction::OpenInNotes(path) => spawn_notes_window(state, Some(path)),
         PaletteAction::SetMdLayout(layout) => set_md_layout(state, layout),
-        PaletteAction::Notes(message) => return update_impl(state, *message),
+        PaletteAction::Send(message) => return update_impl(state, *message),
+        PaletteAction::Shortcut(action) => {
+            if let Some(message) = shortcut_message(action) {
+                return update_impl(state, message);
+            }
+        }
         PaletteAction::GoToLine(line) => return goto_line(state, line),
         PaletteAction::ToggleBookmarkAtCursor => {
             if let Some(path) = active_file_path(state)
@@ -227,6 +240,51 @@ pub fn quick_open_query_id() -> iced::widget::Id {
 /// `palette_query_id`/`draft_input_id`.
 pub fn rename_prompt_id() -> iced::widget::Id {
     iced::widget::Id::new("rename-symbol-prompt")
+}
+
+/// Search, Git and task entries, which need a project rather than a note.
+fn push_project_entries(state: &State, entries: &mut Vec<PaletteEntry>) {
+    use devscribe_core::conflict::Resolution;
+    let mut shortcut = |label: &str, action| {
+        entries.push(PaletteEntry { label: label.to_string(), action: PaletteAction::Shortcut(action) });
+    };
+    shortcut("Replace in Project", ShortcutAction::ReplaceInProject);
+    if state.repo.is_some() {
+        shortcut("Git: Write Commit Message", ShortcutAction::CommitBox);
+    }
+    shortcut("Tasks: Show / Hide Panel", ShortcutAction::TasksPanel);
+    if state.tasks.run.is_some() {
+        shortcut("Tasks: Run Last Task Again", ShortcutAction::RerunTask);
+    }
+    if let Some(editor) = active_editor(state) {
+        if state.repo.is_some() {
+            shortcut("Git: File History", ShortcutAction::FileHistory);
+        }
+        if editor.test_at_cursor().is_some() {
+            shortcut("Tasks: Run Test at Cursor", ShortcutAction::RunTest);
+        }
+        let markers = editor.line_markers();
+        if !markers.conflicts.is_empty() {
+            shortcut("Git: Next Merge Conflict", ShortcutAction::NextConflict);
+        }
+        let at_cursor = markers.conflicts.iter().find(|c| (c.start..=c.end).contains(&editor.cursor.line));
+        if let Some(conflict) = at_cursor {
+            for (label, resolution) in [
+                ("Git: Accept Our Side of This Conflict", Resolution::Ours),
+                ("Git: Accept Their Side of This Conflict", Resolution::Theirs),
+                ("Git: Accept Both Sides of This Conflict", Resolution::Both),
+            ] {
+                let message = Message::ResolveConflict { line: conflict.start, resolution, pane: Pane::Primary };
+                entries.push(PaletteEntry { label: label.to_string(), action: PaletteAction::Send(Box::new(message)) });
+            }
+        }
+    }
+    for task in state.tasks.detected.iter().cloned() {
+        entries.push(PaletteEntry {
+            label: format!("Run: {}", task.label),
+            action: PaletteAction::Send(Box::new(Message::Task(TaskMsg::Run(task)))),
+        });
+    }
 }
 
 pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
@@ -406,6 +464,10 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
         });
     }
 
+    if state.app_mode == AppMode::Code {
+        push_project_entries(state, &mut entries);
+    }
+
     entries.push(PaletteEntry {
         label: "Toggle Assist panel".to_string(),
         action: PaletteAction::ChatToggle,
@@ -468,7 +530,7 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
                 action: PaletteAction::SetMdLayout(layout),
             });
         }
-        let notes = |label: &str, message: Message| PaletteEntry { label: label.to_string(), action: PaletteAction::Notes(Box::new(message)) };
+        let notes = |label: &str, message: Message| PaletteEntry { label: label.to_string(), action: PaletteAction::Send(Box::new(message)) };
         entries.push(notes(
             if state.notes_sidebar_open { "Notes: Hide folder sidebar" } else { "Notes: Show folder sidebar" },
             Message::NotesToggleSidebar,

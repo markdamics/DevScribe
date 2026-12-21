@@ -167,7 +167,7 @@ impl EditorState {
     fn insert_newline_smart_body(&mut self, tab_size: u8) {
         self.delete_selection();
         let base_indent = self.current_line_indent();
-        let unit = " ".repeat(tab_size as usize);
+        let unit = self.indent_unit(tab_size);
         let opener = self.line_prefix_trimmed(self.cursor.line, self.cursor.col).chars().last();
         let opens_bracket = matches!(opener, Some('{') | Some('(') | Some('['));
         let opens_deeper =
@@ -411,7 +411,7 @@ impl EditorState {
     /// a quietly destructive shortcut for something that should only ever
     /// indent.
     pub fn indent(&mut self, tab_size: u8) {
-        let indent = " ".repeat(tab_size as usize);
+        let indent = self.indent_unit(tab_size);
         if self.selection().is_none() {
             self.insert_text(&indent);
             return;
@@ -421,7 +421,7 @@ impl EditorState {
         for line in start_line..=end_line {
             let at = self.document.char_index(line, 0);
             self.edit_insert(at, &indent);
-            self.shift_cols_after_edit(line, 0, tab_size as i32);
+            self.shift_cols_after_edit(line, 0, indent.chars().count() as i32);
             self.note_line_length(line);
         }
         self.resync_after_edit();
@@ -434,7 +434,7 @@ impl EditorState {
     /// nothing happened — same no-op-must-not-touch-undo shape as
     /// `backspace`/`delete_forward`.
     pub fn dedent(&mut self, tab_size: u8) -> bool {
-        let tab_size = tab_size as usize;
+        let tab_size = self.indent_width(tab_size) as usize;
         let (start_line, end_line) = self.selection_line_range();
         let removals: Vec<(usize, usize)> = (start_line..=end_line)
             .filter_map(|line| {
@@ -752,7 +752,10 @@ impl EditorState {
     /// anyone. Comparing revisions gets it exactly right in both directions:
     /// undoing back to precisely the saved revision really is clean.
     fn restore(&mut self, snapshot: UndoSnapshot) {
-        self.document = snapshot.document;
+        // Undo steps through the text, not through encoding choices.
+        let mut document = snapshot.document;
+        document.copy_encoding(&self.document);
+        self.document = document;
         self.buffer_replaced();
         self.cursor = snapshot.cursor;
         self.selection_anchor = snapshot.selection_anchor;

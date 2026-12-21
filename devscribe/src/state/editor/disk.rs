@@ -50,7 +50,7 @@ impl EditorState {
             return false;
         }
         // Unreadable now (say, replaced by a binary file) is a change too.
-        let Ok(on_disk) = Document::open(path) else {
+        let Ok(on_disk) = self.document.reread() else {
             return true;
         };
         if on_disk.text() != self.document.text() && self.disk.text.as_ref() != Some(on_disk.text()) {

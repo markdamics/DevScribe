@@ -114,11 +114,13 @@ fn sample_settings() -> Settings {
         chat_panel_width: 420.0,
         problems_panel_height: 260.0,
         references_panel_height: 310.0,
+        dock_height: 330.0,
         tab_size: 2,
         show_line_numbers: false,
         word_wrap: true,
         bracket_pair_colorization: false,
         inlay_hints_disabled_languages: ["python".to_string(), "rust".to_string()].into_iter().collect(),
+        shortcuts: [("save".to_string(), "Ctrl+Alt+S".to_string())].into_iter().collect(),
     }
 }
 

@@ -264,3 +264,107 @@ pub async fn push(root: PathBuf) -> Result<String, String> {
     }
     Ok("Pushed to upstream".to_string())
 }
+
+/// `git commit`. With `all`, everything in the working tree goes in, new
+/// files included; otherwise just what's staged.
+pub async fn commit(root: PathBuf, message: String, all: bool) -> Result<String, String> {
+    if message.trim().is_empty() {
+        return Err("Write a commit message first".to_string());
+    }
+    if all {
+        // `add -A` would mark conflicts as resolved, markers and all.
+        let unmerged = git(&root, &["diff", "--name-only", "--diff-filter=U"]).await?;
+        if !unmerged.stdout.is_empty() {
+            return Err("Resolve the merge conflicts and stage those files first".to_string());
+        }
+        let out = git(&root, &["add", "-A"]).await?;
+        if !out.status.success() {
+            return Err(stderr_of(&out));
+        }
+    }
+    let out = git_noninteractive(&root, &["commit", "-q", "-m", message.trim()]).await?;
+    if !out.status.success() {
+        // "nothing to commit" goes to stdout, a failing hook's reason to
+        // either.
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(if out.stderr.is_empty() && !stdout.is_empty() { stdout } else { stderr_of(&out) });
+    }
+    let id = git(&root, &["log", "-1", "--format=%h"]).await?;
+    let subject = message.trim().lines().next().unwrap_or_default();
+    Ok(format!("Committed {} {subject}", String::from_utf8_lossy(&id.stdout).trim()))
+}
+
+/// One commit that changed a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCommit {
+    pub id: String,
+    pub author: String,
+    /// Seconds since the Unix epoch.
+    pub time: i64,
+    pub summary: String,
+    /// What the file was called then, relative to the repository.
+    pub path: String,
+}
+
+/// How many commits `file_history` returns at most.
+pub const MAX_HISTORY: usize = 300;
+
+/// The commits that changed `path`, newest first, followed across renames.
+pub async fn file_history(root: PathBuf, path: PathBuf) -> Result<Vec<FileCommit>, String> {
+    let rel_s = rel(&root, &path).to_string_lossy().to_string();
+    let limit = format!("-n{MAX_HISTORY}");
+    let args = [
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--follow",
+        &limit,
+        "--name-only",
+        "--format=%x1e%H%x1f%an%x1f%at%x1f%s",
+        "--",
+        &rel_s,
+    ];
+    let out = git(&root, &args).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    Ok(parse_history(&String::from_utf8_lossy(&out.stdout), &rel_s))
+}
+
+pub fn parse_history(stdout: &str, path: &str) -> Vec<FileCommit> {
+    let mut current = path.to_string();
+    stdout
+        .split('\u{1e}')
+        .filter_map(|record| {
+            let (header, names) = record.split_once('\n').unwrap_or((record, ""));
+            let mut fields = header.split('\u{1f}');
+            let (id, author) = (fields.next()?, fields.next()?);
+            let time = fields.next()?.parse().ok()?;
+            let summary = fields.next()?.to_string();
+            // Merges list no names; the file is still called what it was.
+            if let Some(name) = names.lines().map(str::trim_end).find(|l| !l.is_empty()) {
+                current = name.to_string();
+            }
+            Some(FileCommit { id: id.to_string(), author: author.to_string(), time, summary, path: current.clone() })
+        })
+        .collect()
+}
+
+/// What `commit` changed in its file, as a patch.
+pub async fn commit_patch(root: PathBuf, commit: FileCommit) -> Result<String, String> {
+    let args = ["log", "-1", "--follow", "-p", "-m", "--first-parent", "--no-color", "--no-ext-diff", "--format=", &commit.id, "--", &commit.path];
+    let out = git(&root, &args).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The file's whole text as of `commit`.
+pub async fn file_at(root: PathBuf, commit: FileCommit) -> Result<String, String> {
+    let out = git(&root, &["show", &format!("{}:{}", commit.id, commit.path)]).await?;
+    if !out.status.success() {
+        return Err(stderr_of(&out));
+    }
+    crate::encoding::decode_detected(out.stdout).map(|(text, _)| text).map_err(|err| err.to_string())
+}

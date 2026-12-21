@@ -108,3 +108,66 @@ fn line_text_capped_never_includes_the_terminator() {
     assert_eq!(doc.line_text_capped(0, 99), "abc");
     assert_eq!(doc.line_text_capped(1, 99), "def");
 }
+
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn new(tag: &str, bytes: &[u8]) -> Self {
+        let path = std::env::temp_dir().join(format!("devscribe-document-{tag}-{}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn legacy_files_keep_their_encoding_when_saved() {
+    let file = TempFile::new("legacy", b"Stra\xDFe, K\xF6ln und gr\xFCne B\xE4ume\r\n");
+    let mut doc = Document::open(&file.0).unwrap();
+    assert_eq!(doc.line_text(0), "Straße, Köln und grüne Bäume");
+    doc.insert(0, "Ü");
+    doc.save().unwrap();
+    assert_eq!(std::fs::read(&file.0).unwrap(), b"\xDCStra\xDFe, K\xF6ln und gr\xFCne B\xE4ume\r\n");
+    assert_eq!(doc.reread().unwrap().text(), doc.text());
+
+    // A character it can't hold fails the save and leaves the file alone.
+    doc.insert(0, "→");
+    assert!(doc.save().unwrap_err().to_string().contains('→'));
+    assert!(doc.is_dirty());
+    assert_eq!(std::fs::read(&file.0).unwrap()[0], 0xDC);
+    doc.set_encoding(Encoding::Utf8);
+    doc.save().unwrap();
+    assert!(std::fs::read_to_string(&file.0).unwrap().starts_with("→Ü"));
+}
+
+#[test]
+fn rereading_keeps_a_picked_encoding_but_notices_a_conversion() {
+    let file = TempFile::new("reread", "é\n".as_bytes());
+    let latin = Encoding::Legacy(encoding_rs::WINDOWS_1252);
+    let picked = Document::open_as(&file.0, latin).unwrap();
+    assert_eq!(picked.line_text(0), "Ã©");
+    assert_eq!(picked.reread().unwrap().text(), picked.text());
+
+    std::fs::write(&file.0, b"caf\xE9 na\xEFve\n").unwrap();
+    let guessed = Document::open(&file.0).unwrap();
+    assert!(matches!(guessed.encoding(), Encoding::Legacy(_)));
+    std::fs::write(&file.0, "café\n").unwrap();
+    assert_eq!(guessed.reread().unwrap().line_text(0), "café");
+}
+
+#[test]
+fn a_projects_charset_only_decides_what_the_bytes_do_not() {
+    let latin = Encoding::Legacy(encoding_rs::WINDOWS_1252);
+    let file = TempFile::new("charset", b"plain");
+    assert_eq!(Document::open_with_default(&file.0, Some(latin)).unwrap().encoding(), latin);
+    assert_eq!(Document::open_with_default(&file.0, Some(Encoding::Utf16Le)).unwrap().encoding(), Encoding::Utf8);
+    std::fs::write(&file.0, "ü").unwrap();
+    assert_eq!(Document::open_with_default(&file.0, Some(latin)).unwrap().encoding(), Encoding::Utf8);
+    std::fs::write(&file.0, b"\xFC").unwrap();
+    assert_eq!(Document::open_with_default(&file.0, Some(latin)).unwrap().line_text(0), "ü");
+}

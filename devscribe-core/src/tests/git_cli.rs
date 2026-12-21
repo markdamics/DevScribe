@@ -123,3 +123,82 @@ fn parse_branch_list_skips_blank_and_detached_lines() {
     let out = "main\n  feature/x\n(HEAD detached at 1234abc)\n\n";
     assert_eq!(crate::git_cli::parse_branch_list(out), vec!["main".to_string(), "feature/x".to_string()]);
 }
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn commit_takes_the_staged_files_or_everything() {
+    let Some(repo) = Repo::new("commit") else { return };
+    let dir = repo.dir.clone();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    run_git(&dir, &["add", "a.txt"]);
+    let done = futures::executor::block_on(commit(dir.clone(), "Add a\n\n# body\n".into(), false)).unwrap();
+    assert!(done.starts_with("Committed ") && done.ends_with(" Add a"), "{done}");
+    assert_eq!(run_git(&dir, &["log", "-1", "--format=%B"]).trim(), "Add a\n\n# body");
+    assert_eq!(run_git(&dir, &["status", "--porcelain"]).trim(), "?? b.txt");
+    futures::executor::block_on(commit(dir.clone(), "Add b".into(), true)).unwrap();
+    assert_eq!(run_git(&dir, &["status", "--porcelain"]), "");
+    assert!(futures::executor::block_on(commit(dir.clone(), "Nothing".into(), true)).is_err());
+    assert!(futures::executor::block_on(commit(dir, "  ".into(), true)).is_err());
+}
+
+#[test]
+fn committing_everything_refuses_unresolved_conflicts() {
+    let Some(repo) = Repo::new("conflict") else { return };
+    let dir = repo.dir.clone();
+    let start = run_git(&dir, &["branch", "--show-current"]).trim().to_string();
+    let file = dir.join("c.txt");
+    std::fs::write(&file, "base\n").unwrap();
+    futures::executor::block_on(commit(dir.clone(), "base".into(), true)).unwrap();
+    run_git(&dir, &["switch", "-q", "-c", "other"]);
+    std::fs::write(&file, "theirs\n").unwrap();
+    futures::executor::block_on(commit(dir.clone(), "theirs".into(), true)).unwrap();
+    run_git(&dir, &["switch", "-q", &start]);
+    std::fs::write(&file, "ours\n").unwrap();
+    futures::executor::block_on(commit(dir.clone(), "ours".into(), true)).unwrap();
+    run_git(&dir, &["merge", "other"]);
+    let error = futures::executor::block_on(commit(dir.clone(), "merge".into(), true)).unwrap_err();
+    assert!(error.contains("conflicts"), "{error}");
+    let changed = crate::git::Repo::open(&dir).unwrap().changed_files();
+    assert_eq!(changed.iter().map(|c| c.kind).collect::<Vec<_>>(), [crate::git::ChangeKind::Conflicted]);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(crate::conflict::find_conflicts(text.lines()).len(), 1);
+}
+
+#[test]
+fn history_follows_renames_and_shows_old_versions() {
+    let Some(repo) = Repo::new("history") else { return };
+    let dir = repo.dir.clone();
+    std::fs::write(dir.join("old name.txt"), "red\ngreen\nblue\ngrey\n").unwrap();
+    futures::executor::block_on(commit(dir.clone(), "first".into(), true)).unwrap();
+    run_git(&dir, &["mv", "old name.txt", "new.txt"]);
+    futures::executor::block_on(commit(dir.clone(), "rename".into(), true)).unwrap();
+    std::fs::write(dir.join("new.txt"), "red\nGREEN\nblue\ngrey\n").unwrap();
+    futures::executor::block_on(commit(dir.clone(), "change".into(), true)).unwrap();
+    let history = futures::executor::block_on(file_history(dir.clone(), dir.join("new.txt"))).unwrap();
+    assert_eq!(
+        history.iter().map(|c| (c.summary.as_str(), c.path.as_str())).collect::<Vec<_>>(),
+        [("change", "new.txt"), ("rename", "new.txt"), ("first", "old name.txt")]
+    );
+    let patch = futures::executor::block_on(commit_patch(dir.clone(), history[0].clone())).unwrap();
+    assert!(patch.contains("-green\n+GREEN\n"), "{patch}");
+    let first = futures::executor::block_on(file_at(dir, history[2].clone())).unwrap();
+    assert_eq!(first, "red\ngreen\nblue\ngrey\n");
+}
+
+#[test]
+fn changed_files_know_what_is_staged() {
+    let Some(repo) = Repo::new("staged") else { return };
+    let dir = repo.dir.clone();
+    std::fs::write(dir.join("both.txt"), "1").unwrap();
+    std::fs::write(dir.join("new.txt"), "1").unwrap();
+    run_git(&dir, &["add", "both.txt"]);
+    std::fs::write(dir.join("both.txt"), "22").unwrap();
+    let changed = crate::git::Repo::open(&dir).unwrap().changed_files();
+    let flags: Vec<_> = changed.iter().map(|c| (c.path.file_name().unwrap().to_str().unwrap(), c.staged, c.unstaged)).collect();
+    assert_eq!(flags, [("both.txt", true, true), ("new.txt", false, true)]);
+}

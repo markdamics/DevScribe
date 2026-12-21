@@ -2,16 +2,17 @@ use devscribe_core::git::ChangeKind;
 use devscribe_core::theme::{Palette, Rgba};
 use iced::alignment::Vertical;
 use iced::font::Weight;
-use iced::widget::{button, column, container, mouse_area, row, scrollable, svg, text, text_input, Space};
-use iced::{Alignment, Border, Color, Element, Length, Padding};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, svg, text, text_editor, text_input, Space};
+use iced::{keyboard, Alignment, Border, Color, Element, Length, Padding};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::color::color;
 use crate::fonts;
+use crate::keymap::ShortcutAction;
 use crate::fs_tree::{FileIcon, Lang};
-use crate::state::{self, ChangesEntry, Draft, DraftKind, Message, RailTarget, State, TreeRow, TreeRowKind};
+use crate::state::{self, ChangesEntry, CommitMsg, CommitScope, Draft, DraftKind, Message, RailTarget, State, TreeRow, TreeRowKind};
 use crate::widgets;
 
 fn tint(c: Rgba, alpha: f32) -> Color {
@@ -26,6 +27,7 @@ fn kind_letter(kind: ChangeKind, p: Palette) -> (&'static str, Rgba) {
         ChangeKind::Added => ("A", p.status_success),
         ChangeKind::Untracked => ("U", p.status_info),
         ChangeKind::Deleted => ("D", p.status_danger),
+        ChangeKind::Conflicted => ("!", p.status_danger),
     }
 }
 
@@ -749,6 +751,66 @@ fn discard_confirm_row(path: &Path, row_h: f32, p: Palette) -> Element<'static, 
     .into()
 }
 
+/// The message box and commit button above the changed files.
+fn commit_box(state: &State, p: Palette) -> Element<'_, Message> {
+    let mut input = text_editor(&state.commit.message)
+        .id(state::commit_input_id())
+        .placeholder("Commit message\u{2026} (Ctrl+Enter to commit)")
+        .font(fonts::mono(Weight::Medium))
+        .size(crate::text_scale::px(13.0))
+        .padding(8.0)
+        .min_height(34.0)
+        .max_height(140.0)
+        .key_binding(|press| {
+            let enter = press.key == keyboard::Key::Named(keyboard::key::Named::Enter);
+            if enter && press.modifiers.command() {
+                Some(text_editor::Binding::Custom(Message::Commit(CommitMsg::Commit)))
+            } else {
+                text_editor::Binding::from_key_press(press)
+            }
+        })
+        .style(move |_theme, status| text_editor::Style {
+            background: color(p.surface_inset).into(),
+            border: Border {
+                color: if matches!(status, text_editor::Status::Focused { .. }) {
+                    color(p.border_focus)
+                } else {
+                    color(p.border_hairline)
+                },
+                width: 1.0,
+                radius: 3.0.into(),
+            },
+            placeholder: color(p.text_muted),
+            value: color(p.text_strong),
+            selection: tint(p.accent_solid, 0.35),
+        });
+    let busy = state.git_busy.is_some();
+    if !busy {
+        input = input.on_action(|action| Message::Commit(CommitMsg::Edit(action)));
+    }
+
+    let (label, possible) = match state::commit_scope(state) {
+        CommitScope::Staged(n) => (format!("Commit {n} staged"), true),
+        CommitScope::All(n) => (format!("Commit all ({n})"), n > 0),
+        CommitScope::Conflicts(n) => (format!("{n} to resolve first"), false),
+    };
+    let ready = possible && !busy && !state.commit.message.text().trim().is_empty();
+    let button = widgets::small_button(label, ready.then_some(Message::Commit(CommitMsg::Commit)), p);
+
+    let mut content = column![input].spacing(6.0);
+    let unsaved = state::unsaved_changes(state);
+    if unsaved > 0 {
+        let files = if unsaved == 1 { "1 file has" } else { "Some files have" };
+        content = content.push(
+            text(format!("{files} unsaved edits, which won't be in the commit"))
+                .font(fonts::sans(Weight::Medium))
+                .size(crate::text_scale::px(12.0))
+                .color(color(p.status_warning)),
+        );
+    }
+    container(content.push(button)).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 }).into()
+}
+
 fn changes_row(entry: &ChangesEntry, row_h: f32, pending_discard: bool, p: Palette) -> Element<'static, Message> {
     if pending_discard {
         return discard_confirm_row(&entry.path, row_h, p);
@@ -796,7 +858,7 @@ fn changes_row(entry: &ChangesEntry, row_h: f32, pending_discard: bool, p: Palet
     .width(Length::Fill)
     .height(Length::Fixed(row_h))
     .padding(0.0)
-    .on_press(if matches!(entry.kind, ChangeKind::Added | ChangeKind::Untracked) {
+    .on_press(if matches!(entry.kind, ChangeKind::Added | ChangeKind::Untracked | ChangeKind::Conflicted) {
         Message::SelectFile(path)
     } else {
         Message::OpenDiffFor(path)
@@ -830,7 +892,24 @@ fn changes_row(entry: &ChangesEntry, row_h: f32, pending_discard: bool, p: Palet
         }
     });
 
-    row![select, rollback].align_y(Alignment::Center).into()
+    let (mark, tip, mark_color) = match (entry.staged, entry.unstaged) {
+        (true, false) => ("\u{2713}", "Staged \u{2014} click to unstage", p.status_success),
+        (true, true) => ("\u{b1}", "Partly staged \u{2014} click to stage the rest", p.status_warning),
+        _ if entry.kind == ChangeKind::Conflicted => ("+", "Stage, once its conflicts are resolved", p.text_muted),
+        _ => ("+", "Stage", p.text_muted),
+    };
+    let stage = button(widgets::center_fill(text(mark).font(fonts::mono(Weight::Bold)).size(crate::text_scale::px(14.0))))
+        .padding(0.0)
+        .width(Length::Fixed(24.0))
+        .height(Length::Fixed(row_h))
+        .on_press(Message::Commit(CommitMsg::ToggleStage(entry.path.clone())))
+        .style(move |_theme, status| button::Style {
+            background: (status == button::Status::Hovered).then(|| color(p.surface_hover).into()),
+            text_color: color(mark_color),
+            ..button::Style::default()
+        });
+
+    row![select, widgets::tooltip(stage, tip, p), rollback].align_y(Alignment::Center).into()
 }
 
 /// Shown in place of the (hidden-when-empty) CHANGES section for a git repo
@@ -1044,7 +1123,7 @@ const FILTER_ICON: &[u8] = include_bytes!("../../assets/icons/explorer/filter.sv
 /// (both derive it from the same cursor-over-bounds check), so its
 /// color-filter style swaps in lockstep with the button's own hover
 /// background below. `active` keeps it accent-colored (the filter toggle).
-fn header_icon_button(icon: &'static [u8], message: Message, tip: &'static str, active: bool, p: Palette) -> Element<'static, Message> {
+fn header_icon_button(icon: &'static [u8], message: Message, tip: impl Into<String>, active: bool, p: Palette) -> Element<'static, Message> {
     let b = button(widgets::center_fill(
         svg(svg::Handle::from_memory(icon))
             .width(Length::Fixed(16.0))
@@ -1071,7 +1150,7 @@ fn header_icon_button(icon: &'static [u8], message: Message, tip: &'static str, 
             ..button::Style::default()
         }
     });
-    widgets::tooltip(b, tip, p)
+    widgets::tooltip(b, tip.into(), p)
 }
 
 /// The tree's "EXPLORER" header row: Filter / New file (⌘N) / New folder
@@ -1094,8 +1173,8 @@ fn explorer_header(state: &State, p: Palette) -> Element<'static, Message> {
     row![
         label,
         header_icon_button(FILTER_ICON, Message::TreeFilterToggle, "Filter files (or just start typing)", state.tree_filter.is_some(), p),
-        header_icon_button(NEW_FILE_ICON, Message::BeginDraft(DraftKind::NewFile), "New file (Ctrl+N)", false, p),
-        header_icon_button(NEW_FOLDER_ICON, Message::BeginDraft(DraftKind::NewFolder), "New folder (Ctrl+Shift+N)", false, p),
+        header_icon_button(NEW_FILE_ICON, Message::BeginDraft(DraftKind::NewFile), state.keymap.hint("New file", ShortcutAction::NewFile), false, p),
+        header_icon_button(NEW_FOLDER_ICON, Message::BeginDraft(DraftKind::NewFolder), state.keymap.hint("New folder", ShortcutAction::NewFolder), false, p),
         header_icon_button(TERMINAL_ICON, Message::OpenTerminal, "Open terminal in project", false, p),
         header_icon_button(OPEN_FOLDER_ICON, Message::OpenProjectFolder, "Open in file manager", false, p),
         header_icon_button(COLLAPSE_ALL_ICON, Message::CollapseAllDirs, "Collapse all folders", false, p),
@@ -1143,7 +1222,7 @@ fn filter_row(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     )
 }
 
-pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
+pub fn view(state: &State, p: Palette) -> Element<'_, Message> {
     if state.sidebar_collapsed {
         return collapsed_rail(state, p);
     }
@@ -1157,6 +1236,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
         middle = middle.push(header);
         if state.changes_panel_open {
             middle = middle
+                .push(commit_box(state, p))
                 .push(container(changes_rows(state, p)).height(Length::FillPortion(1)))
                 .push(widgets::hline(color(p.border_hairline)));
         } else {

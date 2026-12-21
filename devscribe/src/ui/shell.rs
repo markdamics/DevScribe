@@ -10,7 +10,7 @@ use crate::fonts;
 use crate::state::{self, ChatMode, EditorState, Message, Pane, State, TabKey};
 use crate::ui::editor_canvas::{self, EditorCanvas};
 use crate::ui::{
-    breadcrumb_bar, chat_panel, command_palette, completions, context_menu, diff_view, find_bar, flash,
+    breadcrumb_bar, chat_panel, history_view, command_palette, completions, context_menu, diff_view, dock, find_bar, flash,
     hover_popup, json_view, markdown_view, open_project_prompt, overview_ruler, quick_open, references_panel,
     search_view, settings_panel, sidebar, status_bar, tab_bar, title_bar, toast, welcome, which_key,
 };
@@ -104,6 +104,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         && editor.diagnostics.iter().any(|d| d.start.line <= cursor_line && cursor_line <= d.end.line)
         && crate::state::lsp_ready_for(state, &editor.path))
     .then_some(cursor_line);
+    let markers = editor.line_markers();
     let content_revision = editor.revision();
     let pending_revert_line = editor.pending_revert_line;
     let problem_lens_enabled = state.problem_lens_enabled;
@@ -134,6 +135,8 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     let incline_hidden = first_visible == view.cursor.line;
     let show_incline = state.split_tab.is_some() && matches!(pane, Pane::Primary | Pane::Split) && !incline_hidden;
     let leader_active = state.leader.is_some();
+    let keymap = state.keymap.clone();
+    let keys_off = state.settings_open;
     let markdown_keys = state.app_mode == state::AppMode::Markdown && pane == Pane::Primary;
     let focus_request = state.focus_request;
     let diff_overlay = state.diff_overlay;
@@ -182,6 +185,8 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         let program = EditorCanvas {
             look,
             leader_active,
+            keymap: keymap.clone(),
+            keys_off,
             focus_request,
             diff_overlay,
             document: document.clone(),
@@ -217,6 +222,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
             semantic: semantic.clone(),
             fold_ranges: fold_ranges.clone(),
             folded: folded.clone(),
+            markers: markers.clone(),
             smooth_scrolling,
             smooth_caret,
             sticky_scopes: sticky_scopes.clone(),
@@ -398,9 +404,9 @@ fn incline_label(editor: &state::EditorState, focused: bool, p: Palette) -> Elem
 /// only when *no tab at all* is open — the defensive fallback below (an
 /// `active_tab` pointing at a file with no matching editor, which shouldn't
 /// normally happen) keeps the plain `widgets::placeholder` instead.
-fn no_buffer_state(p: Palette) -> Element<'static, Message> {
+fn no_buffer_state(state: &State, p: Palette) -> Element<'static, Message> {
     let open_palette = button(
-        text("Open palette \u{2318}K")
+        text(state.keymap.hint("Open palette", crate::keymap::ShortcutAction::CommandPalette))
             .font(fonts::sans(Weight::Medium))
             .size(crate::text_scale::px(15.0))
             .color(color(p.text_strong)),
@@ -451,7 +457,7 @@ fn no_buffer_state(p: Palette) -> Element<'static, Message> {
 
 fn primary_content(state: &State, p: Palette) -> Element<'_, Message> {
     let Some(key) = state.active_tab.as_ref() else {
-        return no_buffer_state(p);
+        return no_buffer_state(state, p);
     };
     match key {
         TabKey::File(path) => {
@@ -467,6 +473,7 @@ fn primary_content(state: &State, p: Palette) -> Element<'_, Message> {
             }
         }
         TabKey::Diff(path) => diff_view::view(state, path, p),
+        TabKey::History(path) => history_view::view(state, path, p),
         TabKey::Search => search_view::view(state, p),
         TabKey::Chat => chat_panel::tab_view(state, p),
     }
@@ -599,6 +606,9 @@ pub fn view(state: &State, window: iced::window::Id) -> Element<'_, Message> {
     }
     if state.references_open {
         main_column = main_column.push(references_panel::dock_panel(state, p));
+    }
+    if let Some(dock) = dock::view(state, p) {
+        main_column = main_column.push(dock);
     }
     let main_column = main_column
         .push(status_bar::view(state, p))

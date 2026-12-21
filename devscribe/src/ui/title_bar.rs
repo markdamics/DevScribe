@@ -83,7 +83,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
                 ..button::Style::default()
             }
         });
-    let palette_button = widgets::tooltip(palette_button, "Run anything \u{2318}K", p);
+    let palette_button = widgets::tooltip(palette_button, state.keymap.hint("Run anything", crate::keymap::ShortcutAction::CommandPalette), p);
 
     // "On" here means "there's a live session at all" — includes it being
     // open as a full tab, not just `chat_mode != Closed` alone, since

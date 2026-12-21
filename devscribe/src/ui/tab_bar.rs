@@ -374,6 +374,10 @@ fn diff_tab_label(path: &Path) -> Element<'static, Message> {
     .into()
 }
 
+fn history_tab_label(path: &Path) -> Element<'static, Message> {
+    text(super::history_view::tab_title(path)).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(15.0)).into()
+}
+
 /// A closed tab's label, fading out in place (`State::tab_closing_ghosts`)
 /// — plain text, no button/close/pin affordance of its own, since there's
 /// nothing left underneath it to act on.
@@ -469,6 +473,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
         let (label, dirty) = match tab {
             OpenTab::File(editor) => (file_tab_label(editor, hints.get(&editor.path), p), editor.document.is_dirty()),
             OpenTab::Diff(path) => (diff_tab_label(path), false),
+            OpenTab::History(panel) => (history_tab_label(&panel.path), false),
         };
         let pinned = state::is_tab_pinned(state, &key).then(|| Message::ToggleTabPinned(key.clone()));
         let spec = TabSpec {
@@ -641,7 +646,7 @@ impl Operation<Message> for MeasureTabs {
     }
 }
 
-fn overflow_row(label: &'static str, shortcut: &'static str, message: Message, p: Palette) -> Element<'static, Message> {
+fn overflow_row(label: &'static str, shortcut: String, message: Message, p: Palette) -> Element<'static, Message> {
     button(
         row![
             text(label)
@@ -689,15 +694,15 @@ pub fn overflow_menu(state: &State, p: Palette) -> Option<Element<'static, Messa
 
     let mut rows: Vec<Element<'static, Message>> =
         vec![
-            overflow_row("Close all other tabs", "\u{2325}\u{2318}W", Message::CloseOtherTabs, p),
-            overflow_row("Close saved tabs", "\u{2303}\u{2423} b d", Message::CloseSavedTabs, p),
+            overflow_row("Close all other tabs", state.keymap.label(crate::keymap::ShortcutAction::CloseOtherTabs), Message::CloseOtherTabs, p),
+            overflow_row("Close saved tabs", "Ctrl+Space b d".to_string(), Message::CloseSavedTabs, p),
         ];
     // Only a `File` tab is pinnable (see `State::pinned_tabs`) — omitted
     // entirely rather than shown disabled when the active tab is
     // `Diff`/`Search`/`Chat`/nothing.
     if let Some(key @ TabKey::File(_)) = state.active_tab.clone() {
         let label = if state::is_tab_pinned(state, &key) { "Unpin tab" } else { "Pin tab" };
-        rows.push(overflow_row(label, "", Message::ToggleTabPinned(key), p));
+        rows.push(overflow_row(label, String::new(), Message::ToggleTabPinned(key), p));
     }
     let menu = container(
         column(rows)
@@ -779,6 +784,7 @@ pub fn hover_preview(state: &State, p: Palette) -> Option<Element<'static, Messa
             .into()
         }
         TabKey::Diff(path) => diff_tab_label(path),
+        TabKey::History(path) => history_tab_label(path),
         TabKey::Chat => chat_tab_label(p),
         // Not a hoverable tab (`hoverable` is never applied to it) — never
         // actually reached, but exhaustive rather than assuming so.
@@ -821,6 +827,7 @@ fn switcher_row(state: &State, key: &TabKey, selected: bool, p: Palette) -> Elem
             state::find_editor(state, path).map(|e| file_tab_label(e, None, p)).unwrap_or_else(|| text("").into())
         }
         TabKey::Diff(path) => diff_tab_label(path),
+        TabKey::History(path) => history_tab_label(path),
         TabKey::Chat => chat_tab_label(p),
         TabKey::Search => text("Search").into(),
     };

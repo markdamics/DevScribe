@@ -30,7 +30,10 @@ use crate::ui::editor_canvas;
 
 mod chat;
 mod diagnostics;
+mod dock;
 mod editor;
+mod file_history;
+mod git_panel;
 mod leader;
 mod lsp_pool;
 mod notes;
@@ -39,18 +42,25 @@ mod message;
 mod palette;
 mod safety;
 mod persistence;
+mod project_search;
+mod shortcuts;
 mod subscriptions;
 mod tree;
 pub use chat::*;
 pub use diagnostics::*;
+pub use dock::*;
 pub use editor::*;
+pub use file_history::*;
+pub use git_panel::*;
 pub use leader::*;
 pub use lsp_pool::*;
 pub use notes::*;
 pub use sidebar::*;
 pub use message::*;
 pub use palette::*;
+pub use project_search::*;
 pub use safety::*;
+pub use shortcuts::*;
 use persistence::*;
 pub use subscriptions::*;
 pub use tree::*;
@@ -66,6 +76,9 @@ pub enum TabKey {
     /// which is where the actual `DiffStatus` lives.
     Diff(PathBuf),
     Search,
+    /// A file's Git history (`HistoryPanel`). Stands on its own: unlike a
+    /// diff, it needs no `File` tab behind it.
+    History(PathBuf),
     /// The AI Chat Assist panel, opened as a full tab instead of docked —
     /// like `Search`, never backed by an `OpenTab` entry; the actual
     /// conversation lives on `State::chat` regardless of presentation.
@@ -100,6 +113,7 @@ pub enum Pane {
 pub enum OpenTab {
     File(Box<EditorState>),
     Diff(PathBuf),
+    History(Box<HistoryPanel>),
 }
 
 impl OpenTab {
@@ -107,6 +121,7 @@ impl OpenTab {
         match self {
             OpenTab::File(editor) => TabKey::File(editor.path.clone()),
             OpenTab::Diff(path) => TabKey::Diff(path.clone()),
+            OpenTab::History(panel) => TabKey::History(panel.path.clone()),
         }
     }
 }
@@ -620,6 +635,8 @@ pub struct State {
     /// informational rather than a real picker. Not persisted, same as
     /// `background_tasks_open`.
     pub encoding_info_open: bool,
+    /// The encoding menu shows "Save with" rather than "Reopen with".
+    pub encoding_menu_saving: bool,
     /// `true` while the Locations dock panel is open — populated by either
     /// "Go to Definition" (when the server names more than one candidate)
     /// or "Find All References", both landing in the same panel; see
@@ -639,6 +656,13 @@ pub struct State {
     /// `true` while the References panel's resize handle is being dragged —
     /// mirrors `problems_panel_resizing`.
     pub references_panel_resizing: bool,
+    /// Which tab the bottom dock shows, if it's open.
+    pub dock: Option<DockTab>,
+    pub dock_height: f32,
+    pub dock_resizing: bool,
+    pub keymap: std::sync::Arc<crate::keymap::Keymap>,
+    pub shortcut_editor: ShortcutEditor,
+    pub tasks: TaskPanel,
     /// When the most recent edit landed, or `None` when nothing is pending.
     /// Drives the `EditSettleTick` subscription, which only exists while
     /// this is `Some` — an unconditional tick would rebuild the entire view
@@ -674,6 +698,7 @@ pub struct State {
     pub search_last_query: String,
     pub search_results: Vec<SearchResult>,
     pub search_elapsed: Duration,
+    pub search: SearchPanel,
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_selected: usize,
@@ -869,6 +894,7 @@ pub struct State {
     pub branch_menu: Option<Vec<String>>,
     /// A branch switch / pull / push in flight, with its progress label.
     pub git_busy: Option<&'static str>,
+    pub commit: CommitBox,
     /// Non-`None` while the editor canvas's right-click code-actions menu
     /// (Rename Symbol, Go to Definition, Find All References, Search
     /// Symbol in Project) is open — distinct from `ctx_menu`, the sidebar
@@ -1142,11 +1168,18 @@ impl Default for State {
             eol_picker_open: false,
             language_picker_open: false,
             encoding_info_open: false,
+            encoding_menu_saving: false,
             references_open: false,
             references_label: String::new(),
             references_results: Vec::new(),
             references_panel_height: settings.references_panel_height,
             references_panel_resizing: false,
+            dock: None,
+            dock_height: settings.dock_height,
+            keymap: std::sync::Arc::new(crate::keymap::Keymap::from_settings(&settings.shortcuts)),
+            shortcut_editor: ShortcutEditor::default(),
+            dock_resizing: false,
+            tasks: TaskPanel::default(),
             edit_settled_at: None,
             pending_edits: Vec::new(),
             search_query: String::new(),
@@ -1156,6 +1189,7 @@ impl Default for State {
             search_last_query: String::new(),
             search_results: Vec::new(),
             search_elapsed: Duration::ZERO,
+            search: SearchPanel::default(),
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -1224,6 +1258,7 @@ impl Default for State {
             tree_viewport_h: None,
             branch_menu: None,
             git_busy: None,
+            commit: CommitBox::default(),
             editor_ctx_menu: None,
             rename_prompt: None,
             code_actions: None,
@@ -1377,7 +1412,7 @@ fn run_tab_menu_action(state: &mut State, action: TabMenuAction) -> iced::Task<M
         TabKey::File(path) | TabKey::Diff(path) => {
             find_editor(state, path).filter(|e| e.document.path().is_some()).map(|_| path.clone())
         }
-        TabKey::Search | TabKey::Chat => None,
+        TabKey::History(_) | TabKey::Search | TabKey::Chat => None,
     };
     match action {
         TabMenuAction::Close => {
@@ -2045,7 +2080,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 // the status bar — see `Message::ProblemsPanelResizeDragged`'s
                 // own doc comment.
                 let references_extra = if state.references_open { state.references_panel_height } else { 0.0 };
-                let bottom = state.window_height - state.density.status_bar_h() - references_extra;
+                let below = references_extra + dock_space(state);
+                let bottom = state.window_height - state.density.status_bar_h() - below;
                 state.problems_panel_height = (bottom - y).clamp(DOCK_PANEL_MIN_HEIGHT, DOCK_PANEL_MAX_HEIGHT);
             }
         }
@@ -2088,7 +2124,9 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             let opening = !state.encoding_info_open;
             close_status_bar_popovers(state);
             state.encoding_info_open = opening;
+            state.encoding_menu_saving = false;
         }
+        Message::Encoding(message) => update_encoding(state, message),
         Message::OpenDiagnosticAt(path, pos) => {
             open_or_focus_file(state, path.clone());
             if let Some(editor) = find_editor_mut(state, &path) {
@@ -2898,17 +2936,19 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::FilesChanged(events) => {
             refresh_tree(state);
             refresh_changed_files(state);
+            let is_rules = |path: &Path| path.file_name().is_some_and(|name| name == ".editorconfig");
+            if events.iter().any(|e| match e {
+                WatchEvent::Changed(p) | WatchEvent::Created(p) | WatchEvent::Removed(p) => is_rules(p),
+            }) {
+                refresh_editor_configs(state);
+            }
             for event in &events {
                 if let WatchEvent::Changed(path) | WatchEvent::Created(path) = event {
                     reload_editor_from_disk(state, path);
                 }
             }
-            // Invalidates `start_search`'s "same query as last time" cache
-            // hit — a changed/created/deleted file can change what a repeat
-            // of the current query would find, so the next search for it
-            // must actually re-scan rather than trusting the old results.
             if !events.is_empty() {
-                state.search_last_query.clear();
+                invalidate_search(state);
             }
         }
         Message::JsonToggle(key) => {
@@ -2935,6 +2975,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         // is wasted, cancelled-a-moment-later work.
         Message::SearchQueryChanged(query) => {
             state.search_query = query;
+            state.search.refreshing = false;
+            state.search.error = None;
             if state.search_query.is_empty() {
                 // Nothing to debounce — clear immediately rather than
                 // waiting a tick to notice there's nothing to search.
@@ -2961,32 +3003,19 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 return start_search(state);
             }
         }
-        Message::SearchCompleted(outcome) => {
-            // A search superseded by further typing before it finished
-            // still runs to completion in the background (see
-            // `start_search`'s doc on what "cancel" can guarantee here) —
-            // this is what actually discards its result. `search_in_progress`/
-            // `search_task_handle` are deliberately untouched when stale:
-            // they belong to whatever search is *actually* still running.
-            if outcome.query == state.search_query {
-                state.search_results = outcome.results;
-                state.search_last_query = outcome.query;
-                state.search_elapsed = outcome.elapsed;
-                state.search_in_progress = false;
-                state.search_task_handle = None;
-            }
-        }
+        Message::SearchCompleted(outcome) => search_completed(state, outcome),
+        Message::Search(message) => return update_search(state, message),
         Message::SearchResultSelected { path, line, col } => {
-            open_or_focus_file(state, path.clone());
-            if let Some(editor) = find_editor_mut(state, &path) {
-                editor.cursor = CursorPos { line, col };
-            }
+            return jump_to_location(state, path, CursorPos { line, col });
         }
         Message::TogglePalette => {
             state.palette_open = !state.palette_open;
             if state.palette_open {
                 state.palette_query.clear();
                 state.palette_selected = 0;
+                if state.app_mode == AppMode::Code && !state.welcome_open {
+                    state.tasks.detected = devscribe_core::tasks::detect(&state.root);
+                }
                 state.settings_open = false;
                 state.quick_open_open = false;
                 return iced::widget::operation::focus(palette_query_id());
@@ -3256,6 +3285,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     persist_session(state);
                     crate::md_instance::cleanup();
                 }
+                stop_tasks(state);
                 shut_down_recovery(state);
                 return iced::exit();
             }
@@ -3700,6 +3730,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             let root = state.root.clone();
             return git_task(state, "pushing\u{2026}", devscribe_core::git_cli::push(root));
         }
+        Message::Commit(message) => return update_commit(state, message),
         Message::GitOpDone(result) => {
             state.git_busy = None;
             match result {
@@ -4081,13 +4112,20 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 }
             }
         }
+        Message::Dock(message) => return update_dock(state, message),
+        Message::Shortcut(message) => update_shortcuts(state, message),
+        Message::Task(message) => return update_tasks(state, message),
+        Message::History(message) => return update_history(state, message),
+        Message::ResolveConflict { line, resolution, pane } => resolve_conflict_at(state, pane, line, resolution),
+        Message::NextConflict => return next_conflict(state),
+        Message::RunTest { line, pane } => return run_test(state, pane, line),
         Message::ToggleReferencesPanel => {
             state.references_open = !state.references_open;
         }
         Message::ReferencesPanelResizeStarted => state.references_panel_resizing = true,
         Message::ReferencesPanelResizeDragged(y) => {
             if state.references_panel_resizing {
-                let bottom = state.window_height - state.density.status_bar_h();
+                let bottom = state.window_height - state.density.status_bar_h() - dock_space(state);
                 state.references_panel_height = (bottom - y).clamp(DOCK_PANEL_MIN_HEIGHT, DOCK_PANEL_MAX_HEIGHT);
             }
         }
@@ -4095,16 +4133,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.references_panel_resizing = false;
             persist_settings(state);
         }
-        Message::JumpToLocation(path, pos) => {
-            // Left open, same as the Problems panel's `OpenDiagnosticAt` —
-            // browsing several results one after another is the common case
-            // for both, not a single pick-and-dismiss.
-            open_or_focus_file(state, path.clone());
-            if let Some(editor) = find_editor_mut(state, &path) {
-                editor.click(pos.line, pos.col, false);
-            }
-            return scroll_cursor_into_view(state, leader_pane(state));
-        }
+        Message::JumpToLocation(path, pos) => return jump_to_location(state, path, pos),
         Message::OpenEditorContext { line, col, x, y } => {
             // Only the primary pane has this menu.
             state.active_pane = Pane::Primary;

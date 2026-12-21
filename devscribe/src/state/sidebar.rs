@@ -1,43 +1,10 @@
 //! Project/file-tree state: the sidebar's drafts (new file/folder), rename/delete,
-//! project loading and the welcome screen's recent-project rows, project-wide search,
+//! project loading and the welcome screen's recent-project rows,
 //! and the git changes panel. Split out of the former monolithic `state.rs` — see
 //! `super` for `State`/`Message`/`update()`, which this module's functions are called
 //! from but never define themselves.
 
 use super::*;
-
-/// One project-wide search hit, with the file it was found in.
-///
-/// Deliberately carries no per-token syntax-color data (`hit.preview`
-/// renders in one flat color, just the matched span itself tinted) —
-/// search used to run the full syntax highlighter once per matching file,
-/// which was real, uncapped CPU cost that scaled with how many files a
-/// broad query touched. Removed rather than capped: search's own results
-/// cap only ever bounded *how many hits got kept*, not how much
-/// highlighting work ran to produce them, so a query matching broadly
-/// across a large project could still highlight hundreds of whole files
-/// synchronously even with a small `MAX_SEARCH_RESULTS`.
-#[derive(Debug, Clone)]
-pub struct SearchResult {
-    pub path: PathBuf,
-    pub hit: SearchHit,
-    /// `state.search_query`'s length in chars *at the time this result was
-    /// computed* — snapshotted so a later, still-unsubmitted query edit
-    /// can't desync it from `hit.col`.
-    pub query_len_chars: usize,
-}
-
-/// A finished background search's payload — see `run_search` and
-/// `Message::SearchCompleted`. Carries `query` so the handler can tell a
-/// stale result (from a search that's since been superseded by further
-/// typing) apart from the one that's actually still relevant, instead of
-/// trusting arrival order.
-#[derive(Debug, Clone)]
-pub struct SearchOutcome {
-    pub query: String,
-    pub results: Vec<SearchResult>,
-    pub elapsed: Duration,
-}
 
 /// One row in the sidebar's "CHANGES" panel: a working-tree change plus the
 /// insertion/deletion counts the mockup shows per file. Recomputed by
@@ -48,6 +15,10 @@ pub struct ChangesEntry {
     pub kind: ChangeKind,
     pub insertions: usize,
     pub deletions: usize,
+    /// A commit of what's staged would include something from this file.
+    pub staged: bool,
+    /// Something in this file isn't staged.
+    pub unstaged: bool,
 }
 
 /// One row in the welcome screen's recent-projects list and the sidebar's
@@ -415,6 +386,7 @@ pub fn commit_draft(state: &mut State) {
 /// and find state. Re-notifies the LSP server (`didClose` old URI, `didOpen`
 /// new URI) since a server keys documents by URI, not by identity.
 pub fn rename_open_tab(state: &mut State, old_path: &Path, new_path: &Path) {
+    rename_history_tab(state, old_path, new_path);
     if find_editor(state, old_path).is_none() {
         return;
     }
@@ -425,6 +397,7 @@ pub fn rename_open_tab(state: &mut State, old_path: &Path, new_path: &Path) {
     if let Some(editor) = find_editor_mut(state, old_path) {
         editor.document.set_path(new_path.to_path_buf());
         editor.path = new_path.to_path_buf();
+        editor.refresh_config();
     }
     send_did_open_for(state, new_path);
     send_copilot_did_open_for(state, new_path);
@@ -445,6 +418,27 @@ pub fn rename_open_tab(state: &mut State, old_path: &Path, new_path: &Path) {
         _ => {}
     }
     persist_session(state);
+}
+
+/// A history tab follows its file to the new name. What it shows is the old
+/// name's history until it's read again: Git only links the two once the
+/// rename is committed.
+fn rename_history_tab(state: &mut State, old_path: &Path, new_path: &Path) {
+    let old_key = TabKey::History(old_path.to_path_buf());
+    let new_key = TabKey::History(new_path.to_path_buf());
+    for tab in &mut state.open_tabs {
+        if let OpenTab::History(panel) = tab
+            && panel.path == old_path
+        {
+            panel.path = new_path.to_path_buf();
+        }
+    }
+    if state.active_tab.as_ref() == Some(&old_key) {
+        state.active_tab = Some(new_key.clone());
+    }
+    if let Some(seq) = state.tab_last_activated.remove(&old_key) {
+        state.tab_last_activated.insert(new_key, seq);
+    }
 }
 
 /// Closes every open tab except `active_tab` — the tab-bar overflow menu's
@@ -513,7 +507,7 @@ fn finish_delete(state: &mut State, target: &Path, result: &Result<(), String>) 
         .iter()
         .map(|t| t.key())
         .filter(|key| match key {
-            TabKey::File(path) | TabKey::Diff(path) => path.starts_with(target),
+            TabKey::File(path) | TabKey::Diff(path) | TabKey::History(path) => path.starts_with(target),
             TabKey::Search | TabKey::Chat => false,
         })
         .collect();
@@ -600,7 +594,7 @@ pub fn compute_changed_files(repo: Option<&Repo>) -> Vec<ChangesEntry> {
         .into_iter()
         .map(|file| {
             let old = repo.head_text(&file.path).unwrap_or_default();
-            let new = std::fs::read_to_string(&file.path).unwrap_or_default();
+            let new = devscribe_core::encoding::read_text(&file.path).map(|(text, _)| text).unwrap_or_default();
             let lines = devscribe_core::diff::diff_lines(&old, &new);
             let insertions = lines
                 .iter()
@@ -615,6 +609,8 @@ pub fn compute_changed_files(repo: Option<&Repo>) -> Vec<ChangesEntry> {
                 kind: file.kind,
                 insertions,
                 deletions,
+                staged: file.staged,
+                unstaged: file.unstaged,
             }
         })
         .collect()
@@ -631,168 +627,6 @@ pub fn compute_changed_files(repo: Option<&Repo>) -> Vec<ChangesEntry> {
 pub fn refresh_changed_files(state: &mut State) {
     state.changed_files = compute_changed_files(state.repo.as_ref());
     state.ahead_behind = state.repo.as_ref().and_then(Repo::ahead_behind);
-}
-
-/// How long the search box has to sit still before `SearchDebounceTick`
-/// starts a search for it — VSCode-style search-as-you-type, not a search
-/// per keystroke. `SearchSubmit` (Enter) bypasses this entirely.
-pub const SEARCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(300);
-
-/// Naive project-wide search: reads every file the sidebar already walked
-/// and scans it. Capped so even one search can't run away — see
-/// `devscribe_core::search` for the "start naive, index later if slow"
-/// rationale. Briefly lowered to 50 while chasing what turned out to be an
-/// unrelated, now-fixed root cause (see `SearchHit::preview`'s doc and the
-/// roadmap's search bug-fix writeup, "ninth pass") — restored to 200 now
-/// that every result's render cost is genuinely bounded regardless of the
-/// underlying line's real length, so there's no reason left to show fewer.
-pub const MAX_SEARCH_RESULTS: usize = 200;
-
-/// Files larger than this are skipped entirely rather than read and
-/// scanned. This is naive search — unlike an indexed tool (ripgrep, an
-/// LSP), it has no way to bound the cost of one huge file (a lockfile, a
-/// bundle, a log) other than not reading it. `MAX_SEARCH_RESULTS`/
-/// `search_text`'s own `max_hits` cap the *match count*, but a
-/// many-megabyte file that matches nothing would still pay the full
-/// read+scan cost without this.
-pub const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Hard ceiling on how many files a single search examines (read + scanned
-/// — not just how many are *skipped* by the size check above), regardless
-/// of how many actually match. Without this, a query that's rare or absent
-/// across a very large project would still walk, stat, and read every file
-/// the sidebar tree has before `MAX_SEARCH_RESULTS` (which only counts
-/// *hits*) ever got a chance to end the search early. Now runs on a
-/// background thread (`start_search`), so this no longer bounds UI-thread
-/// latency directly — it still matters, since an unbounded scan is still
-/// real work an abandoned/cancelled search's thread keeps doing, and still
-/// real wall-clock time before a *relevant* search's own results land.
-pub const MAX_SEARCH_FILES_SCANNED: usize = 3_000;
-
-/// The actual file-reading/scanning work, decoupled from `State` so it can
-/// run on a background thread (see `start_search`) — takes owned inputs
-/// and returns an owned outcome instead of borrowing app state, since
-/// nothing here can hold a reference across a thread boundary.
-///
-/// Files are read and scanned on one thread per core. Each thread takes the
-/// next unclaimed file in order, so the files examined are always a prefix
-/// of `files`; once that prefix holds `MAX_SEARCH_RESULTS` hits, no new
-/// files are started. The hits are then put back in file order and cut to
-/// `MAX_SEARCH_RESULTS`, which gives exactly what a one-file-at-a-time scan
-/// would have.
-pub fn run_search(files: &[PathBuf], query: &str) -> SearchOutcome {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let query_len_chars = query.chars().count();
-    let started = Instant::now();
-    let files = &files[..files.len().min(MAX_SEARCH_FILES_SCANNED)];
-
-    let next = AtomicUsize::new(0);
-    let found = AtomicUsize::new(0);
-    // (file index, that file's hits)
-    let per_file: Mutex<Vec<(usize, Vec<SearchHit>)>> = Mutex::new(Vec::new());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(files.len().max(1));
-
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    if found.load(Ordering::Relaxed) >= MAX_SEARCH_RESULTS {
-                        return;
-                    }
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = files.get(index) else {
-                        return;
-                    };
-                    let is_small_enough =
-                        std::fs::metadata(path).map(|meta| meta.len() <= MAX_SEARCH_FILE_BYTES).unwrap_or(false);
-                    if !is_small_enough {
-                        continue;
-                    }
-                    let Ok(content) = std::fs::read_to_string(path) else {
-                        continue;
-                    };
-                    // Capped per file too: every hit clones its whole line,
-                    // so an uncapped scan of one large file with many matches
-                    // on long lines is an unbounded-memory risk, not just a
-                    // slow one (see `search_text`).
-                    let hits = search::search_text(&content, query, MAX_SEARCH_RESULTS);
-                    if !hits.is_empty() {
-                        found.fetch_add(hits.len(), Ordering::Relaxed);
-                        per_file.lock().unwrap_or_else(|e| e.into_inner()).push((index, hits));
-                    }
-                }
-            });
-        }
-    });
-
-    let mut per_file = per_file.into_inner().unwrap_or_else(|e| e.into_inner());
-    per_file.sort_by_key(|(index, _)| *index);
-    let results = per_file
-        .into_iter()
-        .flat_map(|(index, hits)| {
-            let path = &files[index];
-            hits.into_iter().map(move |hit| SearchResult { path: path.clone(), hit, query_len_chars })
-        })
-        .take(MAX_SEARCH_RESULTS)
-        .collect();
-
-    SearchOutcome { query: query.to_string(), results, elapsed: started.elapsed() }
-}
-
-/// Starts a background search for `state.search_query`, cancelling
-/// whatever search was already in flight first. Runs on its own OS thread
-/// (`iced_runtime::task::blocking`) rather than as ordinary `async` work,
-/// so a stalled `std::fs::read_to_string` (a network mount, a cloud-sync
-/// placeholder file that has to download on open) blocks only that thread
-/// — the UI stays responsive no matter how long, or whether, it returns.
-///
-/// "Cancelling" the previous search only ever means aborting its `Task` —
-/// the `Handle::abort()` in `state.search_task_handle` — which stops its
-/// eventual `SearchCompleted` from ever being delivered/applied. It does
-/// *not*, and structurally can't, kill the OS thread already running that
-/// search: `std` has no safe way to interrupt a thread mid-syscall. An
-/// abandoned search's thread keeps running until its current file read
-/// returns (or, in the stalled-mount case, potentially never), just
-/// harmlessly discarding its result into a channel nothing reads anymore
-/// instead of freezing anything.
-pub fn start_search(state: &mut State) -> iced::Task<Message> {
-    if let Some(handle) = state.search_task_handle.take() {
-        handle.abort();
-    }
-    if state.search_query.is_empty() {
-        state.search_in_progress = false;
-        return iced::Task::none();
-    }
-    // `search_results` already holds this exact query's answer (nothing's
-    // touched the project since — `Message::FilesChanged` clears
-    // `search_last_query` specifically to invalidate this) — walking and
-    // reading every matching file again would just re-derive the same
-    // result a moment later.
-    if state.search_query == state.search_last_query {
-        state.search_in_progress = false;
-        return iced::Task::none();
-    }
-
-    let query = state.search_query.clone();
-    let files: Vec<PathBuf> = fs_tree::flatten_files(&state.tree).into_iter().map(Path::to_path_buf).collect();
-    state.search_in_progress = true;
-
-    let (task, handle) = iced_runtime::task::blocking(move |mut sender| {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_search(&files, &query))) {
-            Ok(outcome) => {
-                let _ = sender.try_send(outcome);
-            }
-            Err(_) => {
-                crate::logging::error("start_search: run_search panicked — see the panic hook's log line above for details");
-            }
-        }
-    })
-    .map(Message::SearchCompleted)
-    .abortable();
-    state.search_task_handle = Some(handle);
-    task
 }
 
 /// The native async folder picker behind `OpenFolderDialog`/`NewProjectDialog`.
@@ -899,6 +733,10 @@ pub fn reset_project_scoped_state(state: &mut State) {
     state.tree_pending_delete = None;
     state.tree_scroll_offset = 0.0;
     state.branch_menu = None;
+    state.commit = CommitBox::default();
+    stop_tasks(state);
+    state.tasks = TaskPanel::default();
+    state.dock = None;
     state.changes_panel_open = false;
     state.pending_discard = None;
     state.search_query.clear();
@@ -910,6 +748,7 @@ pub fn reset_project_scoped_state(state: &mut State) {
     state.search_last_query.clear();
     state.search_results.clear();
     state.search_elapsed = Duration::ZERO;
+    state.search = SearchPanel { replace_open: state.search.replace_open, ..SearchPanel::default() };
     state.toasts.clear();
     state.flash = None;
     state.projects_open = false;

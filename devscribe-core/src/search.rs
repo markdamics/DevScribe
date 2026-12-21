@@ -30,12 +30,279 @@ pub struct SearchHit {
     /// is involved). This is what actually indexes into `preview` for
     /// highlighting; `col` no longer safely does.
     pub preview_col: usize,
+    /// The match's length in chars.
+    pub len: usize,
+    /// The match's byte offset in the whole text.
+    pub start: usize,
+    /// See [`Match::groups`].
+    pub groups: Vec<Option<String>>,
 }
 
 /// Chars of context kept on each side of the match within `preview` — small
 /// enough that even a worst-case line (all 4-byte UTF-8 chars either side)
 /// keeps `preview` at a few hundred bytes, not a few hundred thousand.
 const PREVIEW_CONTEXT_CHARS: usize = 60;
+
+/// How a query is matched. The default is what the in-file find uses: plain
+/// text, any case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SearchOptions {
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+enum Pattern {
+    Text { needle: Vec<u8>, match_case: bool, whole_word: bool },
+    Regex(regex::Regex),
+}
+
+/// A compiled query.
+pub struct Matcher(Pattern);
+
+/// One match: where it is, and what a replacement needs to know about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    /// 0-based line number.
+    pub line: usize,
+    /// Byte range within the whole text.
+    pub range: std::ops::Range<usize>,
+    /// The matched text, then a regex's capture groups.
+    pub groups: Vec<Option<String>>,
+}
+
+impl Matcher {
+    /// `Err` with a one-line reason if `query` is a broken regex.
+    pub fn new(query: &str, options: SearchOptions) -> Result<Self, String> {
+        if !options.regex {
+            let needle = if options.match_case { query.to_string() } else { query.to_ascii_lowercase() };
+            return Ok(Self(Pattern::Text {
+                needle: needle.into_bytes(),
+                match_case: options.match_case,
+                whole_word: options.whole_word,
+            }));
+        }
+        // Compiled on its own first, so that an error is about what was
+        // typed and an unbalanced `)` can't close the group added below.
+        let check = regex::Regex::new(query).map_err(|err| regex_error(&err))?;
+        let regex = if options.whole_word || !options.match_case {
+            let source = if options.whole_word { format!(r"\b(?:{query})\b") } else { query.to_string() };
+            regex::RegexBuilder::new(&source)
+                .case_insensitive(!options.match_case)
+                .build()
+                .map_err(|err| regex_error(&err))?
+        } else {
+            check
+        };
+        Ok(Self(Pattern::Regex(regex)))
+    }
+
+    /// The first non-empty match at or after byte `from` of `line`.
+    fn find_at(&self, line: &str, mut from: usize) -> Option<(std::ops::Range<usize>, Vec<Option<String>>)> {
+        match &self.0 {
+            Pattern::Text { needle, match_case, whole_word } => loop {
+                let haystack = line.as_bytes().get(from..)?;
+                let pos = if *match_case { memchr::memmem::find(haystack, needle) } else { find_ascii_ci(haystack, needle) }?;
+                let range = from + pos..from + pos + needle.len();
+                if !whole_word || is_whole_word(line, &range) {
+                    let matched = line[range.clone()].to_string();
+                    return Some((range, vec![Some(matched)]));
+                }
+                from = range.start + line[range.start..].chars().next().map_or(1, char::len_utf8);
+            },
+            Pattern::Regex(regex) => loop {
+                if from > line.len() {
+                    return None;
+                }
+                let captures = regex.captures_at(line, from)?;
+                let found = captures.get(0)?;
+                if found.is_empty() {
+                    from = found.end() + line[found.end()..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                let groups = captures.iter().map(|group| group.map(|g| g.as_str().to_string())).collect();
+                return Some((found.range(), groups));
+            },
+        }
+    }
+
+    /// What replaces a match with these `groups`. In a regex search the
+    /// template can use `$1`, `${1}`, `${name}` and `$$`; otherwise it's
+    /// inserted as it is.
+    pub fn expand(&self, template: &str, groups: &[Option<String>]) -> String {
+        let Pattern::Regex(regex) = &self.0 else {
+            return template.to_string();
+        };
+        let group = |name: &str| -> String {
+            let index = name.parse().ok().or_else(|| regex.capture_names().position(|n| n == Some(name)));
+            index.and_then(|i: usize| groups.get(i).cloned().flatten()).unwrap_or_default()
+        };
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(at) = rest.find('$') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            if let Some(after) = rest.strip_prefix('$') {
+                out.push('$');
+                rest = after;
+            } else if let Some((name, after)) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
+                out.push_str(&group(name));
+                rest = after;
+            } else {
+                // Digits only: `$1st` is group 1 followed by "st".
+                let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+                if end == 0 {
+                    out.push('$');
+                } else {
+                    out.push_str(&group(&rest[..end]));
+                    rest = &rest[end..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Every match in `text`, at most `max` of them. Matches never span
+    /// lines.
+    pub fn find_all(&self, text: &str, max: usize) -> Vec<Match> {
+        let mut out = Vec::new();
+        self.scan(text, max, |line, line_start, _, range, groups| {
+            out.push(Match { line, range: line_start + range.start..line_start + range.end, groups });
+        });
+        out
+    }
+
+    /// [`search_text`] for this query.
+    pub fn search(&self, text: &str, max: usize) -> Vec<SearchHit> {
+        let mut hits: Vec<SearchHit> = Vec::new();
+        // Running `(line, byte, char)` position, so a line with many matches
+        // isn't recounted from its start for each of them.
+        let mut walked = (0usize, 0usize, 0usize);
+        self.scan(text, max, |line_idx, line_start, line, range, groups| {
+            if walked.0 != line_idx {
+                walked = (line_idx, 0, 0);
+            }
+            walked.2 += line[walked.1..range.start].chars().count();
+            walked.1 = range.start;
+            let (preview, preview_col) = windowed_preview(line, range.start, range.len());
+            hits.push(SearchHit {
+                line: line_idx,
+                col: walked.2,
+                len: line[range.clone()].chars().count(),
+                preview,
+                preview_col,
+                start: line_start + range.start,
+                groups,
+            });
+        });
+        hits
+    }
+
+    /// Calls `found(line number, line's byte offset, line, range in line,
+    /// groups)` for each match, stopping after `max`.
+    fn scan(&self, text: &str, max: usize, mut found: impl FnMut(usize, usize, &str, std::ops::Range<usize>, Vec<Option<String>>)) {
+        if max == 0 || matches!(&self.0, Pattern::Text { needle, .. } if needle.is_empty()) {
+            return;
+        }
+        let mut count = 0;
+        let mut line_start = 0;
+        for (line_idx, raw) in text.split_inclusive('\n').enumerate() {
+            let line = raw.strip_suffix('\n').map_or(raw, |l| l.strip_suffix('\r').unwrap_or(l));
+            let mut from = 0;
+            while let Some((range, groups)) = self.find_at(line, from) {
+                from = range.end;
+                found(line_idx, line_start, line, range, groups);
+                count += 1;
+                if count >= max {
+                    return;
+                }
+            }
+            line_start += raw.len();
+        }
+    }
+}
+
+/// The last line of a regex error: the ones before it draw an arrow under
+/// the pattern, which only works in a terminal.
+fn regex_error(err: &regex::Error) -> String {
+    let text = err.to_string();
+    let last = text.lines().last().unwrap_or("invalid pattern").trim();
+    last.strip_prefix("error: ").unwrap_or(last).to_string()
+}
+
+fn is_whole_word(line: &str, range: &std::ops::Range<usize>) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let matched = &line[range.clone()];
+    // A query that starts or ends with punctuation has no word edge there.
+    let edge = |outer: Option<char>, inner: Option<char>| !(outer.is_some_and(word) && inner.is_some_and(word));
+    edge(line[..range.start].chars().next_back(), matched.chars().next())
+        && edge(line[range.end..].chars().next(), matched.chars().next_back())
+}
+
+/// "Files to include" / "files to exclude": comma-separated globs against
+/// project-relative paths. A pattern matches at any depth and covers
+/// everything under a folder it names, so `tests`, `*.rs` and `src/**/ui`
+/// all do what they look like; a leading `/` or `./` ties it to the root.
+#[derive(Default)]
+pub struct PathFilter {
+    include: Option<globset::GlobSet>,
+    exclude: Option<globset::GlobSet>,
+}
+
+impl PathFilter {
+    /// `Err` with a one-line reason for a malformed glob.
+    pub fn new(include: &str, exclude: &str) -> Result<Self, String> {
+        Ok(Self { include: glob_set(include)?, exclude: glob_set(exclude)? })
+    }
+
+    pub fn matches(&self, relative: &std::path::Path) -> bool {
+        self.include.as_ref().is_none_or(|set| set.is_match(relative))
+            && !self.exclude.as_ref().is_some_and(|set| set.is_match(relative))
+    }
+}
+
+fn glob_set(patterns: &str) -> Result<Option<globset::GlobSet>, String> {
+    let mut set = globset::GlobSetBuilder::new();
+    let mut any = false;
+    for pattern in split_globs(patterns) {
+        let anchored = pattern.strip_prefix("./").or_else(|| pattern.strip_prefix('/'));
+        let body = anchored.unwrap_or(pattern).trim_end_matches('/');
+        if body.is_empty() {
+            continue;
+        }
+        let prefix = if anchored.is_some() || body.starts_with("**/") { "" } else { "**/" };
+        for glob in [format!("{prefix}{body}"), format!("{prefix}{body}/**")] {
+            let glob = globset::GlobBuilder::new(&glob)
+                .literal_separator(true)
+                .build()
+                .map_err(|err| format!("{pattern}: {}", err.kind()))?;
+            set.add(glob);
+        }
+        any = true;
+    }
+    if !any {
+        return Ok(None);
+    }
+    set.build().map(Some).map_err(|err| err.to_string())
+}
+
+/// Splits on commas outside `{a,b}`.
+fn split_globs(patterns: &str) -> Vec<&str> {
+    let mut depth = 0usize;
+    patterns
+        .split(move |c: char| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            c == ',' && depth == 0
+        })
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
 
 /// Case-insensitive (ASCII-only, to keep byte/char offsets in lockstep)
 /// substring search across every line of `text`, stopping once `max_hits`
@@ -48,37 +315,7 @@ const PREVIEW_CONTEXT_CHARS: usize = 60;
 /// got a chance to apply — a real crash risk, not a hypothetical one,
 /// since this runs on every search.
 pub fn search_text(text: &str, query: &str, max_hits: usize) -> Vec<SearchHit> {
-    if query.is_empty() || max_hits == 0 {
-        return Vec::new();
-    }
-    let query_lower = query.to_ascii_lowercase();
-    let needle = query_lower.as_bytes();
-
-    let mut hits = Vec::new();
-    'lines: for (line_idx, line) in text.lines().enumerate() {
-        let haystack = line.as_bytes();
-        let mut start = 0;
-        // Running `(byte, char)` cursor into `line`. Converting a match's
-        // byte offset to a char column used to recount from the line's start
-        // per match, which is quadratic on a line carrying many matches.
-        let mut walked_bytes = 0usize;
-        let mut walked_chars = 0usize;
-        while start + needle.len() <= haystack.len() {
-            let Some(pos) = find_ascii_ci(&haystack[start..], needle) else {
-                break;
-            };
-            let byte_col = start + pos;
-            walked_chars += line[walked_bytes..byte_col].chars().count();
-            walked_bytes = byte_col;
-            let (preview, preview_col) = windowed_preview(line, byte_col, needle.len());
-            hits.push(SearchHit { line: line_idx, col: walked_chars, preview, preview_col });
-            if hits.len() >= max_hits {
-                break 'lines;
-            }
-            start = byte_col + needle.len();
-        }
-    }
-    hits
+    Matcher::new(query, SearchOptions::default()).map(|m| m.search(text, max_hits)).unwrap_or_default()
 }
 
 /// First offset in `haystack` where `needle` (already ASCII-lowercased)

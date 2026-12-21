@@ -1,3 +1,4 @@
+use devscribe_core::encoding::Encoding;
 use devscribe_core::lsp::DiagnosticSeverity;
 use devscribe_core::theme::Palette;
 use iced::alignment::Vertical;
@@ -7,7 +8,7 @@ use iced::{Alignment, Border, Element, Length, Padding};
 
 use crate::color::color;
 use crate::fonts;
-use crate::state::{self, EditorDiagnostic, LspProgressEntry, Message, OpenTab, State};
+use crate::state::{self, EditorDiagnostic, EncodingMsg, LspProgressEntry, Message, OpenTab, State};
 use crate::widgets;
 use std::path::{Path, PathBuf};
 
@@ -107,11 +108,7 @@ fn diff_indicator(editor: &state::EditorState, p: Palette) -> Option<Element<'st
 
 /// `Ln {line}, Col {col} · [+N -N ·] {EOL} · {encoding} · {Language}`, each
 /// clickable segment independently clickable — only shown once a file tab is
-/// active; there's nothing to report otherwise (roadmap item 9). Encoding
-/// only ever reads "UTF-8" (`Document` has no other encoding to track — see
-/// `encoding_popover`'s own doc comment), but stays clickable, matching the
-/// mockup's three-part indicator and making that limitation discoverable
-/// rather than silently baked in.
+/// active; there's nothing to report otherwise (roadmap item 9).
 fn cursor_info(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     let editor = state::active_editor(state)?;
     let lang_label = editor.language.map(syntax_label).unwrap_or("Plain Text");
@@ -126,7 +123,7 @@ fn cursor_info(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     segments.push(dot_sep(p));
     segments.push(status_segment(eol_label.to_string(), Message::ToggleEolPicker, p));
     segments.push(dot_sep(p));
-    segments.push(status_segment("UTF-8".to_string(), Message::ToggleEncodingInfo, p));
+    segments.push(status_segment(editor.document.encoding().label().to_string(), Message::ToggleEncodingInfo, p));
     segments.push(dot_sep(p));
     segments.push(status_segment(lang_label.to_string(), Message::ToggleLanguagePicker, p));
 
@@ -248,6 +245,21 @@ fn lsp_indicator(state: &State, p: Palette) -> Element<'static, Message> {
         .into()
 }
 
+/// The last task and how it went, or just "Tasks". Opens the task panel.
+fn tasks_button(state: &State, p: Palette) -> Element<'static, Message> {
+    let show = Message::Dock(state::DockMsg::Toggle(state::DockTab::Tasks));
+    let Some(run) = &state.tasks.run else {
+        return status_segment("Tasks".to_string(), show, p);
+    };
+    let mut name: String = run.task.label.chars().take(30).collect();
+    if name.len() < run.task.label.len() {
+        name.push('\u{2026}');
+    }
+    let (status, dot) = super::dock::task_status(run, p);
+    let segment = row![widgets::dot(color(dot), 6.0), status_segment(name, show, p)].spacing(8.0).align_y(Alignment::Center);
+    widgets::tooltip(segment, status, p)
+}
+
 pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
     let mut right_children: Vec<Element<'static, Message>> = Vec::new();
     if let Some(cursor) = cursor_info(state, p) {
@@ -261,6 +273,7 @@ pub fn view(state: &State, p: Palette) -> Element<'static, Message> {
 
     let bar = row![
         problems_button(state, p),
+        tasks_button(state, p),
         iced::widget::Space::new().width(Length::Fill),
         right,
     ]
@@ -594,7 +607,7 @@ fn status_popover(state: &State, title: &'static str, close_message: Message, ro
     .padding([8.0, 10.0]);
 
     let panel = container(column![header, widgets::hline(color(p.border_hairline)), column(rows).padding([4.0, 0.0])])
-        .width(Length::Fixed(200.0))
+        .width(Length::Fixed(230.0))
         .style(move |_theme| container::Style {
             background: Some(color(p.surface_raised).into()),
             border: Border { color: color(p.border_hairline), width: 1.5, radius: 4.0.into() },
@@ -647,50 +660,27 @@ pub fn language_picker_view(state: &State, p: Palette) -> Option<Element<'static
     Some(status_popover(state, "LANGUAGE MODE", Message::ToggleLanguagePicker, rows, p))
 }
 
-/// The status bar's encoding indicator popover — informational only (see
-/// `cursor_info`'s own doc comment on why there's nothing to actually pick).
+/// The status bar's encoding menu: read the file again as another encoding
+/// (when it was guessed wrong and shows garbage), or save it as another.
 pub fn encoding_info_view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     if !state.encoding_info_open {
         return None;
     }
-    let rows = vec![
-        text("UTF-8 \u{2014} the only encoding this editor reads or writes.")
-            .font(fonts::mono(Weight::Medium))
-            .size(crate::text_scale::px(12.5))
-            .color(color(p.text_muted))
-            .into(),
-    ];
-    let header = row![
-        widgets::micro("ENCODING", color(p.text_muted)),
-        iced::widget::Space::new().width(Length::Fill),
-        button(text("\u{2715}").font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(13.0)))
-            .padding(0.0)
-            .on_press(Message::ToggleEncodingInfo)
-            .style(move |_theme, status| button::Style {
-                text_color: if status == button::Status::Hovered { color(p.text_strong) } else { color(p.text_muted) },
-                ..button::Style::default()
-            }),
-    ]
-    .align_y(Alignment::Center)
-    .padding([8.0, 10.0]);
-
-    let panel = container(column![header, widgets::hline(color(p.border_hairline)), container(column(rows)).padding([8.0, 10.0])])
-        .width(Length::Fixed(240.0))
-        .style(move |_theme| container::Style {
-            background: Some(color(p.surface_raised).into()),
-            border: Border { color: color(p.border_hairline), width: 1.5, radius: 4.0.into() },
-            ..container::Style::default()
-        });
-
-    let positioned = container(panel)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_right(Length::Fill)
-        .align_bottom(Length::Fill)
-        .padding(Padding { top: 0.0, right: 8.0, bottom: state.density.status_bar_h() + 8.0, left: 0.0 });
-
-    let backdrop = mouse_area(container(Space::new().width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(Length::Fill))
-        .on_press(Message::ToggleEncodingInfo);
-
-    Some(iced::widget::stack![backdrop, positioned].into())
+    let editor = state::active_editor(state)?;
+    let current = editor.document.encoding();
+    let saving = state.encoding_menu_saving;
+    let switch = |label: &'static str, to: bool| {
+        widgets::chip(label, Some(Message::Encoding(EncodingMsg::ShowSaving(to))), saving == to, p)
+    };
+    let mut rows =
+        vec![container(row![switch("Reopen with", false), switch("Save with", true)].spacing(6.0)).padding([4.0, 10.0]).into()];
+    let mut choices = Encoding::ALL.to_vec();
+    if !choices.contains(&current) {
+        choices.insert(0, current);
+    }
+    rows.extend(choices.into_iter().map(|encoding| {
+        let message = if saving { EncodingMsg::SaveWith(encoding) } else { EncodingMsg::Reopen(encoding) };
+        picker_row(encoding.label().to_string(), encoding == current, Message::Encoding(message), p)
+    }));
+    Some(status_popover(state, "ENCODING", Message::ToggleEncodingInfo, rows, p))
 }

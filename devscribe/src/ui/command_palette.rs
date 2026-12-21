@@ -42,6 +42,7 @@ fn entry_row(
     i: usize,
     entry: &state::PaletteEntry,
     selected: usize,
+    shortcut: Option<String>,
     p: devscribe_core::theme::Palette,
 ) -> Element<'static, Message> {
     let is_selected = i == selected;
@@ -55,7 +56,7 @@ fn entry_row(
             color(p.text_body)
         });
     let mut contents = row![label].width(Length::Fill).align_y(Alignment::Center);
-    if let Some(keys) = state::palette_shortcut(&entry.action) {
+    if let Some(keys) = shortcut {
         contents = contents.push(
             text(keys)
                 .font(fonts::mono(Weight::Medium))
@@ -118,14 +119,14 @@ pub fn view(state: &State) -> Option<Element<'static, Message>> {
         let (file_idx, command_idx): (Vec<usize>, Vec<usize>) =
             (0..entries.len()).partition(|&i| entries[i].label.starts_with("Open: "));
         let mut rows: Vec<Element<'static, Message>> =
-            command_idx.iter().map(|&i| entry_row(i, &entries[i], selected, p)).collect();
+            command_idx.iter().map(|&i| entry_row(i, &entries[i], selected, state::palette_shortcut(state, &entries[i].action), p)).collect();
         if !file_idx.is_empty() {
             rows.push(section_header("FILES", p));
-            rows.extend(file_idx.iter().map(|&i| entry_row(i, &entries[i], selected, p)));
+            rows.extend(file_idx.iter().map(|&i| entry_row(i, &entries[i], selected, state::palette_shortcut(state, &entries[i].action), p)));
         }
         rows
     } else {
-        entries.iter().enumerate().map(|(i, entry)| entry_row(i, entry, selected, p)).collect()
+        entries.iter().enumerate().map(|(i, entry)| entry_row(i, entry, selected, state::palette_shortcut(state, &entry.action), p)).collect()
     };
 
     let results: Element<'static, Message> = if rows.is_empty() {

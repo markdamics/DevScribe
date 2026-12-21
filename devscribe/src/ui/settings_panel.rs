@@ -24,10 +24,11 @@ use devscribe_core::lsp::LspLanguage;
 use crate::color::color;
 use crate::density::Density;
 use crate::fonts;
+use crate::keymap::Shortcut;
 use crate::server_install;
 use crate::ui::modifier_icon::{ModifierGlyph, ModifierIcon};
 use crate::state::{
-    self, Message, SettingsCategory, State, ThemePreview, EDITOR_FONT_SIZE_MAX,
+    self, Message, SettingsCategory, ShortcutMsg, State, ThemePreview, EDITOR_FONT_SIZE_MAX,
     EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_STEP, MARKDOWN_PREVIEW_ZOOM_MAX,
     MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_STEP, TAB_SIZE_MAX, TAB_SIZE_MIN,
     TAB_SIZE_STEP, UI_FONT_SCALE_MAX, UI_FONT_SCALE_MIN, UI_FONT_SCALE_STEP,
@@ -1109,6 +1110,29 @@ fn key_chip(key: Key, p: Palette) -> Element<'static, Message> {
         keycap_label(key, p)
     };
 
+    keycap_frame(content, p)
+}
+
+/// A keycap for a key from a user's shortcut.
+fn keycap(label: String, p: Palette) -> Element<'static, Message> {
+    let glyph = match label.as_str() {
+        _ if !USE_MODIFIER_GLYPHS => None,
+        "Cmd" => Some(ModifierGlyph::Command),
+        "Alt" => Some(ModifierGlyph::Option),
+        "Shift" => Some(ModifierGlyph::Shift),
+        _ => None,
+    };
+    let content: Element<'static, Message> = match glyph {
+        Some(glyph) => canvas(ModifierIcon { glyph, color: color(p.text_strong) })
+            .width(Length::Fixed(13.0))
+            .height(Length::Fixed(13.0))
+            .into(),
+        None => text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(12.0)).color(color(p.text_strong)).into(),
+    };
+    keycap_frame(content, p)
+}
+
+fn keycap_frame(content: Element<'static, Message>, p: Palette) -> Element<'static, Message> {
     container(content)
         .padding(Padding { top: 4.0, right: 7.0, bottom: 4.0, left: 7.0 })
         .align_x(Alignment::Center)
@@ -1185,55 +1209,101 @@ fn shortcut_row_alt(label: &'static str, alternatives: &'static [&'static [Key]]
     .into()
 }
 
-/// A static reference table of every keybinding actually wired in
-/// `state::global_keys` (plus the two right-click-only ones at the bottom,
-/// clearly separated) — not the mockup's 10-row list verbatim. The mockup
-/// includes "New window"/"Open folder"/"Save as", none of which have a real
-/// handler in DevScribe (no multi-window support, no folder-picker
-/// dependency yet, no save-as flow), so listing them here would document
-/// shortcuts that don't work. Conversely this table includes several real
-/// shortcuts the mockup's illustrative list didn't happen to mention
-/// (Close tab, Close others, Reopen closed tab, Reveal in tree, Escape) —
-/// a keyboard reference is more useful complete than mockup-literal.
-fn shortcuts_content(p: Palette) -> Element<'static, Message> {
+/// One shortcut the user can change: its keys are a button that waits for
+/// new ones.
+fn shortcut_edit_row(state: &State, shortcut: &'static Shortcut, p: Palette) -> Element<'static, Message> {
+    let action = shortcut.action;
+    let recording = state.shortcut_editor.recording == Some(action);
+    let chord = state.keymap.chord(action);
+    let quiet = |label: &'static str| -> Element<'static, Message> {
+        // As tall as a keycap, so a row keeps its height.
+        container(text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(12.0)).color(color(p.text_muted)))
+            .padding([4.0, 0.0])
+            .into()
+    };
+    let keys: Element<'static, Message> = match &chord {
+        _ if recording => quiet("Press the new keys\u{2026} (Esc cancels)"),
+        Some(chord) => row(chord.parts().into_iter().map(|key| keycap(key, p))).spacing(6.0).align_y(Alignment::Center).into(),
+        None => quiet("None"),
+    };
+    let keys = button(keys).padding([2.0, 4.0]).on_press(Message::Shortcut(ShortcutMsg::Record(action))).style(move |_theme, status| {
+        let lit = recording || status == button::Status::Hovered;
+        button::Style {
+            background: lit.then(|| color(p.surface_hover).into()),
+            border: Border {
+                color: if recording { color(p.border_focus) } else { Color::TRANSPARENT },
+                width: 1.0,
+                radius: 5.0.into(),
+            },
+            ..button::Style::default()
+        }
+    });
+
+    let mut line = row![
+        text(shortcut.label)
+            .font(fonts::sans(Weight::Medium))
+            .size(crate::text_scale::px(15.0))
+            .color(color(p.text_body))
+            .width(Length::Fill)
+    ]
+    .spacing(6.0)
+    .align_y(Alignment::Center);
+    if state.keymap.is_custom(action) {
+        line = line.push(widgets::text_button("Reset", Message::Shortcut(ShortcutMsg::Reset(action)), p));
+    }
+    if chord.is_some() && !recording {
+        line = line.push(widgets::text_button("Remove", Message::Shortcut(ShortcutMsg::Remove(action)), p));
+    }
+    line.push(keys).padding([3.0, 0.0]).into()
+}
+
+/// Every shortcut: first the ones in `crate::keymap::SHORTCUTS`, which can
+/// be changed here, then the ones with a fixed meaning. Both the keys and
+/// this page read that table, so they can't disagree.
+fn shortcuts_content(state: &State, p: Palette) -> Element<'static, Message> {
     use Key::{Alt, Control, Lit, Primary, Shift};
-    column![
+    let note = match &state.shortcut_editor.note {
+        Some(note) => text(note.clone()).color(color(p.status_warning)),
+        None => text("Click a shortcut to change it.").color(color(p.text_muted)),
+    };
+    let mut top = row![note.font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(14.0)).width(Length::Fill)]
+        .spacing(12.0)
+        .align_y(Alignment::Center);
+    if state.keymap.has_custom() {
+        top = top.push(widgets::small_button("Reset all", Some(Message::Shortcut(ShortcutMsg::ResetAll)), p));
+    }
+
+    let mut page = column![top].spacing(24.0);
+    for (title, shortcuts) in crate::keymap::SHORTCUTS {
+        let rows = column(shortcuts.iter().map(|s| shortcut_edit_row(state, s, p)));
+        page = page.push(column![section_label(title, p), rows].spacing(8.0));
+    }
+    page.push(
         column![
-            section_label("GENERAL", p),
+            section_label("ALWAYS THE SAME", p),
             column![
-                shortcut_row("Command palette", &[Primary, Lit("K")], p),
-                shortcut_row("Quick open recent file", &[Primary, Lit("E")], p),
-                shortcut_row("Keyboard shortcuts", &[Primary, Lit("/")], p),
-                // The one binding that's literally Ctrl on every platform,
-                // never `Primary` — see `Key::Control`'s own doc comment.
                 shortcut_row("Cycle tabs", &[Control, Lit("Tab")], p),
+                shortcut_row_alt("Next / previous tab", &[&[Control, Lit("PgDn")], &[Control, Lit("PgUp")]], p),
                 shortcut_row("Escape / close", &[Lit("Esc")], p),
+                shortcut_row("Undo", &[Primary, Lit("Z")], p),
+                shortcut_row_alt("Redo", &[&[Primary, Shift, Lit("Z")], &[Primary, Lit("Y")]], p),
+                shortcut_row("Go to definition", &[Primary, Lit("Click")], p),
+                shortcut_row("Indent / block indent", &[Lit("Tab")], p),
+                shortcut_row("Dedent / block dedent", &[Shift, Lit("Tab")], p),
+                shortcut_row_alt(
+                    "Move / select by word",
+                    &[&[Primary, Lit("\u{2190}\u{2192}")], &[Primary, Shift, Lit("\u{2190}\u{2192}")]],
+                    p,
+                ),
+                shortcut_row("Column/block selection", &[Alt, Lit("Drag")], p),
+                shortcut_row("Commit (in the message box)", &[Primary, Lit("Enter")], p),
+                shortcut_row("Send chat message", &[Lit("Enter")], p),
+                shortcut_row("New line in chat", &[Shift, Lit("Enter")], p),
             ]
         ]
         .spacing(8.0),
-        column![
-            section_label("AI CHAT ASSIST", p),
-            column![
-                shortcut_row("Toggle chat", &[Primary, Lit("I")], p),
-                shortcut_row("Focus chat", &[Shift, Primary, Lit("I")], p),
-                shortcut_row("New session", &[Alt, Primary, Lit("I")], p),
-                shortcut_row("Open actions menu", &[Shift, Primary, Lit("U")], p),
-                shortcut_row("Attach file", &[Primary, Lit("U")], p),
-                shortcut_row("Send message", &[Lit("Enter")], p),
-                shortcut_row("New line", &[Shift, Lit("Enter")], p),
-            ]
-        ]
-        .spacing(8.0),
-        column![
-            section_label("FILES", p),
-            column![
-                shortcut_row("New file", &[Primary, Lit("N")], p),
-                shortcut_row("New folder", &[Shift, Primary, Lit("N")], p),
-                shortcut_row("Save", &[Primary, Lit("S")], p),
-                shortcut_row("Copy path", &[Alt, Primary, Lit("C")], p),
-            ]
-        ]
-        .spacing(8.0),
+    )
+    .push(
         column![
             section_label("FILE TREE (AFTER CLICKING IN IT)", p),
             column![
@@ -1249,59 +1319,8 @@ fn shortcuts_content(p: Palette) -> Element<'static, Message> {
             ]
         ]
         .spacing(8.0),
-        column![
-            section_label("TABS & SEARCH", p),
-            column![
-                shortcut_row("Close tab", &[Primary, Lit("W")], p),
-                shortcut_row("Close other tabs", &[Alt, Primary, Lit("W")], p),
-                shortcut_row("Reopen closed tab", &[Shift, Primary, Lit("T")], p),
-                shortcut_row("Reveal in tree", &[Shift, Primary, Lit("E")], p),
-                shortcut_row("Find in file", &[Primary, Lit("F")], p),
-                shortcut_row("Find in project", &[Shift, Primary, Lit("F")], p),
-                shortcut_row("Working tree diff", &[Shift, Primary, Lit("D")], p),
-                shortcut_row("Go to line", &[Primary, Lit("G")], p),
-                shortcut_row("Split editor", &[Primary, Lit("\\")], p),
-            ]
-        ]
-        .spacing(8.0),
-        column![
-            section_label("EDITING", p),
-            column![
-                shortcut_row("Indent / block indent", &[Lit("Tab")], p),
-                shortcut_row("Dedent / block dedent", &[Shift, Lit("Tab")], p),
-                shortcut_row("Toggle line comment", &[Primary, Lit("/")], p),
-                shortcut_row("Select next occurrence", &[Primary, Lit("D")], p),
-                shortcut_row_alt(
-                    "Jump to next / previous occurrence",
-                    &[&[Alt, Lit("]")], &[Alt, Lit("[")]],
-                    p,
-                ),
-                shortcut_row_alt(
-                    "Move / select by word",
-                    &[&[Primary, Lit("\u{2190}\u{2192}")], &[Shift, Primary, Lit("\u{2190}\u{2192}")]],
-                    p,
-                ),
-                shortcut_row("Column/block selection", &[Alt, Lit("Drag")], p),
-                shortcut_row("Toggle bookmark", &[Shift, Primary, Lit("M")], p),
-            ]
-        ]
-        .spacing(8.0),
-        column![
-            section_label("NAVIGATION", p),
-            column![
-                shortcut_row_alt("Go to definition", &[&[Primary, Lit("Click")], &[Lit("F12")]], p),
-                shortcut_row("Find all references", &[Shift, Lit("F12")], p),
-                shortcut_row_alt(
-                    "Next / previous tab",
-                    &[&[Control, Lit("PgDn")], &[Control, Lit("PgUp")]],
-                    p,
-                ),
-            ]
-        ]
-        .spacing(8.0),
-        column![section_label("LEADER  (CTRL+SPACE, THEN KEYS)", p), leader_rows(p)].spacing(8.0),
-    ]
-    .spacing(24.0)
+    )
+    .push(column![section_label("LEADER  (CTRL+SPACE, THEN KEYS)", p), leader_rows(p)].spacing(8.0))
     .into()
 }
 
@@ -1381,7 +1400,7 @@ fn category_content(state: &State, p: Palette) -> Element<'static, Message> {
         SettingsCategory::Explorer => explorer_content(state, p),
         SettingsCategory::Editor => editor_content(state, p),
         SettingsCategory::Toolchains => toolchains_content(state, p),
-        SettingsCategory::Shortcuts => shortcuts_content(p),
+        SettingsCategory::Shortcuts => shortcuts_content(state, p),
         SettingsCategory::About => about_content(state, p),
     };
     scrollable(container(content).width(Length::Fill).padding(20.0))

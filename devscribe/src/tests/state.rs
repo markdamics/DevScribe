@@ -334,6 +334,7 @@ fn restore_session_reopens_pinned_tabs_as_still_pinned() {
             chat_tab_open: false,
             chat_tab_active: false,
             last_find_query: String::new(),
+            task_command: String::new(),
         },
     );
 
@@ -572,7 +573,7 @@ fn view_working_tree_diff_prefers_the_active_file() {
         path: files.a.clone(),
         kind: ChangeKind::Modified,
         insertions: 1,
-        deletions: 0,
+        deletions: 0, staged: false, unstaged: true,
     });
 
     view_working_tree_diff(&mut state);
@@ -588,7 +589,7 @@ fn view_working_tree_diff_falls_back_to_first_changed_file_with_no_active_tab() 
             path: files.a.clone(),
             kind: ChangeKind::Modified,
             insertions: 1,
-            deletions: 0,
+            deletions: 0, staged: false, unstaged: true,
         }],
         ..State::default()
     };
@@ -627,7 +628,7 @@ fn diff_working_tree_palette_entry_is_gated_on_having_something_to_diff() {
         path: PathBuf::from("changed.rs"),
         kind: ChangeKind::Modified,
         insertions: 1,
-        deletions: 0,
+        deletions: 0, staged: false, unstaged: true,
     });
     assert!(
         all_palette_entries(&state).iter().any(|e| e.label == "Diff: open working tree changes"),
@@ -754,7 +755,7 @@ fn window_focused_is_a_noop_before_a_project_is_open() {
         path: PathBuf::from("stale.txt"),
         kind: ChangeKind::Modified,
         insertions: 1,
-        deletions: 0,
+        deletions: 0, staged: false, unstaged: true,
     }];
 
     let _ = update(&mut state, Message::WindowFocused);
@@ -780,7 +781,7 @@ fn recompute_search_caps_a_single_file_with_many_matches_on_one_line() {
 
     let files_in_dir: Vec<PathBuf> = fs_tree::flatten_files(&fs_tree::walk(&dir, false)).into_iter().map(Path::to_path_buf).collect();
 
-    let outcome = run_search(&files_in_dir, "e");
+    let outcome = run_search(&files_in_dir, &SearchRequest { query: "e".into(), ..SearchRequest::default() });
 
     assert_eq!(outcome.results.len(), MAX_SEARCH_RESULTS);
 }
@@ -866,10 +867,10 @@ fn search_completed_applies_results_only_for_the_still_current_query() {
             query: "stale".to_string(),
             results: vec![SearchResult {
                 path: PathBuf::from("x.txt"),
-                hit: SearchHit { line: 0, col: 0, preview: "x".to_string(), preview_col: 0 },
-                query_len_chars: 5,
+                hit: SearchHit { line: 0, col: 0, preview: "x".to_string(), preview_col: 0, len: 1, start: 0, groups: Vec::new() },
             }],
             elapsed: Duration::ZERO,
+            ..SearchOutcome::default()
         }),
     );
     assert!(state.search_results.is_empty(), "a stale completion must not overwrite newer state");
@@ -882,10 +883,10 @@ fn search_completed_applies_results_only_for_the_still_current_query() {
             query: "current".to_string(),
             results: vec![SearchResult {
                 path: PathBuf::from("y.txt"),
-                hit: SearchHit { line: 0, col: 0, preview: "y".to_string(), preview_col: 0 },
-                query_len_chars: 7,
+                hit: SearchHit { line: 0, col: 0, preview: "y".to_string(), preview_col: 0, len: 1, start: 0, groups: Vec::new() },
             }],
             elapsed: Duration::ZERO,
+            ..SearchOutcome::default()
         }),
     );
     assert_eq!(state.search_results.len(), 1);
@@ -926,8 +927,7 @@ fn repeating_the_current_search_query_reuses_cached_results_without_rescanning()
         search_last_query: "needle".to_string(),
         search_results: vec![SearchResult {
             path: dir.join("stale.txt"),
-            hit: SearchHit { line: 0, col: 0, preview: "cached".to_string(), preview_col: 0 },
-            query_len_chars: "needle".chars().count(),
+            hit: SearchHit { line: 0, col: 0, preview: "cached".to_string(), preview_col: 0, len: 1, start: 0, groups: Vec::new() },
         }],
         ..State::default()
     };
@@ -969,7 +969,7 @@ fn recompute_search_skips_files_over_the_size_limit() {
     std::fs::write(dir.join("too_big.txt"), oversized).unwrap();
     let files_in_dir: Vec<PathBuf> = fs_tree::flatten_files(&fs_tree::walk(&dir, false)).into_iter().map(Path::to_path_buf).collect();
 
-    let outcome = run_search(&files_in_dir, "e");
+    let outcome = run_search(&files_in_dir, &SearchRequest { query: "e".into(), ..SearchRequest::default() });
 
     assert!(outcome.results.is_empty(), "an over-the-limit file should be skipped, not partially scanned");
 }
@@ -1000,7 +1000,7 @@ fn recompute_search_stops_after_max_files_scanned() {
 
     let files_in_dir: Vec<PathBuf> = fs_tree::flatten_files(&fs_tree::walk(&dir, false)).into_iter().map(Path::to_path_buf).collect();
 
-    let outcome = run_search(&files_in_dir, "needle");
+    let outcome = run_search(&files_in_dir, &SearchRequest { query: "needle".into(), ..SearchRequest::default() });
 
     assert!(
         outcome.results.is_empty(),
@@ -1032,7 +1032,7 @@ fn run_search_stays_fast_and_bounded_against_a_file_with_a_gigantic_line() {
     std::fs::write(dir.join("huge_line.txt"), &huge_line).unwrap();
 
     let started = Instant::now();
-    let outcome = run_search(&[dir.join("huge_line.txt")], "needle");
+    let outcome = run_search(&[dir.join("huge_line.txt")], &SearchRequest { query: "needle".into(), ..SearchRequest::default() });
     let elapsed = started.elapsed();
 
     assert_eq!(outcome.results.len(), 1);
@@ -1074,8 +1074,7 @@ fn reset_project_scoped_state_clears_everything_tied_to_the_previous_project() {
         search_last_query: "needle".into(),
         search_results: vec![SearchResult {
             path: PathBuf::from("/old/a.txt"),
-            hit: SearchHit { line: 0, col: 0, preview: "x".into(), preview_col: 0 },
-            query_len_chars: 6,
+            hit: SearchHit { line: 0, col: 0, preview: "x".into(), preview_col: 0, len: 1, start: 0, groups: Vec::new() },
         }],
         search_elapsed: Duration::from_millis(5),
         toasts: vec![Toast { id: 0, kind: ToastKind::Success, message: "old".into(), created_at: Instant::now(), action: None }],
@@ -3173,6 +3172,7 @@ fn restore_session_reopens_tabs_places_cursor_and_restores_layout() {
             chat_tab_open: false,
             chat_tab_active: false,
             last_find_query: String::new(),
+            task_command: String::new(),
         },
     );
 
@@ -3214,6 +3214,7 @@ fn restore_session_reopens_the_chat_tab_and_makes_it_active() {
             chat_tab_open: true,
             chat_tab_active: true,
             last_find_query: String::new(),
+            task_command: String::new(),
         },
     );
 
@@ -3275,6 +3276,7 @@ fn restore_session_clamps_a_cursor_past_the_files_current_end() {
             chat_tab_open: false,
             chat_tab_active: false,
             last_find_query: String::new(),
+            task_command: String::new(),
         },
     );
 
@@ -5587,7 +5589,7 @@ fn parallel_search_returns_the_same_first_hits_in_file_order_as_a_serial_scan() 
         paths.push(path);
     }
 
-    let outcome = run_search(&paths, "needle");
+    let outcome = run_search(&paths, &SearchRequest { query: "needle".into(), ..SearchRequest::default() });
 
     assert_eq!(outcome.results.len(), MAX_SEARCH_RESULTS);
     let mut expected = Vec::new();

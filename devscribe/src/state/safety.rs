@@ -289,7 +289,7 @@ pub fn compare_conflict(state: &mut State) {
     let Some(editor) = find_editor(state, &path) else {
         return;
     };
-    let rows = match Document::open(&path) {
+    let rows = match editor.document.reread() {
         Ok(on_disk) => compare_rows(&on_disk.text().to_string(), &editor.document.text().to_string()),
         Err(err) => {
             push_toast(state, ToastKind::Error, format!("Couldn't read the file: {err}"));

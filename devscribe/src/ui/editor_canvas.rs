@@ -2,6 +2,7 @@
 //! drawn directly with `iced::widget::canvas` (gutter, selection, caret,
 //! tree-sitter-driven per-span coloring, LSP diagnostics) and driven by real
 //! mouse/keyboard input.
+use devscribe_core::conflict::Resolution;
 use devscribe_core::diff::GutterMark;
 use devscribe_core::lsp::DiagnosticSeverity;
 use devscribe_core::syntax::{HighlightKind, Span};
@@ -18,9 +19,10 @@ use std::time::{Duration, Instant};
 
 use crate::color::color;
 use crate::fonts;
+use crate::keymap::{Chord, Keymap, Scope, ShortcutAction};
 use crate::state::{
     first_word_occurrence, word_range_at, word_text_at, CursorPos, Direction, EditorDiagnostic, EditorInlayHint,
-    LineShape, MdLive, MdRole, MdStyle, Message, Pane, ROW_UNITS,
+    LineMarkers, LineShape, MdLive, MdRole, MdStyle, Message, Pane, ROW_UNITS,
 };
 
 /// The font-size-to-`line_height`/`char_width` ratios the original static
@@ -53,6 +55,9 @@ pub struct EditorCanvas {
     /// A leader sequence is open (`state::LeaderState`): every key this
     /// canvas would otherwise type goes to `Message::LeaderKey` instead.
     pub leader_active: bool,
+    pub keymap: std::sync::Arc<Keymap>,
+    /// The settings window is in front, so no key is meant for this canvas.
+    pub keys_off: bool,
     /// `state::State::focus_request` — `(pane, generation)`. The canvas
     /// applies a generation it hasn't seen on the next key event: focus if
     /// it names this pane, release focus otherwise. iced gives a canvas no
@@ -181,6 +186,9 @@ pub struct EditorCanvas {
     /// `wrap_offsets`.
     pub fold_ranges: Rc<Vec<(usize, usize)>>,
     pub folded: Rc<std::collections::BTreeMap<usize, usize>>,
+    /// Merge conflicts (tinted, with buttons to resolve them) and tests
+    /// (with a run button in the gutter).
+    pub markers: Rc<LineMarkers>,
     /// Take mouse-wheel notches from the scrollable and animate them
     /// (`Message::EditorWheel`). Not for solo views, whose scroll position
     /// only lives in the shared editor for the span of one message.
@@ -340,6 +348,7 @@ struct CacheSig {
     semantic_ptr: usize,
     fold_ranges_ptr: usize,
     folded_ptr: usize,
+    markers_ptr: usize,
     md_ptr: usize,
     sticky_scopes: Vec<(String, usize)>,
 }
@@ -454,6 +463,7 @@ impl EditorCanvas {
             semantic_ptr: Rc::as_ptr(&self.semantic) as usize,
             fold_ranges_ptr: Rc::as_ptr(&self.fold_ranges) as usize,
             folded_ptr: Rc::as_ptr(&self.folded) as usize,
+            markers_ptr: Rc::as_ptr(&self.markers) as usize,
             md_ptr: Rc::as_ptr(&self.md) as usize,
             sticky_scopes: self.sticky_scopes.clone(),
         }
@@ -520,7 +530,9 @@ impl EditorCanvas {
         let fill = |frame: &mut Frame, piece: &str, x: f32, color: Color| {
             let mut draw = |x: f32| {
                 frame.fill_text(Text {
-                    content: piece.to_string(),
+                    // One cell like any other char: left to the text engine,
+                    // a tab would push what follows away from the caret.
+                    content: piece.replace('\t', " "),
                     position: Point::new(x, y),
                     color,
                     size: Pixels(metrics.font_size),
@@ -639,6 +651,85 @@ impl EditorCanvas {
                 frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(text_w, 1.5)), tint(p.status_danger, 0.8));
             }
         }
+    }
+
+    /// Tints a line that's part of a merge conflict by the side it's on.
+    fn draw_conflict_band(&self, frame: &mut Frame, line: usize, y: f32, width: f32) {
+        let p = self.palette;
+        let conflicts = &self.markers.conflicts;
+        let Some(conflict) = conflicts.get(conflicts.partition_point(|c| c.end < line)).filter(|c| c.start <= line) else {
+            return;
+        };
+        let band = if line < conflict.base.unwrap_or(conflict.middle) {
+            tint(p.status_success, if line == conflict.start { 0.22 } else { 0.10 })
+        } else if line <= conflict.middle {
+            tint(p.text_muted, 0.10)
+        } else {
+            tint(p.status_info, if line == conflict.end { 0.22 } else { 0.10 })
+        };
+        frame.fill(&Path::rectangle(Point::new(GUTTER_WIDTH, y), Size::new(width - GUTTER_WIDTH, self.metrics(line).line_height)), band);
+    }
+
+    /// Where the buttons on a conflict's first line are: after its text, or
+    /// as far right as they fit.
+    fn conflict_buttons(&self, line: usize, canvas_width: f32) -> [(Resolution, &'static str, Rectangle); 3] {
+        let LineMetrics { char_width, line_height, .. } = self.metrics(line);
+        let end = self.cell_point(line, self.document.line_len_chars(line), canvas_width);
+        let width = |label: &str| (label.len() + 2) as f32 * char_width;
+        let labels = [
+            (Resolution::Ours, "Accept ours"),
+            (Resolution::Theirs, "Accept theirs"),
+            (Resolution::Both, "Accept both"),
+        ];
+        let total: f32 = labels.iter().map(|(_, label)| width(label) + char_width).sum();
+        let mut x = (end.x + 2.0 * char_width).min(canvas_width - total).max(GUTTER_WIDTH);
+        labels.map(|(resolution, label)| {
+            let bounds = Rectangle { x, y: end.y + 1.0, width: width(label), height: line_height - 2.0 };
+            x += bounds.width + char_width;
+            (resolution, label, bounds)
+        })
+    }
+
+    fn draw_conflict_buttons(&self, frame: &mut Frame, line: usize, canvas_width: f32) {
+        let p = self.palette;
+        let LineMetrics { font_size, char_width, line_height } = self.metrics(line);
+        for (resolution, label, bounds) in self.conflict_buttons(line, canvas_width) {
+            let accent = match resolution {
+                Resolution::Ours => p.status_success,
+                Resolution::Theirs => p.status_info,
+                Resolution::Both => p.text_muted,
+            };
+            let shape = Path::rounded_rectangle(bounds.position(), bounds.size(), 3.0.into());
+            // Opaque: it can cover the end of a long branch name.
+            frame.fill(&shape, color(p.surface_raised));
+            frame.stroke(&shape, Stroke { style: Style::Solid(color(accent)), width: 1.0, ..Stroke::default() });
+            frame.fill_text(Text {
+                content: label.to_string(),
+                position: Point::new(bounds.x + char_width, bounds.y - 1.0),
+                color: color(p.text_strong),
+                size: Pixels(font_size),
+                line_height: LineHeight::Absolute(Pixels(line_height)),
+                font: fonts::mono(iced::font::Weight::Normal),
+                align_y: Vertical::Top,
+                ..Text::default()
+            });
+        }
+    }
+
+    fn is_test_line(&self, line: usize) -> bool {
+        self.markers.tests.binary_search_by_key(&line, |t| t.line).is_ok()
+    }
+
+    /// What a click at `position` (on `line`) does if a button is there.
+    fn marker_button_at(&self, position: Point, line: usize, canvas_width: f32) -> Option<Message> {
+        let pane = self.pane;
+        if position.x < LIGHTBULB_X + 8.0 && self.lightbulb_line != Some(line) && self.is_test_line(line) {
+            return Some(Message::RunTest { line, pane });
+        }
+        self.markers.conflicts.iter().find(|c| c.start == line)?;
+        let buttons = self.conflict_buttons(line, canvas_width);
+        let (resolution, ..) = buttons.into_iter().find(|(_, _, bounds)| bounds.contains(position))?;
+        Some(Message::ResolveConflict { line, resolution, pane })
     }
 
     /// mini.diff's overlay, text half: what the line replaced in `HEAD`,
@@ -787,6 +878,46 @@ impl EditorCanvas {
         self.highlights.get(idx).filter(|s| s.start <= byte).map(|s| s.kind)
     }
 
+    /// The Markdown Notes formatting key for this press, if it is one.
+    fn markdown_format(&self, key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<crate::state::MdFormat> {
+        use crate::state::MdFormat;
+        if !self.markdown_keys || !modifiers.command() || modifiers.alt() {
+            return None;
+        }
+        let keyboard::Key::Character(c) = key.as_ref() else { return None };
+        match (c.to_ascii_lowercase().as_str(), modifiers.shift()) {
+            ("b", false) => Some(MdFormat::Bold),
+            ("i", false) => Some(MdFormat::Italic),
+            ("k", true) => Some(MdFormat::Link),
+            ("x", true) => Some(MdFormat::Strikethrough),
+            _ => None,
+        }
+    }
+
+    /// What one of the editor's own shortcuts sends from this pane. The
+    /// language-server ones only work in the primary pane, see `Pane`.
+    fn shortcut_message(&self, action: ShortcutAction) -> Option<Message> {
+        use ShortcutAction as A;
+        let pane = self.pane;
+        let (line, col) = (self.cursor.line, self.cursor.col);
+        let primary = pane == Pane::Primary;
+        Some(match action {
+            A::ToggleComment => Message::EditorToggleComment { pane },
+            A::ToggleBookmark => Message::EditorToggleBookmark { pane },
+            A::NextOccurrence => Message::EditorSelectNextOccurrence { pane },
+            A::JumpNextOccurrence => Message::EditorJumpOccurrence { forward: true, pane },
+            A::JumpPrevOccurrence => Message::EditorJumpOccurrence { forward: false, pane },
+            A::Fold => Message::FoldAtCursor { pane },
+            A::Unfold => Message::UnfoldAtCursor { pane },
+            A::Format => Message::FormatDocument,
+            A::CodeActions if primary => Message::ShowCodeActions { line, col },
+            A::GoToDefinition if primary => Message::GoToDefinition { line, col },
+            A::PeekDefinition if primary => Message::PeekDefinition { line, col },
+            A::FindReferences if primary => Message::FindReferences { line, col },
+            _ => return None,
+        })
+    }
+
     fn handle_key(
         &self,
         key: &keyboard::Key,
@@ -809,6 +940,23 @@ impl EditorCanvas {
         let plain = !(modifiers.command() || modifiers.control() || modifiers.alt());
 
         let pane = self.pane;
+
+        // Markdown Notes' formatting keys go before the default shortcuts,
+        // but not before one the user picked.
+        let chord = Chord::from_key(key, modifiers);
+        let formats = self.markdown_format(key, modifiers);
+        if let Some(format) = formats.filter(|_| !chord.as_ref().is_some_and(|c| self.keymap.is_custom_chord(c))) {
+            return publish(Message::MdFormat(format));
+        }
+        if let Some(chord) = &chord {
+            if let Some(action) = self.keymap.action(chord, Scope::Editor) {
+                return self.shortcut_message(action).and_then(publish);
+            }
+            // Left for the app's own shortcut handler (`global_keys`).
+            if self.keymap.action(chord, Scope::Anywhere).is_some() {
+                return None;
+            }
+        }
 
         if plain && let Key::Named(named) = key {
             let extend = modifiers.shift();
@@ -862,37 +1010,8 @@ impl EditorCanvas {
                 // primary-pane-only (see `Pane`), so this is never true for
                 // the split pane in practice.
                 Named::Escape if self.ghost_text.is_some() => publish(Message::DismissGhostCompletion),
-                // Same VS Code bindings: `F12` "Go to Definition", `Shift+F12`
-                // "Find All References" — both act on the cursor's current
-                // position rather than needing a fresh click. Primary-pane
-                // only — see `Pane`'s own doc comment.
-                Named::F12 if pane == Pane::Primary => {
-                    if extend {
-                        publish(Message::FindReferences { line: self.cursor.line, col: self.cursor.col })
-                    } else {
-                        publish(Message::GoToDefinition { line: self.cursor.line, col: self.cursor.col })
-                    }
-                }
                 _ => None,
             };
-        }
-
-        if self.markdown_keys
-            && modifiers.command()
-            && !modifiers.alt()
-            && let Key::Character(c) = key.as_ref()
-        {
-            use crate::state::MdFormat;
-            let format = match (c.to_ascii_lowercase().as_str(), modifiers.shift()) {
-                ("b", false) => Some(MdFormat::Bold),
-                ("i", false) => Some(MdFormat::Italic),
-                ("k", true) => Some(MdFormat::Link),
-                ("x", true) => Some(MdFormat::Strikethrough),
-                _ => None,
-            };
-            if let Some(format) = format {
-                return publish(Message::MdFormat(format));
-            }
         }
 
         if modifiers.command()
@@ -914,23 +1033,6 @@ impl EditorCanvas {
                 }
             } else if c.eq_ignore_ascii_case("y") {
                 publish(Message::EditorRedo { pane })
-            } else if c.eq_ignore_ascii_case("/") {
-                // Captured here rather than left to bubble to the app-wide
-                // shortcut handler, which maps the same chord to "open
-                // shortcuts help" — toggle-comment is what `Cmd+/` should do
-                // while actually typing in a file; the help screen stays
-                // reachable from everywhere else (sidebar, chat, welcome).
-                publish(Message::EditorToggleComment { pane })
-            } else if modifiers.shift() && c.eq_ignore_ascii_case("m") {
-                publish(Message::EditorToggleBookmark { pane })
-            } else if c.eq_ignore_ascii_case("d") {
-                publish(Message::EditorSelectNextOccurrence { pane })
-            } else if modifiers.shift() && (c == "[" || c == "{") {
-                publish(Message::FoldAtCursor { pane })
-            } else if modifiers.shift() && (c == "]" || c == "}") {
-                publish(Message::UnfoldAtCursor { pane })
-            } else if c == "." && pane == Pane::Primary {
-                publish(Message::ShowCodeActions { line: self.cursor.line, col: self.cursor.col })
             } else {
                 None
             };
@@ -953,36 +1055,6 @@ impl EditorCanvas {
                 Named::ArrowRight => publish(Message::EditorMove { dir: Direction::WordRight, extend, pane }),
                 _ => None,
             };
-        }
-
-        // `Alt+F12`: Peek Definition.
-        if modifiers.alt()
-            && !modifiers.command()
-            && pane == Pane::Primary
-            && matches!(key, Key::Named(Named::F12))
-        {
-            return publish(Message::PeekDefinition { line: self.cursor.line, col: self.cursor.col });
-        }
-
-        // `Shift+Alt+F`: Format Document (VS Code's binding).
-        if modifiers.alt()
-            && modifiers.shift()
-            && !modifiers.command()
-            && let Key::Character(c) = key.as_ref()
-            && c.eq_ignore_ascii_case("f")
-        {
-            return publish(Message::FormatDocument);
-        }
-
-        // `Alt+]`/`Alt+[`: next/previous occurrence of the identifier under
-        // the cursor (snacks.nvim's `]]`/`[[`, which a non-modal editor
-        // can't bind bare without eating the typed brackets).
-        if modifiers.alt()
-            && !modifiers.command()
-            && let Key::Character(c) = key.as_ref()
-            && (c == "]" || c == "[")
-        {
-            return publish(Message::EditorJumpOccurrence { forward: c == "]", pane });
         }
 
         // Same reasoning as `plain` above, now for the `text` payload: Ctrl+S
@@ -1205,6 +1277,7 @@ impl EditorCanvas {
                 if self.diff_overlay {
                     self.draw_diff_overlay_band(frame, line, y, bounds.width);
                 }
+                self.draw_conflict_band(frame, line, y, bounds.width);
 
                 let row_start_idx = line_start_idx + row_start_char;
                 let row_end_idx = line_start_idx + row_end_char;
@@ -1417,6 +1490,8 @@ impl EditorCanvas {
                     }
                     if self.lightbulb_line == Some(line) {
                         draw_lightbulb(frame, Point::new(LIGHTBULB_X, y + line_height / 2.0), p);
+                    } else if self.is_test_line(line) {
+                        draw_run_button(frame, Point::new(LIGHTBULB_X, y + line_height / 2.0), p);
                     }
                     if self.fold_ranges.binary_search_by_key(&line, |&(start, _)| start).is_ok() {
                         let folded = self.folded.contains_key(&line);
@@ -1592,6 +1667,11 @@ impl EditorCanvas {
             }
         }
 
+        for conflict in &self.markers.conflicts {
+            if (first_line..last_line).contains(&conflict.start) && !self.line_is_hidden(conflict.start) {
+                self.draw_conflict_buttons(frame, conflict.start, bounds.width);
+            }
+        }
         self.draw_sticky_scroll(frame, bounds);
     }
 
@@ -1785,6 +1865,9 @@ impl canvas::Program<Message> for EditorCanvas {
                 };
                 state.focused = true;
                 let (line, col) = self.hit_test(position, bounds.width);
+                if let Some(message) = self.marker_button_at(position, line, bounds.width) {
+                    return Some(canvas::Action::publish(message).and_capture());
+                }
 
                 // Ctrl/Cmd+Click's behavior depends on what's under it: a
                 // function/type/macro name is worth seeing every reference
@@ -2023,7 +2106,7 @@ impl canvas::Program<Message> for EditorCanvas {
                     state.focus_gen_seen = generation;
                     state.focused = pane == self.pane;
                 }
-                if !state.focused {
+                if !state.focused || self.keys_off {
                     return None;
                 }
                 if self.leader_active {
@@ -2097,12 +2180,32 @@ impl canvas::Program<Message> for EditorCanvas {
             }
         }
 
+        if let Some(position) = cursor.position_in(bounds)
+            && !(self.markers.conflicts.is_empty() && self.markers.tests.is_empty())
+        {
+            let (line, _) = self.hit_test(position, bounds.width);
+            if self.marker_button_at(position, line, bounds.width).is_some() {
+                return mouse::Interaction::Pointer;
+            }
+        }
+
         if cursor.is_over(bounds) {
             mouse::Interaction::Text
         } else {
             mouse::Interaction::default()
         }
     }
+}
+
+/// The run button next to a test.
+fn draw_run_button(frame: &mut Frame, center: Point, p: Palette) {
+    let triangle = Path::new(|path| {
+        path.move_to(Point::new(center.x - 3.5, center.y - 4.5));
+        path.line_to(Point::new(center.x + 4.5, center.y));
+        path.line_to(Point::new(center.x - 3.5, center.y + 4.5));
+        path.close();
+    });
+    frame.fill(&triangle, color(p.status_success));
 }
 
 /// Where the fold chevron's center sits: between the line number and the
@@ -2867,6 +2970,8 @@ mod tests {
         EditorCanvas {
             look: EditorLook::default(),
             leader_active: false,
+            keymap: Default::default(),
+            keys_off: false,
             focus_request: None,
             diff_overlay: false,
             document,
@@ -2902,6 +3007,7 @@ mod tests {
             semantic: Rc::default(),
             fold_ranges: Rc::default(),
             folded: Rc::default(),
+            markers: Rc::default(),
             smooth_scrolling: false,
             smooth_caret: false,
             sticky_scopes: Vec::new(),
@@ -2947,6 +3053,49 @@ mod tests {
                 assert!((total - TOP_PAD - previous_bottom).abs() < 0.01, "the canvas ends under the last line");
             }
         }
+    }
+
+    fn pressed(canvas: &EditorCanvas, chord: &str) -> Option<Message> {
+        use keyboard::{key, Key, Modifiers};
+        let chord = Chord::parse(chord).expect("chord");
+        let mut modifiers = Modifiers::empty();
+        modifiers.set(Modifiers::COMMAND, chord.primary);
+        modifiers.set(Modifiers::ALT, chord.alt);
+        modifiers.set(Modifiers::SHIFT, chord.shift);
+        let key = match chord.key.as_str() {
+            "F12" => Key::Named(key::Named::F12),
+            "Left" => Key::Named(key::Named::ArrowLeft),
+            "Enter" => Key::Named(key::Named::Enter),
+            c => Key::Character(c.into()),
+        };
+        let text = (!chord.primary && chord.key.len() == 1).then_some(chord.key.as_str());
+        canvas.handle_key(&key, modifiers, text).and_then(|action| action.into_inner().0)
+    }
+
+    #[test]
+    fn keys_reach_the_editor_or_the_app() {
+        let mut canvas = markdown_canvas("text", false, &[], 300.0);
+        assert!(matches!(pressed(&canvas, "Ctrl+/"), Some(Message::EditorToggleComment { .. })));
+        assert!(matches!(pressed(&canvas, "Ctrl+Z"), Some(Message::EditorUndo { .. })));
+        assert!(matches!(pressed(&canvas, "Ctrl+Shift+Z"), Some(Message::EditorRedo { .. })));
+        assert!(matches!(pressed(&canvas, "Ctrl+Left"), Some(Message::EditorMove { .. })));
+        assert!(matches!(pressed(&canvas, "Alt+]"), Some(Message::EditorJumpOccurrence { forward: true, .. })));
+        assert!(matches!(pressed(&canvas, "F12"), Some(Message::GoToDefinition { .. })));
+        assert!(matches!(pressed(&canvas, "Shift+F12"), Some(Message::FindReferences { .. })));
+        assert!(matches!(pressed(&canvas, "A"), Some(Message::EditorTypeChar { ch: 'a', .. })));
+        // The app's own: left for `global_keys`.
+        assert!(pressed(&canvas, "Ctrl+S").is_none());
+        assert!(pressed(&canvas, "Ctrl+Shift+D").is_none());
+
+        let mut keymap = Keymap::default();
+        keymap.assign(ShortcutAction::Save, Chord::parse("Ctrl+D").expect("chord"));
+        keymap.assign(ShortcutAction::ToggleComment, Chord::parse("Ctrl+B").expect("chord"));
+        canvas.keymap = keymap.into();
+        assert!(pressed(&canvas, "Ctrl+D").is_none());
+        // The user's choice goes before Markdown Notes' Bold.
+        canvas.markdown_keys = true;
+        assert!(matches!(pressed(&canvas, "Ctrl+B"), Some(Message::EditorToggleComment { .. })));
+        assert!(matches!(pressed(&canvas, "Ctrl+I"), Some(Message::MdFormat(crate::state::MdFormat::Italic))));
     }
 
     #[test]

@@ -15,6 +15,7 @@ use iced::{Alignment, Border, Element, Length};
 
 use crate::color::color;
 use crate::fonts;
+use crate::keymap::ShortcutAction;
 use crate::state::{
     self, EditorState, MdFormat, MdLayout, Message, NotesEntry, Pane, State, TabKey, MARKDOWN_PREVIEW_ZOOM_MAX,
     MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_STEP, NOTES_SIDEBAR_WIDTH,
@@ -34,7 +35,7 @@ fn notes_mark(size: f32, p: Palette) -> Element<'static, Message> {
         .into()
 }
 
-fn tool_button(label: &'static str, tip: &'static str, on_press: Option<Message>, active: bool, p: Palette) -> Element<'static, Message> {
+fn tool_button(label: &'static str, tip: impl Into<String>, on_press: Option<Message>, active: bool, p: Palette) -> Element<'static, Message> {
     let enabled = on_press.is_some();
     let b = button(text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(12.5)))
         .padding([5.0, 10.0])
@@ -60,13 +61,13 @@ fn tool_button(label: &'static str, tip: &'static str, on_press: Option<Message>
                 ..button::Style::default()
             }
         });
-    widgets::tooltip(b, tip, p)
+    widgets::tooltip(b, tip.into(), p)
 }
 
 /// The Edit | Split | Preview switch, one segment per `MdLayout`.
-fn layout_switch(current: MdLayout, p: Palette) -> Element<'static, Message> {
+fn layout_switch(state: &State, p: Palette) -> Element<'static, Message> {
     let segments = MdLayout::ALL.into_iter().map(|layout| {
-        let active = layout == current;
+        let active = layout == state.md_layout;
         button(text(layout.label()).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(12.5)))
             .padding([4.0, 12.0])
             .on_press(Message::SetMdLayout(layout))
@@ -94,7 +95,7 @@ fn layout_switch(current: MdLayout, p: Palette) -> Element<'static, Message> {
             border: Border { color: color(p.border_hairline), width: 1.0, radius: 5.0.into() },
             ..container::Style::default()
         });
-    widgets::tooltip(switch, "Layout (Ctrl+E cycles)", p)
+    widgets::tooltip(switch, state.keymap.hint("Next layout", ShortcutAction::QuickOpen), p)
 }
 
 fn sep(p: Palette) -> Element<'static, Message> {
@@ -118,14 +119,14 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
     let mut bar = row![
         container(notes_mark(20.0, p)).padding([0.0, 4.0]),
         sep(p),
-        tool_button("Files", "Notes folder (Ctrl+Shift+E)", Some(Message::NotesToggleSidebar), state.notes_sidebar_open, p),
+        tool_button("Files", state.keymap.hint("Notes folder", ShortcutAction::RevealInTree), Some(Message::NotesToggleSidebar), state.notes_sidebar_open, p),
         sep(p),
-        tool_button("New", "New note (Ctrl+N)", Some(Message::MdNew), false, p),
-        tool_button("Open", "Open Markdown files (Ctrl+O)", Some(Message::MdOpen), false, p),
-        tool_button("Save", "Save (Ctrl+S)", (has_file && dirty).then_some(Message::EditorSave), false, p),
-        tool_button("Save As", "Save as… (Ctrl+Shift+S)", has_file.then_some(Message::MdSaveAs), false, p),
+        tool_button("New", state.keymap.hint("New note", ShortcutAction::NewFile), Some(Message::MdNew), false, p),
+        tool_button("Open", state.keymap.hint("Open Markdown files", ShortcutAction::Open), Some(Message::MdOpen), false, p),
+        tool_button("Save", state.keymap.hint("Save", ShortcutAction::Save), (has_file && dirty).then_some(Message::EditorSave), false, p),
+        tool_button("Save As", state.keymap.hint("Save as…", ShortcutAction::SaveAs), has_file.then_some(Message::MdSaveAs), false, p),
         sep(p),
-        layout_switch(state.md_layout, p),
+        layout_switch(state, p),
     ]
     .spacing(4.0)
     .align_y(Alignment::Center);
@@ -146,7 +147,7 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
             outline_open && shows_preview,
             p,
         ),
-        tool_button("Find", "Find in note (Ctrl+F)", has_file.then_some(Message::ToggleFind), false, p),
+        tool_button("Find", state.keymap.hint("Find in note", ShortcutAction::FindInFile), has_file.then_some(Message::ToggleFind), false, p),
     ]
     .spacing(4.0)
     .align_y(Alignment::Center));
@@ -407,8 +408,8 @@ fn notes_sidebar<'a>(state: &'a State, active: Option<&'a Path>, p: Palette) -> 
 }
 
 /// No note open (every tab closed): New / Open, centered.
-fn empty_state(p: Palette) -> Element<'static, Message> {
-    let big = |label: &'static str, message: Message| {
+fn empty_state(state: &State, p: Palette) -> Element<'static, Message> {
+    let big = |label: String, message: Message| {
         button(text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(14.0)))
             .padding([8.0, 16.0])
             .on_press(message)
@@ -434,7 +435,7 @@ fn empty_state(p: Palette) -> Element<'static, Message> {
             .font(fonts::sans(Weight::Medium))
             .size(crate::text_scale::px(15.0))
             .color(color(p.text_body)),
-        row![big("New note  Ctrl+N", Message::MdNew), big("Open\u{2026}  Ctrl+O", Message::MdOpen)].spacing(10.0),
+        row![big(state.keymap.hint("New note", ShortcutAction::NewFile), Message::MdNew), big(state.keymap.hint("Open\u{2026}", ShortcutAction::Open), Message::MdOpen)].spacing(10.0),
     ]
     .spacing(12.0)
     .align_x(Alignment::Center);
@@ -447,7 +448,7 @@ fn empty_state(p: Palette) -> Element<'static, Message> {
 }
 
 fn content<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) -> Element<'a, Message> {
-    let Some(editor) = editor else { return empty_state(p) };
+    let Some(editor) = editor else { return empty_state(state, p) };
     let zoom = state.markdown_preview_zoom;
     match state.md_layout {
         MdLayout::Edit => shell::code_area(editor, state, Pane::Primary, p),

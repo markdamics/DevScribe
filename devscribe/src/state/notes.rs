@@ -326,6 +326,12 @@ pub fn route(state: &mut State, message: Message) -> Result<Message, iced::Task<
         // notes-folder sidebar.
         Message::RevealActiveInTree => Err(toggle_notes_sidebar(state)),
         Message::FocusSearchTab
+        | Message::Search(_)
+        | Message::Commit(_)
+        | Message::Dock(_)
+        | Message::Task(_)
+        | Message::History(_)
+        | Message::NextConflict
         | Message::ChatToggle
         | Message::ChatFocus
         | Message::ChatNewSession

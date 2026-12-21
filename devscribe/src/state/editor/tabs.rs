@@ -19,10 +19,18 @@ use super::*;
 /// whole point of this flow), so those get explicitly recomputed after.
 /// Returns whether the file was written.
 pub fn complete_save_as(state: &mut State, old_path: PathBuf, new_path: PathBuf) -> bool {
+    let untitled = find_editor(state, &old_path).is_some_and(|e| e.document.path().is_none());
     rename_open_tab(state, &old_path, &new_path);
     let Some(editor) = find_editor_mut(state, &new_path) else {
         return false;
     };
+    if let Some(charset) = editor.config.charset
+        && untitled
+        && editor.document.encoding() == devscribe_core::encoding::Encoding::Utf8
+    {
+        editor.document.set_encoding(charset);
+    }
+    editor.apply_save_rules(false);
     editor.language = new_path.extension().and_then(|e| e.to_str()).and_then(syntax::Language::from_extension);
     editor.resync_after_edit();
 
@@ -149,7 +157,8 @@ pub fn reopen_closed_tab(state: &mut State) {
                 open_or_focus_diff(state, path);
                 return;
             }
-            TabKey::Search | TabKey::Chat => {}
+            // Reading it again needs Git: `Message::History` does that.
+            TabKey::History(_) | TabKey::Search | TabKey::Chat => {}
         }
     }
 }
@@ -253,6 +262,7 @@ fn tab_ghost_label(tab: &OpenTab) -> String {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             format!("{name} \u{2194} HEAD")
         }
+        OpenTab::History(panel) => crate::ui::history_view::tab_title(&panel.path),
     }
 }
 

@@ -5,7 +5,7 @@ fn finds_single_match() {
     let hits = search_text("fn main() {\n    let x = 1;\n}\n", "let", usize::MAX);
     assert_eq!(
         hits,
-        vec![SearchHit { line: 1, col: 4, preview: "    let x = 1;".into(), preview_col: 4 }]
+        vec![SearchHit { line: 1, col: 4, preview: "    let x = 1;".into(), preview_col: 4, len: 3, start: 16, groups: vec![Some("let".into())] }]
     );
 }
 
@@ -143,4 +143,59 @@ fn many_matches_on_one_very_long_line_all_report_correct_columns() {
     for (i, hit) in hits.iter().enumerate() {
         assert_eq!(hit.col, 50_000 + i * 7, "hit {i}");
     }
+}
+
+fn found(text: &str, query: &str, options: SearchOptions) -> Vec<String> {
+    let matcher = Matcher::new(query, options).unwrap();
+    matcher.find_all(text, usize::MAX).into_iter().map(|m| text[m.range].to_string()).collect()
+}
+
+#[test]
+fn match_case_and_whole_word_narrow_the_matches() {
+    let text = "cat Cat concat cat_ cät-cat";
+    assert_eq!(found(text, "cat", SearchOptions::default()).len(), 5);
+    assert_eq!(found(text, "Cat", SearchOptions { match_case: true, ..Default::default() }), ["Cat"]);
+    assert_eq!(found(text, "cat", SearchOptions { whole_word: true, ..Default::default() }), ["cat", "Cat", "cat"]);
+    // Punctuation at the query's edge isn't a word edge.
+    assert_eq!(found("x.len() y", ".len()", SearchOptions { whole_word: true, ..Default::default() }).len(), 1);
+}
+
+#[test]
+fn regex_search_matches_per_line_and_ignores_empty_matches() {
+    let regex = SearchOptions { regex: true, ..Default::default() };
+    assert_eq!(found("a1\r\nb22\nc", r"[a-z]\d+$", regex), ["a1", "b22"]);
+    assert_eq!(found("xaay", "a*", regex), ["aa"]);
+    assert_eq!(found("ébé", "x*", regex), Vec::<String>::new());
+    assert_eq!(found("foo|bar food", "foo|bar", SearchOptions { whole_word: true, ..regex }), ["foo", "bar"]);
+    assert!(Matcher::new("a)(b", SearchOptions { whole_word: true, ..regex }).is_err());
+    assert!(!Matcher::new("(", regex).err().unwrap().contains('\n'));
+}
+
+#[test]
+fn replacements_expand_groups_only_for_a_regex() {
+    let regex = Matcher::new(r"(\w+)=(?<value>\w+)?", SearchOptions { regex: true, ..Default::default() }).unwrap();
+    let m = &regex.find_all("key=val", 9)[0];
+    assert_eq!(regex.expand("$2:${1} ${value} $$1 $x $1st ${9}", &m.groups), "val:key val $1 $x keyst ");
+    let plain = Matcher::new("key", SearchOptions::default()).unwrap();
+    assert_eq!(plain.expand("$1", &[Some("key".into())]), "$1");
+}
+
+#[test]
+fn hits_carry_offsets_into_the_whole_text() {
+    let text = "é one\r\ntwo ONE\n";
+    let hits = search_text(text, "one", 9);
+    assert_eq!(hits.iter().map(|h| (h.line, h.col, h.len)).collect::<Vec<_>>(), [(0, 2, 3), (1, 4, 3)]);
+    assert!(hits.iter().all(|h| text[h.start..].to_lowercase().starts_with("one")));
+}
+
+#[test]
+fn path_filters_match_names_folders_and_globs() {
+    let check = |include: &str, exclude: &str, path: &str| PathFilter::new(include, exclude).unwrap().matches(std::path::Path::new(path));
+    assert!(check("", "", "a/b.rs"));
+    assert!(check("*.rs", "", "a/b.rs") && !check("*.rs", "", "a/b.toml"));
+    assert!(check("ui", "", "src/ui/x.rs") && check("src/ui/", "", "src/ui/x.rs"));
+    assert!(check("*.{rs,toml}, *.md", "", "Cargo.toml") && check("*.{rs,toml}, *.md", "", "x.md"));
+    assert!(!check("*.rs", "tests", "src/tests/x.rs"));
+    assert!(check("/src", "", "src/x") && !check("/src", "", "a/src/x"));
+    assert!(PathFilter::new("[", "").is_err());
 }

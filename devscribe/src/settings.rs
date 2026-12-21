@@ -109,6 +109,7 @@ pub struct Settings {
     /// treatment as `chat_panel_width`.
     pub problems_panel_height: f32,
     pub references_panel_height: f32,
+    pub dock_height: f32,
     pub tab_size: u8,
     pub show_line_numbers: bool,
     pub word_wrap: bool,
@@ -121,6 +122,8 @@ pub struct Settings {
     /// without needing an entry here, and a language added later doesn't
     /// need this updated to also default on.
     pub inlay_hints_disabled_languages: std::collections::BTreeSet<String>,
+    /// The shortcuts the user changed, see `Keymap::to_settings`.
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -177,11 +180,13 @@ impl Default for Settings {
             chat_panel_width: crate::state::CHAT_DEFAULT_WIDTH,
             problems_panel_height: crate::state::DOCK_PANEL_DEFAULT_HEIGHT,
             references_panel_height: crate::state::DOCK_PANEL_DEFAULT_HEIGHT,
+            dock_height: crate::state::DOCK_PANEL_DEFAULT_HEIGHT,
             tab_size: crate::state::TAB_SIZE_DEFAULT,
             show_line_numbers: true,
             word_wrap: false,
             bracket_pair_colorization: true,
             inlay_hints_disabled_languages: std::collections::BTreeSet::new(),
+            shortcuts: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -275,6 +280,8 @@ struct SettingsFile {
     problems_panel_height: f32,
     #[serde(default = "default_dock_panel_height")]
     references_panel_height: f32,
+    #[serde(default = "default_dock_panel_height")]
+    dock_height: f32,
     #[serde(default = "default_tab_size")]
     tab_size: u8,
     #[serde(default = "default_true")]
@@ -285,6 +292,8 @@ struct SettingsFile {
     bracket_pair_colorization: bool,
     #[serde(default)]
     inlay_hints_disabled_languages: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -481,11 +490,13 @@ fn load_from(path: &Path) -> Result<Option<Settings>, String> {
         chat_panel_width: file.chat_panel_width,
         problems_panel_height: file.problems_panel_height,
         references_panel_height: file.references_panel_height,
+        dock_height: file.dock_height,
         tab_size: file.tab_size,
         show_line_numbers: file.show_line_numbers,
         word_wrap: file.word_wrap,
         bracket_pair_colorization: file.bracket_pair_colorization,
         inlay_hints_disabled_languages: file.inlay_hints_disabled_languages,
+        shortcuts: file.shortcuts,
     }))
 }
 
@@ -563,11 +574,13 @@ fn save_to(path: &Path, settings: &Settings) {
         chat_panel_width: settings.chat_panel_width,
         problems_panel_height: settings.problems_panel_height,
         references_panel_height: settings.references_panel_height,
+        dock_height: settings.dock_height,
         tab_size: settings.tab_size,
         show_line_numbers: settings.show_line_numbers,
         word_wrap: settings.word_wrap,
         bracket_pair_colorization: settings.bracket_pair_colorization,
         inlay_hints_disabled_languages: settings.inlay_hints_disabled_languages.clone(),
+        shortcuts: settings.shortcuts.clone(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&file) {
         let _ = atomic_write::write(path, Durability::Fast, json.as_bytes());

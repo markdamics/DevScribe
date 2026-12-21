@@ -40,6 +40,7 @@ fn sample() -> Session {
         chat_tab_open: false,
         chat_tab_active: false,
         last_find_query: "needle".to_string(),
+        task_command: "make test".to_string(),
     }
 }
 

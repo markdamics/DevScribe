@@ -10,6 +10,8 @@
 - Smooth mouse-wheel scrolling and a gliding caret (both switchable in Settings)
 - Block indent / dedent
 - Toggle line comment
+- `.editorconfig`: indentation, line endings, encoding, trailing spaces and final newline are followed per file
+- Opens and saves files that aren't UTF-8 (UTF-16, Windows and other older encodings); click the encoding in the status bar to reopen or save with another one
 - Find in file
 - Find and replace
 - Go to line
@@ -93,16 +95,26 @@
 ## Git Integration
 - Git status (changes, ahead/behind)
 - Working tree diff view
+- Commit box in the Changes panel (`Ctrl+Shift+G`): commits the staged files, or everything when nothing is staged; each file has its own stage button
+- File history in its own tab (right-click a file, or the command palette): what each commit changed, and restoring an older version into the editor
+- Merge conflicts: Accept ours / theirs / both buttons on each conflict
+
+## Tasks & Tests
+- Task panel (`Ctrl+J`): runs the project's usual commands (Cargo, npm scripts, Make, CMake, Gradle and more) or any you type
+- Errors in the output are clickable and open the file at that line
+- Run button in the gutter next to each test; `Ctrl+Shift+B` runs the last task again
 
 ## Search
 - Project-wide search (multi-threaded; skips what `.gitignore` excludes)
+- Match case, whole word and regular expression options, plus files to include or exclude
+- Replace across the project (`Ctrl+Shift+H`) with a preview of every change; replace one match, one file or all, and undo it
 - Fuzzy file/command matching
 
 ## UI / UX
 - Command palette (with keyboard-shortcut hints)
 - "Open Log" and "Copy Diagnostics" in the palette, for reporting problems; logs are in `~/.local/state/devscribe/logs/`
 - Settings panel (Explorer, Editor, Toolchains, Shortcuts, About)
-- Keyboard shortcuts reference
+- Keyboard shortcuts you can change (Settings → Shortcuts): click one and press the new keys
 - Context menus (sidebar file tree, editor code actions)
 - Tab bar with overflow menu
 - Status bar

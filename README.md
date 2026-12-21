@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.5.4-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.6.1-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -77,7 +77,9 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - Branch status with ahead/behind counts
 - Changed-files list
 - Diff view: unified or side-by-side, word-level
-- Project-wide search
+- Commit, file history and merge-conflict buttons
+- Project-wide search and replace, with regex
+- Run tasks and tests, with clickable errors
 - Fuzzy file and command matching
 
 </td>
@@ -99,6 +101,7 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - Dark and light themes
 - Accent presets or a custom accent color
 - High-contrast mode
+- Keyboard shortcuts you can change
 - Colors that follow your wallpaper (DankMaterialShell / matugen)
 - Markdown preview and JSON tree view
 

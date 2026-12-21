@@ -105,6 +105,8 @@ impl EditorState {
             saved_revision: 0,
             disk,
             disk_conflict_notified: false,
+            line_markers_cache: Default::default(),
+            config: Default::default(),
         };
         let text = text.as_deref().unwrap_or("");
         this.remerge_highlights();
@@ -653,6 +655,32 @@ impl EditorState {
         self.resync_after_edit();
     }
 
+    /// Replaces each byte range of the buffer (in order, not overlapping)
+    /// with its text, as one undo step. The cursor stays on its line.
+    pub fn replace_byte_ranges(&mut self, edits: &[(std::ops::Range<usize>, String)]) {
+        if edits.is_empty() {
+            return;
+        }
+        self.record_undo_boundary(EditKind::Other);
+        for (range, text) in edits.iter().rev() {
+            let rope = self.document.text();
+            let (start, end) = (rope.byte_to_char(range.start), rope.byte_to_char(range.end));
+            self.edit_remove(start..end);
+            self.edit_insert(start, text);
+        }
+        self.selection_anchor = None;
+        self.extra_cursors.clear();
+        self.clamp_cursor();
+        self.resync_after_edit();
+        self.recompute_max_line_chars();
+    }
+
+    /// Keeps the cursor inside the buffer after an edit made elsewhere in it.
+    pub(super) fn clamp_cursor(&mut self) {
+        self.cursor.line = self.cursor.line.min(self.document.line_count().saturating_sub(1));
+        self.cursor.col = self.cursor.col.min(self.document.line_len_chars(self.cursor.line));
+    }
+
     /// The status bar EOL indicator's "Convert to LF/CRLF" action (roadmap
     /// item 9) — rewrites every line terminator as one undo step. Goes
     /// straight through `Document::convert_eol` rather than
@@ -851,8 +879,7 @@ impl EditorState {
         // Most of these edits land away from wherever the cursor happens to
         // be (often in a file the user isn't even looking at) — not worth
         // relocating it to any one of them, just keeping it in-bounds.
-        self.cursor.line = self.cursor.line.min(self.document.line_count().saturating_sub(1));
-        self.cursor.col = self.cursor.col.min(self.document.line_len_chars(self.cursor.line));
+        self.clamp_cursor();
         self.resync_after_edit();
         self.recompute_max_line_chars();
         true

@@ -65,3 +65,11 @@ notify = "8.2.0"
 uuid = { version = "1.26.0", features = ["v4"] }
 memchr = "2"
 ignore = "0.4"
+regex = "1"
+globset = "0.4"
+encoding_rs = "0.8"
+chardetng = "0.1"
+
+# Stopping a task's whole process group.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }

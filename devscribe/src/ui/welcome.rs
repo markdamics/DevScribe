@@ -230,10 +230,12 @@ fn right_pane(state: &State, p: Palette) -> Element<'static, Message> {
     ]
     .spacing(12.0);
 
+    use crate::keymap::ShortcutAction;
+    let hint = |action, what: &str| widgets::micro(format!("{} {what}", state.keymap.label(action)), color(p.text_muted));
     let hints = row![
         widgets::micro("\u{23ce} Load", color(p.text_muted)),
-        widgets::micro("\u{2318}O Open folder", color(p.text_muted)),
-        widgets::micro("\u{2318}K Run anything", color(p.text_muted)),
+        hint(ShortcutAction::Open, "Open folder"),
+        hint(ShortcutAction::CommandPalette, "Run anything"),
     ]
     .spacing(24.0);
 

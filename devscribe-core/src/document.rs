@@ -1,6 +1,7 @@
 use ropey::Rope;
 
 use crate::atomic_write::{self, Durability};
+use crate::encoding::{self, Encoding};
 
 /// A buffer's line-ending convention — for the status bar's EOL indicator
 /// (roadmap item 9). `open` never normalizes line endings (see
@@ -37,6 +38,9 @@ pub struct Document {
     text: Rope,
     path: Option<std::path::PathBuf>,
     dirty: bool,
+    encoding: Encoding,
+    /// The user picked `encoding`, so rereading the file mustn't guess again.
+    encoding_chosen: bool,
 }
 
 impl Document {
@@ -45,6 +49,8 @@ impl Document {
             text: Rope::new(),
             path: None,
             dirty: false,
+            encoding: Encoding::Utf8,
+            encoding_chosen: false,
         }
     }
 
@@ -54,18 +60,85 @@ impl Document {
             text: Rope::from_str(contents),
             path: None,
             dirty: false,
+            encoding: Encoding::Utf8,
+            encoding_chosen: false,
         }
     }
 
+    /// Opens a text file in whatever encoding it appears to be in.
     pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        Self::open_with_default(path, None)
+    }
+
+    /// `open` for a project whose `.editorconfig` names a `charset`. That
+    /// only decides what the file's own bytes leave undecided.
+    pub fn open_with_default(path: impl Into<std::path::PathBuf>, charset: Option<Encoding>) -> std::io::Result<Self> {
         let path = path.into();
-        let file = std::fs::File::open(&path)?;
-        let text = Rope::from_reader(std::io::BufReader::new(file))?;
-        Ok(Self {
-            text,
-            path: Some(path),
-            dirty: false,
-        })
+        let bytes = std::fs::read(&path)?;
+        let (is_ascii, is_empty) = (bytes.is_ascii(), bytes.is_empty());
+        let legacy = match charset {
+            Some(charset @ Encoding::Legacy(_)) => charset.decode(&bytes).map(|text| (text.into_owned(), charset)),
+            _ => None,
+        };
+        let (text, mut encoding) = encoding::decode_detected(bytes)?;
+        if let Some(charset) = charset
+            && (is_empty || (is_ascii && matches!(charset, Encoding::Legacy(_))))
+        {
+            encoding = charset;
+        }
+        let (text, encoding) = match (encoding, legacy) {
+            (Encoding::Legacy(_), Some(legacy)) => legacy,
+            (encoding, _) => (text, encoding),
+        };
+        Ok(Self { text: Rope::from_str(&text), path: Some(path), dirty: false, encoding, encoding_chosen: false })
+    }
+
+    /// Opens a file in an encoding the user picked.
+    pub fn open_as(path: impl Into<std::path::PathBuf>, encoding: Encoding) -> std::io::Result<Self> {
+        let path = path.into();
+        let bytes = std::fs::read(&path)?;
+        let text = encoding.decode(&bytes).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the file isn't valid {}", encoding.label()))
+        })?;
+        Ok(Self { text: Rope::from_str(&text), path: Some(path), dirty: false, encoding, encoding_chosen: true })
+    }
+
+    /// This document's file as it is on disk now. Sticks to this document's
+    /// encoding unless the file was clearly converted to another one: a
+    /// guess can come out differently once the text has been edited.
+    pub fn reread(&self) -> std::io::Result<Self> {
+        let path = self
+            .path
+            .clone()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "document has no path"))?;
+        let detected = Self::open(&path)?;
+        let keep = self.encoding_chosen
+            || (matches!(self.encoding, Encoding::Legacy(_))
+                && (matches!(detected.encoding, Encoding::Legacy(_)) || detected.text.len_bytes() == detected.text.len_chars()));
+        if !keep || detected.encoding == self.encoding {
+            return Ok(Self { encoding_chosen: self.encoding_chosen, ..detected });
+        }
+        match Self::open_as(path, self.encoding) {
+            Ok(document) => Ok(Self { encoding_chosen: self.encoding_chosen, ..document }),
+            Err(_) => Ok(detected),
+        }
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// Changes what the next `save` writes, without touching the text.
+    pub fn set_encoding(&mut self, encoding: Encoding) {
+        self.encoding = encoding;
+        self.encoding_chosen = true;
+    }
+
+    /// Takes over `other`'s encoding: undo restores whole documents, and the
+    /// encoding isn't part of what it steps through.
+    pub fn copy_encoding(&mut self, other: &Self) {
+        self.encoding = other.encoding;
+        self.encoding_chosen = other.encoding_chosen;
     }
 
     pub fn text(&self) -> &Rope {
@@ -82,7 +155,17 @@ impl Document {
             .path
             .as_ref()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "document has no path"))?;
-        atomic_write::write_with(path, Durability::Synced, |out| self.text.write_to(out))?;
+        if self.encoding == Encoding::Utf8 {
+            atomic_write::write_with(path, Durability::Synced, |out| self.text.write_to(out))?;
+        } else {
+            let bytes = self.encoding.encode(&self.text.to_string()).map_err(|c| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} has no \u{201c}{c}\u{201d}. Pick UTF-8 in the status bar to keep it.", self.encoding.label()),
+                )
+            })?;
+            atomic_write::write(path, Durability::Synced, &bytes)?;
+        }
         self.dirty = false;
         Ok(())
     }

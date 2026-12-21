@@ -1,6 +1,7 @@
 //! Subscriptions (timers, watchers, workers) and the raw-event mappers they use.
 
 use super::*;
+use crate::keymap::{Chord, Keymap, Scope};
 
 /// Keyed on `root` alone, mirroring `lsp_worker`'s keying — switching
 /// projects tears down and respawns the watcher on the new root.
@@ -39,12 +40,11 @@ fn file_watcher(root: &PathBuf) -> impl iced::futures::Stream<Item = Vec<WatchEv
     })
 }
 
-/// Ctrl/Cmd+K (palette), Ctrl/Cmd+S (save), and Escape (close whatever
-/// overlay is open) — global shortcuts that work regardless of which widget
-/// has focus. `keyboard::listen()` only sees events no focused widget
-/// captured, so this never steals a keystroke the editor canvas wants (e.g.
-/// typing a literal "k").
-fn global_keys(event: keyboard::Event) -> Message {
+/// Shortcuts that work whatever has focus: the user's own (`keymap`), and
+/// the few fixed ones. `keyboard::listen()` only sees events no focused
+/// widget captured, so this never steals a keystroke the editor canvas wants
+/// (e.g. typing a literal "k").
+pub(super) fn global_keys((keymap, event): (std::sync::Arc<Keymap>, keyboard::Event)) -> Message {
     // Literal Ctrl, not `modifiers.command()` — `command()` is Cmd on macOS,
     // where Cmd+Tab is the OS's own app switcher and never reaches this
     // handler at all. Ctrl+Tab is the one binding that means "cycle tabs" on
@@ -90,76 +90,13 @@ fn global_keys(event: keyboard::Event) -> Message {
         return Message::LeaderKey(leader_key);
     }
     if let keyboard::Event::KeyPressed { key, modifiers, .. } = event {
+        let shortcut = Chord::from_key(&key, modifiers).and_then(|chord| keymap.action(&chord, Scope::Anywhere));
+        if let Some(message) = shortcut.and_then(shortcut_message) {
+            return message;
+        }
         if modifiers.command()
             && let keyboard::Key::Character(c) = key.as_ref()
         {
-            if c.eq_ignore_ascii_case("k") {
-                return Message::TogglePalette;
-            }
-            if c.eq_ignore_ascii_case("s") {
-                return if modifiers.shift() { Message::MdSaveAs } else { Message::EditorSave };
-            }
-            if c.eq_ignore_ascii_case("o") {
-                return Message::MdOpen;
-            }
-            if c.eq_ignore_ascii_case("f") {
-                return if modifiers.shift() {
-                    Message::FocusSearchTab
-                } else {
-                    Message::ToggleFind
-                };
-            }
-            if c.eq_ignore_ascii_case("w") {
-                return if modifiers.alt() {
-                    Message::CloseOtherTabs
-                } else {
-                    Message::CloseActiveTab
-                };
-            }
-            if c.eq_ignore_ascii_case("n") {
-                return Message::BeginDraft(if modifiers.shift() {
-                    DraftKind::NewFolder
-                } else {
-                    DraftKind::NewFile
-                });
-            }
-            if c.eq_ignore_ascii_case("e") {
-                return if modifiers.shift() {
-                    Message::RevealActiveInTree
-                } else {
-                    Message::ToggleQuickOpen
-                };
-            }
-            if modifiers.shift() && c.eq_ignore_ascii_case("t") {
-                return Message::ReopenClosedTab;
-            }
-            if modifiers.shift() && c.eq_ignore_ascii_case("d") {
-                return Message::ViewWorkingTreeDiff;
-            }
-            if c.eq_ignore_ascii_case("i") {
-                return if modifiers.shift() {
-                    Message::ChatFocus
-                } else if modifiers.alt() {
-                    Message::ChatNewSession
-                } else {
-                    Message::ChatToggle
-                };
-            }
-            if c.eq_ignore_ascii_case("u") {
-                return if modifiers.shift() { Message::ChatToggleActions } else { Message::ChatAttachFileDialog };
-            }
-            if c.eq_ignore_ascii_case("g") {
-                return Message::OpenGoToLine;
-            }
-            if c.eq_ignore_ascii_case("h") {
-                return Message::ToggleReplace;
-            }
-            if c.eq_ignore_ascii_case("/") {
-                return Message::OpenShortcutsHelp;
-            }
-            if c.eq_ignore_ascii_case("\\") {
-                return Message::ToggleSplitView;
-            }
             // Only reach here when no text field or editor captured them;
             // `tree_clipboard_op` ignores them unless the tree has focus.
             if !modifiers.shift() && !modifiers.alt() {
@@ -285,10 +222,12 @@ fn tree_focus_events(event: iced::Event, _status: iced::event::Status, _window: 
 }
 
 pub fn subscription(state: &State) -> iced::Subscription<Message> {
-    let mut subs = vec![
-        iced::keyboard::listen().map(global_keys),
-        iced::window::events().map(window_events),
-    ];
+    let mut subs = vec![iced::window::events().map(window_events)];
+    subs.push(if recording_shortcut(state).is_some() {
+        iced::event::listen_with(record_shortcut_events)
+    } else {
+        iced::keyboard::listen().with(state.keymap.clone()).map(global_keys)
+    });
     // The caret blink is the one timer that used to run forever, waking the
     // app and rebuilding `view()` twice a second even in the background.
     // Only blink while a window actually has focus.
@@ -435,6 +374,9 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     }
     if state.problems_panel_resizing {
         subs.push(iced::event::listen_with(problems_panel_resize_events));
+    }
+    if state.dock_resizing {
+        subs.push(iced::event::listen_with(dock_resize_events));
     }
     if state.references_panel_resizing {
         subs.push(iced::event::listen_with(references_panel_resize_events));

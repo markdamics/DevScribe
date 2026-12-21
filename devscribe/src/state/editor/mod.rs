@@ -12,12 +12,14 @@ mod popups;
 mod text_utils;
 mod layout;
 mod disk;
+mod file_rules;
 mod files;
 mod markdown;
 mod tabs;
 mod find_scroll;
 mod panes;
 mod open;
+mod line_markers;
 mod lsp_glue;
 mod folding;
 mod md_format;
@@ -25,12 +27,14 @@ mod md_live;
 
 pub use text_utils::*;
 pub use layout::*;
+pub use file_rules::*;
 pub use files::*;
 pub use markdown::*;
 pub use tabs::*;
 pub use find_scroll::*;
 pub use panes::*;
 pub use open::*;
+pub use line_markers::*;
 pub use lsp_glue::*;
 pub use md_format::MdFormat;
 pub use md_live::{LineShape, MdLive, MdRole, MdStyle, ROW_UNITS};
@@ -591,6 +595,9 @@ pub struct EditorState {
     /// Whether the user was already told that the file changed on disk under
     /// their unsaved edits (`notify_disk_conflict`).
     pub disk_conflict_notified: bool,
+    line_markers_cache: LineMarkersCache,
+    /// What the project's `.editorconfig` files say about this file.
+    pub config: devscribe_core::editorconfig::EditorConfig,
 }
 
 /// `EditorState::semantic`: the server's semantic tokens converted to

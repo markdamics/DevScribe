@@ -779,7 +779,7 @@ fn actions_menu_items(state: &State, p: Palette) -> Vec<Element<'static, Message
 
     let mut context_rows: Vec<Element<'static, Message>> = vec![actions_section_label("CONTEXT", p)];
     context_rows.extend(quick_context_rows(state, true, p));
-    context_rows.push(action_row("Attach file\u{2026}", Some("\u{2318}U".to_string()), Message::ChatAttachFileDialog, p));
+    context_rows.push(action_row("Attach file\u{2026}", state.keymap.chord(crate::keymap::ShortcutAction::ChatAttach).map(|c| c.label()), Message::ChatAttachFileDialog, p));
     context_rows.push(action_row("Mention file from this project\u{2026}", Some("@".to_string()), Message::ChatMentionFileDialog, p));
     context_rows.push(action_row("Clear conversation", None, Message::ChatNewSession, p));
 
@@ -885,6 +885,7 @@ pub fn actions_menu(state: &State, p: Palette) -> Option<Element<'static, Messag
     if state.references_open {
         bottom += state.references_panel_height;
     }
+    bottom += crate::state::dock_space(state);
 
     let menu = container(column(actions_menu_items(state, p)).spacing(2.0).padding(6.0))
     .width(Length::Fixed(280.0))

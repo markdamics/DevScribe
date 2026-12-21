@@ -6,11 +6,17 @@ use std::path::Path;
 
 use crate::color::color;
 use crate::fonts;
+use crate::keymap::{Chord, ShortcutAction};
 use crate::state::{self, DraftKind, Message, State, TabKey, TabMenuAction, TreeClipOp};
 use crate::widgets;
 
-fn menu_row(label: &'static str, shortcut: &'static str, message: Message, p: Palette) -> Element<'static, Message> {
-    styled_menu_row(label, shortcut, message, color(p.text_strong), p)
+fn menu_row(label: &'static str, shortcut: impl Into<String>, message: Message, p: Palette) -> Element<'static, Message> {
+    styled_menu_row(label, shortcut.into(), message, color(p.text_strong), p)
+}
+
+/// How a shortcut that can't be changed is written on this platform.
+fn fixed(chord: &str) -> String {
+    Chord::parse(chord).map(|c| c.label()).unwrap_or_default()
 }
 
 /// "Delete"'s own row, in `status_danger` rather than the normal text
@@ -19,12 +25,12 @@ fn menu_row(label: &'static str, shortcut: &'static str, message: Message, p: Pa
 /// danger-tinted UI (e.g. the sidebar's `Deleted` change badge) already
 /// does.
 fn danger_menu_row(label: &'static str, message: Message, p: Palette) -> Element<'static, Message> {
-    styled_menu_row(label, "", message, color(p.status_danger), p)
+    styled_menu_row(label, String::new(), message, color(p.status_danger), p)
 }
 
 fn styled_menu_row(
     label: &'static str,
-    shortcut: &'static str,
+    shortcut: String,
     message: Message,
     text_color: iced::Color,
     p: Palette,
@@ -114,6 +120,7 @@ fn clamp_menu_origin(x: f32, y: f32, width: f32, height: f32, window_width: f32,
 pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
     let ctx = state.ctx_menu.as_ref()?;
 
+    let keys = |action| state.keymap.label(action);
     let target_label = ctx
         .target
         .as_ref()
@@ -136,18 +143,18 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
                 .size(crate::text_scale::px(13.0))
                 .color(color(p.text_muted))
                 .into(),
-            menu_row("New file", "\u{2318}N", Message::BeginDraftIn(DraftKind::NewFile, dir.clone()), p),
-            menu_row("New folder", "\u{21e7}\u{2318}N", Message::BeginDraftIn(DraftKind::NewFolder, dir.clone()), p),
+            menu_row("New file", keys(ShortcutAction::NewFile), Message::BeginDraftIn(DraftKind::NewFile, dir.clone()), p),
+            menu_row("New folder", keys(ShortcutAction::NewFolder), Message::BeginDraftIn(DraftKind::NewFolder, dir.clone()), p),
             widgets::hline(color(p.border_hairline)),
         ];
         let paste = state.tree_clipboard.as_ref().map(|clip| {
             let verb = if clip.cut { "Paste (move)" } else { "Paste" };
-            menu_row(verb, "\u{2318}V", Message::TreeClipboard(TreeClipOp::Paste, Some(dir.clone())), p)
+            menu_row(verb, fixed("Ctrl+V"), Message::TreeClipboard(TreeClipOp::Paste, Some(dir.clone())), p)
         });
         match ctx.target.clone() {
             Some(target) => {
-                rows.push(menu_row("Cut", "\u{2318}X", Message::TreeClipboard(TreeClipOp::Cut, Some(target.clone())), p));
-                rows.push(menu_row("Copy", "\u{2318}C", Message::TreeClipboard(TreeClipOp::Copy, Some(target.clone())), p));
+                rows.push(menu_row("Cut", fixed("Ctrl+X"), Message::TreeClipboard(TreeClipOp::Cut, Some(target.clone())), p));
+                rows.push(menu_row("Copy", fixed("Ctrl+C"), Message::TreeClipboard(TreeClipOp::Copy, Some(target.clone())), p));
                 rows.extend(paste);
                 rows.push(menu_row("Duplicate", "", Message::TreeDuplicate(target.clone()), p));
                 rows.push(widgets::hline(color(p.border_hairline)));
@@ -157,6 +164,10 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
                 rows.push(widgets::hline(color(p.border_hairline)));
                 rows.push(menu_row("Open terminal here", "", Message::OpenTerminalAt(target.clone()), p));
                 rows.push(menu_row("Reveal in file manager", "", Message::RevealInFileManager(target.clone()), p));
+                if state.repo.is_some() && target.is_file() {
+                    let message = Message::History(state::HistoryMsg::Open(Some(target.clone())));
+                    rows.push(menu_row("File history", "", message, p));
+                }
                 if !target.is_dir() {
                     rows.push(menu_row("Open in New Window", "", Message::OpenInNewWindow(target.clone()), p));
                 }
@@ -232,29 +243,29 @@ pub fn editor_menu_view(state: &State, p: Palette) -> Option<Element<'static, Me
         rows.push(menu_row("Rename Symbol\u{2026}", "", Message::BeginRenameSymbol, p));
         rows.push(menu_row(
             "Go to Definition",
-            "\u{2318}Click",
+            format!("{}Click", fixed("Ctrl+X").trim_end_matches('X')),
             Message::GoToDefinition { line: menu.line, col: menu.col },
             p,
         ));
         rows.push(menu_row(
             "Peek Definition",
-            "\u{2325}F12",
+            state.keymap.label(ShortcutAction::PeekDefinition),
             Message::PeekDefinition { line: menu.line, col: menu.col },
             p,
         ));
         rows.push(menu_row(
             "Find All References",
-            "\u{21e7}F12",
+            state.keymap.label(ShortcutAction::FindReferences),
             Message::FindReferences { line: menu.line, col: menu.col },
             p,
         ));
         rows.push(menu_row(
             "Quick Fix\u{2026}",
-            "Ctrl+.",
+            state.keymap.label(ShortcutAction::CodeActions),
             Message::ShowCodeActions { line: menu.line, col: menu.col },
             p,
         ));
-        rows.push(menu_row("Format Document", "\u{21e7}\u{2325}F", Message::FormatDocument, p));
+        rows.push(menu_row("Format Document", state.keymap.label(ShortcutAction::Format), Message::FormatDocument, p));
         rows.push(widgets::hline(color(p.border_hairline)));
     }
     // Roadmap item 14 — a pure client-side text operation, so this doesn't
@@ -412,12 +423,12 @@ pub fn tab_menu_view(state: &State, p: Palette) -> Option<Element<'static, Messa
         TabKey::File(path) | TabKey::Diff(path) => {
             state::find_editor(state, path).is_some_and(|e| e.document.path().is_some())
         }
-        TabKey::Search | TabKey::Chat => false,
+        TabKey::History(_) | TabKey::Search | TabKey::Chat => false,
     };
     let is_last = state.open_tabs.last().is_some_and(|t| &t.key() == key);
 
     let mut rows: Vec<Element<'static, Message>> = vec![
-        menu_row("Close", "\u{2318}W", act(TabMenuAction::Close), p),
+        menu_row("Close", state.keymap.label(ShortcutAction::CloseTab), act(TabMenuAction::Close), p),
         menu_row("Close Others", "", act(TabMenuAction::CloseOthers), p),
     ];
     if !is_last {

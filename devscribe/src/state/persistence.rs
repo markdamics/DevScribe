@@ -48,16 +48,18 @@ pub(super) fn persist_settings(state: &State) {
         chat_panel_width: state.chat_panel_width,
         problems_panel_height: state.problems_panel_height,
         references_panel_height: state.references_panel_height,
+        dock_height: state.dock_height,
         tab_size: state.tab_size,
         show_line_numbers: state.show_line_numbers,
         word_wrap: state.word_wrap,
         bracket_pair_colorization: state.bracket_pair_colorization,
         inlay_hints_disabled_languages: state.inlay_hints_disabled_languages.clone(),
+        shortcuts: state.keymap.to_settings(),
     });
 }
 
 /// Builds the persisted-session shape (`session::Session`) from the live
-/// `State` — the inverse of `restore_session`. `TabKey::Search`/`TabKey::Chat`
+/// `State` — the inverse of `restore_session`. `TabKey::Search`/`TabKey::Chat`/`TabKey::History`
 /// and untitled scratch buffers (`EditorState.document.path().is_none()`)
 /// are never recorded — see `session::Session`'s doc for why.
 pub(super) fn capture_session(state: &State) -> session::Session {
@@ -78,12 +80,13 @@ pub(super) fn capture_session(state: &State) -> session::Session {
             OpenTab::Diff(path) => {
                 Some(session::SessionTab { path: path.clone(), is_diff: true, cursor_line: 0, cursor_col: 0, pinned: false })
             }
+            OpenTab::History(_) => None,
         })
         .collect();
     let active_tab = state.active_tab.as_ref().and_then(|active| match active {
         TabKey::File(path) => open_tabs.iter().position(|t| !t.is_diff && &t.path == path),
         TabKey::Diff(path) => open_tabs.iter().position(|t| t.is_diff && &t.path == path),
-        TabKey::Search | TabKey::Chat => None,
+        TabKey::History(_) | TabKey::Search | TabKey::Chat => None,
     });
     session::Session {
         open_tabs,
@@ -97,6 +100,7 @@ pub(super) fn capture_session(state: &State) -> session::Session {
         chat_tab_open: state.chat_tab_open,
         chat_tab_active: state.active_tab == Some(TabKey::Chat),
         last_find_query: state.last_find_query.clone(),
+        task_command: state.tasks.input.clone(),
     }
 }
 
@@ -183,5 +187,6 @@ pub(super) fn restore_session(state: &mut State) {
         touch_tab_mru(state, &TabKey::Chat);
     }
     state.last_find_query = session.last_find_query;
+    state.tasks.input = session.task_command;
     state.restoring_session = false;
 }

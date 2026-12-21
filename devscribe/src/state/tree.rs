@@ -483,7 +483,7 @@ pub fn rename_open_tabs_under(state: &mut State, old: &Path, new: &Path) {
         .open_tabs
         .iter()
         .filter_map(|t| match t.key() {
-            TabKey::File(p) | TabKey::Diff(p) => Some(p),
+            TabKey::File(p) | TabKey::Diff(p) | TabKey::History(p) => Some(p),
             TabKey::Search | TabKey::Chat => None,
         })
         .filter(|p| p.starts_with(old))

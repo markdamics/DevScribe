@@ -83,6 +83,7 @@ pub enum Message {
     SetEditorLanguage(Option<syntax::Language>),
     /// Clicked the status bar's encoding indicator.
     ToggleEncodingInfo,
+    Encoding(EncodingMsg),
     /// Clicked a diagnostic row in the Problems dock panel — opens (or
     /// focuses) `path` and moves the cursor to the diagnostic's start
     /// position, same as clicking a location in any other editor's problems
@@ -334,6 +335,11 @@ pub enum Message {
     /// Runs the code action at this index of `State::code_actions`' list
     /// (Enter, or a click on its row).
     RunCodeAction(usize),
+    /// A button on a conflict's first line — see `resolve_conflict_at`.
+    ResolveConflict { line: usize, resolution: devscribe_core::conflict::Resolution, pane: Pane },
+    NextConflict,
+    /// The gutter's run button on a test's line.
+    RunTest { line: usize, pane: Pane },
     EditorMove { dir: Direction, extend: bool, pane: Pane },
     /// A left-button press or drag-move over the canvas — also the plain
     /// (non-double/triple) click path. `extend: true` both for shift-click
@@ -458,6 +464,7 @@ pub enum Message {
     /// A background search (`start_search`) finished — applied only if
     /// its query still matches `state.search_query`; see `SearchOutcome`.
     SearchCompleted(SearchOutcome),
+    Search(SearchMsg),
     SearchResultSelected { path: PathBuf, line: usize, col: usize },
     TogglePalette,
     /// `Ctrl+G` — opens the command palette pre-filled with `:`, ready for a
@@ -807,6 +814,11 @@ pub enum Message {
     BranchesLoaded(Result<Vec<String>, String>),
     SwitchBranch(String),
     /// The header's ▼ / ▲ counters.
+    Commit(CommitMsg),
+    Dock(DockMsg),
+    Shortcut(ShortcutMsg),
+    Task(TaskMsg),
+    History(HistoryMsg),
     GitPull,
     GitPush,
     GitOpDone(Result<String, String>),

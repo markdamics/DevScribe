@@ -118,7 +118,7 @@ fn drafts_and_pending_delete_get_their_own_rows() {
 fn folders_take_the_git_status_of_their_contents() {
     let project = Project::new("dirgit");
     let mut state = project.state();
-    let entry = |path: PathBuf, kind| ChangesEntry { path, kind, insertions: 0, deletions: 0 };
+    let entry = |path: PathBuf, kind| ChangesEntry { path, kind, insertions: 0, deletions: 0, staged: false, unstaged: true };
     state.changed_files = vec![
         entry(project.root.join("a/b/c/deep.rs"), ChangeKind::Added),
         entry(project.root.join("src/main.rs"), ChangeKind::Added),

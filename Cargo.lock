@@ -654,6 +654,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chardetng"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14b8f0b65b7b08ae3c8187e8d77174de20cb6777864c6b832d8ad365999cf1ea"
+dependencies = [
+ "cfg-if",
+ "encoding_rs",
+ "memchr",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1006,7 +1017,7 @@ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
 name = "devscribe"
-version = "1.5.4"
+version = "1.6.1"
 dependencies = [
  "devscribe-core",
  "dirs 6.0.0",
@@ -1033,17 +1044,22 @@ dependencies = [
 
 [[package]]
 name = "devscribe-core"
-version = "1.5.4"
+version = "1.6.1"
 dependencies = [
  "async-lsp",
  "async-process",
+ "chardetng",
  "dirs 5.0.1",
+ "encoding_rs",
  "futures",
  "gix",
+ "globset",
  "ignore",
  "memchr",
  "notify",
+ "regex",
  "ropey",
+ "rustix 1.1.4",
  "serde_json",
  "similar",
  "tokio",

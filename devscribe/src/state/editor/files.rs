@@ -60,6 +60,7 @@ pub fn save_file_now(state: &mut State, path: &Path) -> bool {
 /// Writes the open buffer for `path` to disk whatever is there now, with a
 /// toast either way. Returns whether that worked.
 pub fn write_file(state: &mut State, path: &Path) -> bool {
+    follow_save_rules(state, path, false);
     let Some(editor) = find_editor_mut(state, path) else {
         return false;
     };
@@ -94,10 +95,13 @@ pub fn request_format(state: &mut State, path: &Path, save_after: bool) -> Optio
     // The server must format the text on screen, not what it last heard.
     flush_pending_edits(state);
     let uri = lsp_uri(path)?;
-    let tab_size = u32::from(state.tab_size.max(1));
     let editor = find_editor(state, path)?;
+    let tab_size = u32::from(editor.indent_width(state.tab_size).max(1));
     let edit_seq = editor.edit_seq();
-    let insert_spaces = !indents_with_tabs(&editor.document);
+    let insert_spaces = match editor.config.indent_style {
+        Some(style) => style == devscribe_core::editorconfig::IndentStyle::Space,
+        None => !indents_with_tabs(&editor.document),
+    };
     lsp_sender_for(state, path)?
         .try_send(LspCommand::Formatting { uri, tab_size, insert_spaces })
         .ok()?;
@@ -238,6 +242,10 @@ pub fn save_all_dirty_files(state: &mut State) {
             notify_disk_conflict(state, path);
             continue;
         }
+        follow_save_rules(state, path, true);
+        let Some(editor) = find_editor_mut(state, path) else {
+            continue;
+        };
         match editor.save() {
             Ok(()) => saved += 1,
             Err(err) => {

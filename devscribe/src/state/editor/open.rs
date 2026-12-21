@@ -33,6 +33,8 @@ pub fn message_pane(message: &Message) -> Option<Pane> {
         | Message::MarkdownToggleToc { pane }
         | Message::OpenMarkdownLink { pane, .. }
         | Message::ToggleFold { pane, .. }
+        | Message::ResolveConflict { pane, .. }
+        | Message::RunTest { pane, .. }
         | Message::FoldAtCursor { pane }
         | Message::UnfoldAtCursor { pane } => Some(pane),
         _ => None,
@@ -60,12 +62,13 @@ pub fn find_editor_mut<'a>(state: &'a mut State, path: &Path) -> Option<&'a mut 
 /// Unconditional: callers that must not clobber in-progress local edits
 /// (see `reload_editor_from_disk`) check `is_dirty()` themselves first.
 pub fn rebuild_editor_from_disk(state: &mut State, path: &Path) {
-    if find_editor(state, path).is_none() {
-        return;
+    if let Some(Ok(document)) = find_editor(state, path).map(|editor| editor.document.reread()) {
+        replace_document(state, path, document);
     }
-    let Ok(document) = Document::open(path) else {
-        return;
-    };
+}
+
+/// Starts `path`'s open editor over with `document`, keeping its view.
+pub(super) fn replace_document(state: &mut State, path: &Path, document: Document) {
     if let Some(editor) = find_editor_mut(state, path) {
         // The user's chosen view (Markdown source vs. preview, JSON text vs.
         // tree, TOC panel) is a property of the tab, not of the file's
@@ -76,6 +79,7 @@ pub fn rebuild_editor_from_disk(state: &mut State, path: &Path) {
         let json_text_mode = editor.json_text_mode;
         let view = editor.view_snapshot();
         *editor = EditorState::new(document, path.to_path_buf());
+        editor.refresh_config();
         editor.restore_view(view);
         editor.markdown_text_mode = markdown_text_mode;
         editor.markdown_toc_open = markdown_toc_open;
@@ -104,7 +108,11 @@ pub fn reload_editor_from_disk(state: &mut State, path: &Path) {
         }
         return;
     }
-    if Document::open(path).is_ok_and(|on_disk| on_disk.text() == editor.document.text()) {
+    if let Ok(on_disk) = editor.document.reread()
+        && on_disk.text() == editor.document.text()
+    {
+        // It may have been converted to another encoding.
+        editor.document.copy_encoding(&on_disk);
         return;
     }
     rebuild_editor_from_disk(state, path);
@@ -126,7 +134,7 @@ pub fn discard_change(state: &mut State, path: PathBuf) {
     let result = match kind {
         // Not in `HEAD`, so there would be no way back from deleting it.
         ChangeKind::Added | ChangeKind::Untracked => Some(move_to_trash(&path)),
-        ChangeKind::Modified | ChangeKind::Deleted => {
+        ChangeKind::Modified | ChangeKind::Deleted | ChangeKind::Conflicted => {
             state.repo.as_ref().map(|repo| repo.discard_file(&path, kind).map_err(|err| err.to_string()))
         }
     };
@@ -241,6 +249,19 @@ pub fn open_or_focus_file(state: &mut State, path: PathBuf) {
     persist_session(state);
 }
 
+/// Opens `path` with the cursor at `pos`, scrolled into view. Whatever list
+/// this was picked from stays open: going through several entries one after
+/// another is the common case.
+pub fn jump_to_location(state: &mut State, path: PathBuf, pos: CursorPos) -> iced::Task<Message> {
+    open_or_focus_file(state, path.clone());
+    if let Some(editor) = find_editor_mut(state, &path) {
+        // The list can be older than the file.
+        let line = pos.line.min(editor.document.line_count().saturating_sub(1));
+        editor.click(line, pos.col.min(editor.document.line_len_chars(line)), false);
+    }
+    scroll_cursor_into_view(state, leader_pane(state))
+}
+
 /// The "make sure it has a tab" half of `open_or_focus_file`, without
 /// showing it in any pane. Returns whether `path` is now open as a tab.
 pub(super) fn open_file_tab(state: &mut State, path: &Path) -> bool {
@@ -253,10 +274,10 @@ pub(super) fn open_file_tab(state: &mut State, path: &Path) -> bool {
     if state.open_tabs.iter().any(|t| t.key() == key) {
         return true;
     }
-    let Ok(document) = Document::open(path) else {
+    let Ok(editor) = EditorState::open(path) else {
         return false;
     };
-    state.open_tabs.push(OpenTab::File(Box::new(EditorState::new(document, path.to_path_buf()))));
+    state.open_tabs.push(OpenTab::File(Box::new(editor)));
     // Not while restoring a session at startup — every restored tab
     // goes through this same "not already open" branch in one tight
     // loop, and none of them should animate in; only a tab opened by a
@@ -281,8 +302,8 @@ pub fn ensure_file_open(state: &mut State, path: &Path) {
     if state.open_tabs.iter().any(|t| t.key() == key) {
         return;
     }
-    if let Ok(document) = Document::open(path) {
-        state.open_tabs.push(OpenTab::File(Box::new(EditorState::new(document, path.to_path_buf()))));
+    if let Ok(editor) = EditorState::open(path) {
+        state.open_tabs.push(OpenTab::File(Box::new(editor)));
         send_did_open_for(state, path);
         send_copilot_did_open_for(state, path);
         recompute_diff_for(state, path);

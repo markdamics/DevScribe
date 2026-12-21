@@ -204,7 +204,7 @@ pub fn close_saved_tabs(state: &mut State) {
         .iter()
         .filter(|tab| match tab {
             OpenTab::File(editor) => !editor.document.is_dirty(),
-            OpenTab::Diff(_) => true,
+            OpenTab::Diff(_) | OpenTab::History(_) => true,
         })
         .map(OpenTab::key)
         .filter(|key| Some(key) != keep_active.as_ref() && Some(key) != keep_split.as_ref() && !is_tab_pinned(state, key))

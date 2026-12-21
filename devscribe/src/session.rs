@@ -77,6 +77,9 @@ pub struct Session {
     /// for the same reason as the `chat_*` fields above.
     #[serde(default)]
     pub last_find_query: String,
+    /// The command last typed into the task panel.
+    #[serde(default)]
+    pub task_command: String,
 }
 
 fn sessions_dir() -> Option<PathBuf> {
