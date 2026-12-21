@@ -10,8 +10,8 @@ use crate::keymap::{Chord, ShortcutAction};
 use crate::state::{self, DraftKind, Message, State, TabKey, TabMenuAction, TreeClipOp};
 use crate::widgets;
 
-fn menu_row(label: &'static str, shortcut: impl Into<String>, message: Message, p: Palette) -> Element<'static, Message> {
-    styled_menu_row(label, shortcut.into(), message, color(p.text_strong), p)
+fn menu_row(label: impl Into<String>, shortcut: impl Into<String>, message: Message, p: Palette) -> Element<'static, Message> {
+    styled_menu_row(label.into(), shortcut.into(), message, color(p.text_strong), p)
 }
 
 /// How a shortcut that can't be changed is written on this platform.
@@ -24,12 +24,12 @@ fn fixed(chord: &str) -> String {
 /// from New file/New folder/Rename/Copy path the way the mockup's other
 /// danger-tinted UI (e.g. the sidebar's `Deleted` change badge) already
 /// does.
-fn danger_menu_row(label: &'static str, message: Message, p: Palette) -> Element<'static, Message> {
-    styled_menu_row(label, String::new(), message, color(p.status_danger), p)
+fn danger_menu_row(label: impl Into<String>, message: Message, p: Palette) -> Element<'static, Message> {
+    styled_menu_row(label.into(), String::new(), message, color(p.status_danger), p)
 }
 
 fn styled_menu_row(
-    label: &'static str,
+    label: String,
     shortcut: String,
     message: Message,
     text_color: iced::Color,
@@ -277,7 +277,26 @@ pub fn editor_menu_view(state: &State, p: Palette) -> Option<Element<'static, Me
         rows.push(menu_row("Organize Imports", "", Message::OrganizeImports, p));
         rows.push(widgets::hline(color(p.border_hairline)));
     }
-    rows.push(menu_row("Search Symbol in Project\u{2026}", "", Message::SearchSymbolInProject, p));
+    if state.app_mode == state::AppMode::Markdown {
+        // Notes: spelling suggestions for the word under the click, else a
+        // couple of note actions.
+        if let Some(spell) = state.spell_menu.as_ref() {
+            if spell.suggestions.is_empty() {
+                rows.push(menu_row("No suggestions", "", Message::Noop, p));
+            }
+            for suggestion in &spell.suggestions {
+                rows.push(menu_row(suggestion.clone(), "", Message::SpellReplace(suggestion.clone()), p));
+            }
+            rows.push(widgets::hline(color(p.border_hairline)));
+            rows.push(menu_row(format!("Add \u{201c}{}\u{201d} to dictionary", spell.word), "", Message::SpellAddWord, p));
+        } else {
+            rows.push(menu_row("Rename note\u{2026}", "F2", Message::NotesBeginRename(None), p));
+            rows.push(menu_row("Export as HTML\u{2026}", "", Message::NotesExport(state::ExportFormat::Html), p));
+            rows.push(menu_row("Export as PDF\u{2026}", "", Message::NotesExport(state::ExportFormat::Pdf), p));
+        }
+    } else {
+        rows.push(menu_row("Search Symbol in Project\u{2026}", "", Message::SearchSymbolInProject, p));
+    }
     let row_count = rows.len();
 
     let menu_box = container(column(rows).spacing(2.0).padding(6.0))

@@ -37,6 +37,9 @@ mod git_panel;
 mod leader;
 mod lsp_pool;
 mod notes;
+mod notes_index;
+mod notes_tools;
+mod spell;
 mod sidebar;
 mod message;
 mod palette;
@@ -55,6 +58,9 @@ pub use git_panel::*;
 pub use leader::*;
 pub use lsp_pool::*;
 pub use notes::*;
+pub use notes_index::*;
+pub use notes_tools::*;
+pub use spell::*;
 pub use sidebar::*;
 pub use message::*;
 pub use palette::*;
@@ -244,9 +250,38 @@ pub enum SettingsCategory {
     Toolchains,
     Shortcuts,
     About,
+    /// The Notes window's own page (only shown there).
+    Notes,
 }
 
 impl SettingsCategory {
+    /// The Notes window's categories: its own page, appearance, the editor
+    /// settings that apply to notes, shortcuts, about. No toolchains, git or
+    /// file tree.
+    pub const NOTES: [SettingsCategory; 5] = [
+        SettingsCategory::Notes,
+        SettingsCategory::Explorer,
+        SettingsCategory::Editor,
+        SettingsCategory::Shortcuts,
+        SettingsCategory::About,
+    ];
+
+    pub fn for_mode(mode: AppMode) -> &'static [SettingsCategory] {
+        match mode {
+            AppMode::Code => &Self::ALL,
+            AppMode::Markdown => &Self::NOTES,
+        }
+    }
+
+    /// `label`, except Explorer is "Appearance" in Notes (no explorer
+    /// there).
+    pub fn label_in(self, mode: AppMode) -> &'static str {
+        match (self, mode) {
+            (SettingsCategory::Explorer, AppMode::Markdown) => "Appearance",
+            _ => self.label(),
+        }
+    }
+
     pub const ALL: [SettingsCategory; 5] = [
         SettingsCategory::Explorer,
         SettingsCategory::Editor,
@@ -262,8 +297,16 @@ impl SettingsCategory {
             SettingsCategory::Toolchains => "Toolchains",
             SettingsCategory::Shortcuts => "Shortcuts",
             SettingsCategory::About => "About",
+            SettingsCategory::Notes => "Notes",
         }
     }
+}
+
+/// The settings page actually shown: `settings_category`, unless that
+/// isn't a page this window has (Notes opens on its own page).
+pub fn effective_settings_category(state: &State) -> SettingsCategory {
+    let available = SettingsCategory::for_mode(state.app_mode);
+    if available.contains(&state.settings_category) { state.settings_category } else { available[0] }
 }
 
 /// See `State::quick_open_scope`.
@@ -832,8 +875,40 @@ pub struct State {
     pub notes_entries: Vec<NotesEntry>,
     /// Sidebar folders the user folded shut.
     pub notes_collapsed: HashSet<PathBuf>,
-    /// The sidebar's filter box.
+    /// The sidebar's filter box: note names, `#tag`, and (from two
+    /// characters) a full-text search — see `notes_index`.
     pub notes_filter: String,
+    /// The full-text matches for `notes_filter` (`search_notes_content`).
+    pub notes_hits: Vec<NotesHit>,
+    /// Tags and links of every note in the folder, rebuilt in the
+    /// background after each scan (`reindex_notes`), and a counter bumped
+    /// with each new index.
+    pub notes_index: NotesIndex,
+    pub notes_index_generation: u64,
+    /// The backlinks panel (toolbar "Links"), its contents, and the
+    /// (note, index generation) they were computed for.
+    pub notes_links_open: bool,
+    pub notes_backlinks: Vec<Backlink>,
+    pub notes_backlinks_key: Option<(Option<PathBuf>, u64)>,
+    /// The sidebar's TAGS section folded open.
+    pub notes_tags_open: bool,
+    /// A note being renamed in the sidebar.
+    pub notes_rename: Option<NotesRename>,
+    /// Focus mode (F11): the note alone, full screen.
+    pub notes_focus: bool,
+    /// The toolbar dropdown that's open, if any.
+    pub notes_menu: Option<NotesMenu>,
+    /// Spell checking in Notes (persisted), its dictionary once loaded,
+    /// the personal word list, and the right-click menu's suggestions.
+    pub notes_spellcheck: bool,
+    pub spell_dict: Option<SpellDict>,
+    pub spell_loading: bool,
+    pub spell_personal: std::collections::BTreeSet<String>,
+    pub spell_menu: Option<SpellMenu>,
+    /// The optional AI helpers (persisted switch, off by default) and the
+    /// AI panel.
+    pub notes_ai_enabled: bool,
+    pub notes_ai: NotesAi,
     /// Where Split's editor and preview were last lined up — see
     /// `notes::MdScrollSync`.
     pub md_scroll_sync: MdScrollSync,
@@ -1235,6 +1310,23 @@ impl Default for State {
             notes_entries: Vec::new(),
             notes_collapsed: HashSet::new(),
             notes_filter: String::new(),
+            notes_hits: Vec::new(),
+            notes_index: NotesIndex::default(),
+            notes_index_generation: 0,
+            notes_links_open: false,
+            notes_backlinks: Vec::new(),
+            notes_backlinks_key: None,
+            notes_tags_open: true,
+            notes_rename: None,
+            notes_focus: false,
+            notes_menu: None,
+            notes_spellcheck: settings.notes_spellcheck,
+            spell_dict: None,
+            spell_loading: false,
+            spell_personal: Default::default(),
+            spell_menu: None,
+            notes_ai_enabled: settings.notes_ai,
+            notes_ai: NotesAi::default(),
             md_scroll_sync: MdScrollSync::default(),
             tab_size: settings.tab_size,
             show_line_numbers: settings.show_line_numbers,
@@ -1328,6 +1420,13 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
     }
     // Split's preview follows the editor however the editor got scrolled.
     task = iced::Task::batch([task, sync_preview_to_editor(state)]);
+    // Notes: backlinks follow the active note, spelling follows settled
+    // edits, and the dictionary loads the first time it's needed.
+    if state.app_mode == AppMode::Markdown {
+        refresh_backlinks(state);
+        refresh_spelling(state);
+        task = iced::Task::batch([task, ensure_spell_dict(state)]);
+    }
     // The tree follows the active file (when that setting is on).
     if let Some(path) = active_file_path(state)
         && active_file_before.as_ref() != Some(&path)
@@ -1546,7 +1645,117 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         Message::NotesFolderScanned(root, entries) => {
             if state.notes_folder.as_ref() == Some(&root) {
                 state.notes_entries = entries;
+                return reindex_notes(state);
             }
+        }
+        Message::NotesIndexed(root, index) => {
+            if state.notes_folder == root {
+                state.notes_index = *index;
+                state.notes_index_generation += 1;
+            }
+        }
+        Message::NotesSearchResults(query, hits) => {
+            if state.notes_filter.trim() == query {
+                state.notes_hits = hits;
+            }
+        }
+        Message::NotesOpenHit(path, line, col) => {
+            open_notes(state, vec![path.clone()]);
+            persist_session(state);
+            let path = path.canonicalize().unwrap_or(path);
+            if let Some(editor) = find_editor_mut(state, &path) {
+                let line = line.min(editor.document.line_count().saturating_sub(1));
+                editor.cursor = CursorPos { line, col: col.min(editor.document.line_len_chars(line)) };
+                editor.selection_anchor = None;
+            }
+            if state.md_layout == MdLayout::Preview {
+                set_md_layout(state, MdLayout::Split);
+            }
+            request_pane_focus(state, Pane::Primary);
+            let (font_size, word_wrap) = (state.editor_font_size, state.word_wrap);
+            if let Some(editor) = find_editor_mut(state, &path) {
+                let line = editor.cursor.line;
+                return center_line_in_viewport(editor, font_size, word_wrap, line);
+            }
+        }
+        Message::NotesFilterTag(tag) => {
+            state.notes_filter = format!("#{tag}");
+            state.notes_hits.clear();
+            if !state.notes_sidebar_open {
+                return toggle_notes_sidebar(state);
+            }
+        }
+        Message::NotesToggleTags => state.notes_tags_open = !state.notes_tags_open,
+        Message::NotesToggleLinks => {
+            state.notes_links_open = !state.notes_links_open;
+            state.notes_backlinks_key = None;
+            if state.notes_links_open && state.notes_index.notes.is_empty() {
+                return reindex_notes(state);
+            }
+        }
+        Message::NotesBeginRename(path) => return begin_note_rename(state, path),
+        Message::NotesRenameChanged(name) => {
+            if let Some(rename) = state.notes_rename.as_mut() {
+                rename.name = name;
+            }
+        }
+        Message::NotesCommitRename => return commit_note_rename(state),
+        Message::NotesDaily => return open_daily_note(state),
+        Message::NotesNewFromTemplate(path) => return new_note_from_template(state, &path),
+        Message::NotesOpenTemplatesFolder => return open_templates_folder(state),
+        Message::NotesToggleMenu(menu) => {
+            state.notes_menu = if state.notes_menu == Some(menu) { None } else { Some(menu) };
+        }
+        Message::NotesExport(format) => return begin_export(state, format),
+        Message::NotesExportTo(format, Some(out)) => return run_export(state, format, out),
+        Message::NotesExportTo(_, None) => {}
+        Message::NotesExportDone(Ok(path)) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            push_toast(state, ToastKind::Success, format!("Exported {name}"));
+        }
+        Message::NotesExportDone(Err(err)) => push_toast(state, ToastKind::Error, format!("Export failed: {err}")),
+        Message::NotesToggleFocus => return toggle_focus_mode(state),
+        Message::MdToggleTask { pane, index } => return toggle_task(state, pane, index),
+        Message::MdPasteAttachment { pane, attachment } => match attachment {
+            Some(ClipboardAttachment::Image(bytes, ext)) => return paste_image(state, pane, &bytes, ext),
+            Some(ClipboardAttachment::Files(files)) => return attach_files(state, pane, &files),
+            None => {
+                return iced::clipboard::read().map(move |text| Message::EditorPasteWithText { text, pane });
+            }
+        },
+        Message::FileDropped(path) => return drop_file(state, path),
+        Message::SpellDictLoaded(result) => {
+            state.spell_loading = false;
+            match result {
+                Ok(dict) => {
+                    state.spell_dict = Some(dict);
+                    invalidate_spelling(state);
+                }
+                Err(err) => crate::logging::error(format!("spell check unavailable: {err}")),
+            }
+        }
+        Message::SpellReplace(word) => return spell_replace(state, word),
+        Message::SpellAddWord => spell_add_word(state),
+        Message::ToggleSpellcheck => return toggle_spellcheck(state),
+        Message::ToggleNotesAi => {
+            state.notes_ai_enabled = !state.notes_ai_enabled;
+            if !state.notes_ai_enabled {
+                state.notes_ai = NotesAi::default();
+            }
+            persist_settings(state);
+        }
+        Message::NotesAiStart(action) => return start_ai(state, action),
+        Message::NotesAiQuestionChanged(question) => state.notes_ai.question = question,
+        Message::NotesAiSubmit => return run_ai(state),
+        Message::NotesAiResult(generation, result) => {
+            if generation == state.notes_ai.generation {
+                state.notes_ai.busy = false;
+                state.notes_ai.output = Some(result);
+            }
+        }
+        Message::NotesAiApply => return apply_ai_output(state),
+        Message::NotesAiClose => {
+            state.notes_ai = NotesAi { generation: state.notes_ai.generation + 1, ..NotesAi::default() };
         }
         Message::NotesFolderChanged(events) => return notes_folder_changed(state, &events),
         Message::NotesRescan => return rescan_notes_folder(state),
@@ -1555,7 +1764,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 state.notes_collapsed.insert(path);
             }
         }
-        Message::NotesFilterChanged(filter) => state.notes_filter = filter,
+        Message::NotesFilterChanged(filter) => {
+            state.notes_filter = filter;
+            return search_notes_content(state);
+        }
         Message::NotesOpenFile(path) => {
             open_notes(state, vec![path]);
             persist_session(state);
@@ -2186,7 +2398,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     // Anything else (space, punctuation, a pasted chunk with
                     // any of those in it, ...) closes it: none of that can
                     // ever be part of an identifier the popup would match.
-                    if editor.completions_active() && !is_word_text(&text) {
+                    if editor.completions_active() && !is_word_text(&text) && !continues_wikilink_completion(editor, &text) {
                         editor.close_completions();
                     }
                     editor.clear_hover();
@@ -2210,6 +2422,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 if pane == Pane::Primary {
                     maybe_trigger_completion(state, &path, &text);
                     maybe_trigger_signature_help(state, &path, &text);
+                    maybe_trigger_wikilink_completion(state, &path);
                 }
                 return scroll_cursor_into_view(state, pane);
             }
@@ -2220,7 +2433,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 if let Some(editor) = find_editor_mut(state, &path) {
                     // Same stale-popup-closing rule as `EditorInsertText`.
                     let text = ch.to_string();
-                    if editor.completions_active() && !is_word_text(&text) {
+                    if editor.completions_active() && !is_word_text(&text) && !continues_wikilink_completion(editor, &text) {
                         editor.close_completions();
                     }
                     editor.clear_hover();
@@ -2231,6 +2444,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 if pane == Pane::Primary {
                     maybe_trigger_completion(state, &path, &ch.to_string());
                     maybe_trigger_signature_help(state, &path, &ch.to_string());
+                    maybe_trigger_wikilink_completion(state, &path);
                 }
                 return scroll_cursor_into_view(state, pane);
             }

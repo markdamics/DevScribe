@@ -171,6 +171,8 @@ fn toc_panel<'a>(pane: Pane, headings: &'a [MarkdownHeading], p: Palette) -> Ele
 enum PreviewMsg {
     Link(markdown::Uri),
     Copy(String),
+    /// The Nth task checkbox in document order was clicked.
+    Task(usize),
 }
 
 /// Prose font: the system's proportional sans-serif, the way GitHub (and
@@ -397,6 +399,10 @@ struct PreviewViewer<'a> {
     /// How many centered regions (`<div align="center">`, a centered
     /// `<td>`) enclose what's being rendered; see `with_centering`.
     center_depth: Cell<u32>,
+    /// How many task checkboxes this render has drawn so far — the next
+    /// one's index into `EditorState::markdown_tasks`, which a click
+    /// toggles.
+    next_task: Cell<usize>,
 }
 
 /// A local image's width at 100% zoom, before the pane's own available
@@ -471,16 +477,25 @@ impl<'a> PreviewViewer<'a> {
     /// its own theme's colors), vertically centered on the first line.
     fn task_box(&self, settings: markdown::Settings, done: bool) -> Element<'a, PreviewMsg> {
         let p = self.p;
-        container(checkbox(done).size(settings.text_size.0 * 0.9).style(move |_theme, _status| checkbox::Style {
-            background: if done { color(p.accent_solid).into() } else { color(p.bg_canvas).into() },
-            icon_color: color(p.accent_on),
-            border: Border {
-                color: if done { color(p.accent_solid) } else { color(p.border_strong) },
-                width: 1.0,
-                radius: 3.0.into(),
-            },
-            text_color: None,
-        }))
+        let index = self.next_task.get();
+        self.next_task.set(index + 1);
+        let check = checkbox(done)
+            .size(settings.text_size.0 * 0.9)
+            .on_toggle(move |_| PreviewMsg::Task(index))
+            .style(move |_theme, status| {
+                let hovered = matches!(status, checkbox::Status::Hovered { .. });
+                checkbox::Style {
+                    background: if done { color(p.accent_solid).into() } else { color(p.bg_canvas).into() },
+                    icon_color: color(p.accent_on),
+                    border: Border {
+                        color: if done || hovered { color(p.accent_solid) } else { color(p.border_strong) },
+                        width: if hovered { 1.5 } else { 1.0 },
+                        radius: 3.0.into(),
+                    },
+                    text_color: None,
+                }
+            });
+        container(check)
         .center_y(PROSE_LINE_HEIGHT.to_absolute(settings.text_size))
         .into()
     }
@@ -1062,10 +1077,12 @@ pub fn view_with(editor: &EditorState, pane: Pane, zoom: f32, header: bool, repo
         quote_depth: Cell::new(0),
         list_depth: Cell::new(0),
         center_depth: Cell::new(0),
+        next_task: Cell::new(0),
     };
     let rendered = viewer.blocks(settings, content.items()).map(move |msg| match msg {
         PreviewMsg::Link(url) => Message::OpenMarkdownLink { pane, url },
         PreviewMsg::Copy(code) => Message::CopyText(code),
+        PreviewMsg::Task(index) => Message::MdToggleTask { pane, index },
     });
 
     // GitHub-style reading column: capped width, centered, roomy padding.
@@ -1210,6 +1227,7 @@ mod tests {
             quote_depth: std::cell::Cell::new(0),
             list_depth: std::cell::Cell::new(0),
             center_depth: std::cell::Cell::new(0),
+            next_task: std::cell::Cell::new(0),
         };
         let settings = super::settings(16.0, p);
         let mut element = viewer.blocks(settings, content.items());

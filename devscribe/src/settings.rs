@@ -74,6 +74,12 @@ pub struct Settings {
     /// Whether the Notes window's Split layout keeps the preview scrolled
     /// alongside the editor (and vice versa).
     pub notes_scroll_sync: bool,
+    /// Underline misspelled words in Notes (`state::spell`).
+    pub notes_spellcheck: bool,
+    /// The Notes window's optional AI helpers (summarize, rewrite, ask) —
+    /// off by default: Notes is meant to be distraction-free, and they send
+    /// note text to Claude.
+    pub notes_ai: bool,
     pub git_status_in_tree: bool,
     pub show_hidden_files: bool,
     /// Show single-child folder chains in the tree as one `a/b/c` row.
@@ -152,6 +158,8 @@ impl Default for Settings {
             notes_folder: None,
             notes_sidebar: false,
             notes_scroll_sync: true,
+            notes_spellcheck: true,
+            notes_ai: false,
             git_status_in_tree: true,
             show_hidden_files: false,
             compact_folders: true,
@@ -242,6 +250,10 @@ struct SettingsFile {
     notes_sidebar: bool,
     #[serde(default = "default_true")]
     notes_scroll_sync: bool,
+    #[serde(default = "default_true")]
+    notes_spellcheck: bool,
+    #[serde(default)]
+    notes_ai: bool,
     #[serde(default = "default_true")]
     git_status_in_tree: bool,
     #[serde(default)]
@@ -471,6 +483,8 @@ fn load_from(path: &Path) -> Result<Option<Settings>, String> {
         notes_folder: file.notes_folder,
         notes_sidebar: file.notes_sidebar,
         notes_scroll_sync: file.notes_scroll_sync,
+        notes_spellcheck: file.notes_spellcheck,
+        notes_ai: file.notes_ai,
         git_status_in_tree: file.git_status_in_tree,
         show_hidden_files: file.show_hidden_files,
         compact_folders: file.compact_folders,
@@ -555,6 +569,8 @@ fn save_to(path: &Path, settings: &Settings) {
         notes_folder: settings.notes_folder.clone(),
         notes_sidebar: settings.notes_sidebar,
         notes_scroll_sync: settings.notes_scroll_sync,
+        notes_spellcheck: settings.notes_spellcheck,
+        notes_ai: settings.notes_ai,
         git_status_in_tree: settings.git_status_in_tree,
         show_hidden_files: settings.show_hidden_files,
         compact_folders: settings.compact_folders,

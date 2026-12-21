@@ -114,6 +114,10 @@ pub(super) fn global_keys((keymap, event): (std::sync::Arc<Keymap>, keyboard::Ev
         if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
             return Message::EscapePressed;
         }
+        // Notes' focus mode; nothing in the code editor uses F11.
+        if matches!(key, keyboard::Key::Named(keyboard::key::Named::F11)) && !(modifiers.command() || modifiers.alt()) {
+            return Message::NotesToggleFocus;
+        }
         // The editor canvas captures these itself while focused (see
         // `editor_canvas::handle_key`), so these only fire when something
         // else has focus — the palette/quick-open selection or the file
@@ -169,6 +173,7 @@ fn window_events((id, event): (iced::window::Id, iced::window::Event)) -> Messag
         }
         iced::window::Event::CloseRequested => Message::WindowCloseRequested(id),
         iced::window::Event::Closed => Message::WindowClosed(id),
+        iced::window::Event::FileDropped(path) => Message::FileDropped(path),
         _ => Message::Noop,
     }
 }

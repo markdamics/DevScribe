@@ -570,6 +570,14 @@ pub fn open_externally(target: &str) {
 ///    fragment-less non-existent paths, `tel:`-style schemes this doesn't
 ///    special-case, and the like.
 pub fn handle_markdown_link(state: &mut State, pane: Pane, url: &str) -> iced::Task<Message> {
+    // `[[wikilinks]]` and `#tags`, as `notes_index::notes_preview_source`
+    // rewrote them for the preview.
+    if url.starts_with(WIKILINK_SCHEME) {
+        return open_wikilink(state, pane, url);
+    }
+    if url.starts_with(TAG_SCHEME) {
+        return open_tag(state, url);
+    }
     let (path_part, fragment) = match url.split_once('#') {
         Some((path, fragment)) => (path, Some(fragment)),
         None => (url, None),
@@ -626,7 +634,7 @@ pub fn handle_markdown_link(state: &mut State, pane: Pane, url: &str) -> iced::T
 /// Snaps `pane`'s Markdown preview scrollable to `editor`'s heading matching
 /// `fragment` (slugified the same way `MarkdownHeading::slug` was built), if
 /// any — a no-op `Task` when nothing matches.
-fn scroll_to_markdown_anchor(editor: &EditorState, pane: Pane, fragment: &str) -> iced::Task<Message> {
+pub fn scroll_to_markdown_anchor(editor: &EditorState, pane: Pane, fragment: &str) -> iced::Task<Message> {
     let slug = markdown_slugify(fragment);
     let Some(heading) = editor.markdown_headings.iter().find(|heading| heading.slug == slug) else {
         return iced::Task::none();

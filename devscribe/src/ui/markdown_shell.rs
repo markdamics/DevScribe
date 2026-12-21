@@ -10,21 +10,22 @@ use devscribe_core::theme::Palette;
 use iced::font::Weight;
 use std::path::Path;
 
-use iced::widget::{button, canvas, column, container, mouse_area, row, scrollable, text, text_input, Space};
-use iced::{Alignment, Border, Element, Length};
+use iced::widget::{button, canvas, column, container, mouse_area, rich_text, row, scrollable, span, text, text_input, Space};
+use iced::{Alignment, Border, Element, Length, Padding};
 
 use crate::color::color;
 use crate::fonts;
 use crate::keymap::ShortcutAction;
 use crate::state::{
-    self, EditorState, MdFormat, MdLayout, Message, NotesEntry, Pane, State, TabKey, MARKDOWN_PREVIEW_ZOOM_MAX,
-    MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_STEP, NOTES_SIDEBAR_WIDTH,
+    self, EditorState, ExportFormat, MdFormat, MdLayout, Message, NotesAiAction, NotesEntry, NotesMenu, Pane, State, TabKey,
+    MARKDOWN_PREVIEW_ZOOM_MAX, MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_STEP, NOTES_SIDEBAR_WIDTH,
 };
 use crate::ui::logo_mark::{LogoMark, MarkKind};
-use crate::ui::{command_palette, context_menu, flash, markdown_view, settings_panel, shell, tab_bar, toast};
+use crate::ui::{command_palette, completions, context_menu, flash, markdown_view, settings_panel, shell, tab_bar, toast};
 use crate::widgets;
 
 const TOOLBAR_H: f32 = 40.0;
+const FORMAT_BAR_H: f32 = 32.0;
 
 /// The Notes mark (`<≡`, see `logo_mark::MarkKind::Notes`), colored from the
 /// palette's logo tokens like the code editor's title-bar mark.
@@ -112,6 +113,7 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
     let shows_preview = state.md_layout != MdLayout::Edit;
     let outline_open = editor.is_some_and(|e| e.markdown_toc_open);
     let has_headings = editor.is_some_and(|e| !e.markdown_headings.is_empty());
+    let menu_open = |menu: NotesMenu| state.notes_menu == Some(menu);
 
     let zoom_out = (zoom - MARKDOWN_PREVIEW_ZOOM_STEP).clamp(MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_MAX);
     let zoom_in = (zoom + MARKDOWN_PREVIEW_ZOOM_STEP).clamp(MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_MAX);
@@ -125,6 +127,9 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
         tool_button("Open", state.keymap.hint("Open Markdown files", ShortcutAction::Open), Some(Message::MdOpen), false, p),
         tool_button("Save", state.keymap.hint("Save", ShortcutAction::Save), (has_file && dirty).then_some(Message::EditorSave), false, p),
         tool_button("Save As", state.keymap.hint("Save as…", ShortcutAction::SaveAs), has_file.then_some(Message::MdSaveAs), false, p),
+        sep(p),
+        tool_button("Today", state.keymap.hint("Today's daily note", ShortcutAction::WorkingTreeDiff), Some(Message::NotesDaily), false, p),
+        tool_button("Template \u{25be}", "New note from a template", Some(Message::NotesToggleMenu(NotesMenu::Templates)), menu_open(NotesMenu::Templates), p),
         sep(p),
         layout_switch(state, p),
     ]
@@ -147,6 +152,7 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
             outline_open && shows_preview,
             p,
         ),
+        tool_button("Links", "Backlinks to this note", has_file.then_some(Message::NotesToggleLinks), state.notes_links_open, p),
         tool_button("Find", state.keymap.hint("Find in note", ShortcutAction::FindInFile), has_file.then_some(Message::ToggleFind), false, p),
     ]
     .spacing(4.0)
@@ -166,8 +172,10 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
         bar = bar.push(tool_button("+", "Zoom in", Some(Message::SetMarkdownPreviewZoom(zoom_in)), false, p));
         bar = bar.push(sep(p));
     }
-    if let Some(editor) = editor {
-        bar = bar.push(tool_button("Copy", "Copy the Markdown source", Some(Message::CopyText(editor.document.text().to_string())), false, p));
+    bar = bar.push(tool_button("Focus", "Focus mode (F11)", has_file.then_some(Message::NotesToggleFocus), false, p));
+    bar = bar.push(tool_button("Export \u{25be}", "Export or copy this note", has_file.then_some(Message::NotesToggleMenu(NotesMenu::Export)), menu_open(NotesMenu::Export), p));
+    if state.notes_ai_enabled {
+        bar = bar.push(tool_button("AI \u{25be}", "Summarize, rewrite, ask your notes", has_file.then_some(Message::NotesToggleMenu(NotesMenu::Ai)), menu_open(NotesMenu::Ai), p));
     }
     if let Some(dir) = on_disk_dir {
         bar = bar.push(tool_button("Code", "Open this folder in the DevScribe code editor", Some(Message::OpenFolderInEditor(dir)), false, p));
@@ -180,6 +188,106 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
         .align_y(iced::alignment::Vertical::Center)
         .style(move |_theme| container::Style { background: Some(color(p.bg_base).into()), ..container::Style::default() })
         .into()
+}
+
+/// One row of a toolbar dropdown.
+fn menu_item(label: String, hint: String, message: Option<Message>, p: Palette) -> Element<'static, Message> {
+    let enabled = message.is_some();
+    button(
+        row![
+            text(label).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(13.5)).width(Length::Fill),
+            text(hint).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(11.5)).color(color(p.text_muted)),
+        ]
+        .spacing(10.0)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([6.0, 10.0])
+    .on_press_maybe(message)
+    .style(move |_theme, status| {
+        let hovered = status == button::Status::Hovered;
+        button::Style {
+            background: hovered.then(|| color(p.surface_hover).into()),
+            text_color: if !enabled { color(p.text_faint) } else if hovered { color(p.text_strong) } else { color(p.text_body) },
+            border: Border { radius: 4.0.into(), ..Border::default() },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+fn menu_note(label: String, p: Palette) -> Element<'static, Message> {
+    container(text(label).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(12.5)).color(color(p.text_muted)))
+        .padding([6.0, 10.0])
+        .into()
+}
+
+/// The open toolbar dropdown, right-aligned under the toolbar (where
+/// Export and AI sit) or left-aligned for Templates, over a backdrop that
+/// closes it.
+fn menu_layer(state: &State, editor: Option<&EditorState>, p: Palette) -> Option<Element<'static, Message>> {
+    let menu = state.notes_menu?;
+    let mut items: Vec<Element<'static, Message>> = Vec::new();
+    match menu {
+        NotesMenu::Templates => {
+            let templates = state::list_templates(state);
+            if state.notes_folder.is_none() {
+                items.push(menu_note("Choose a notes folder to use templates.".into(), p));
+            } else if templates.is_empty() {
+                items.push(menu_note(format!("No templates yet. Add notes to {}/.", state::TEMPLATES_FOLDER), p));
+            }
+            for template in templates {
+                let name = template.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                items.push(menu_item(name, String::new(), Some(Message::NotesNewFromTemplate(template)), p));
+            }
+            items.push(widgets::hline(color(p.border_hairline)));
+            items.push(menu_item(
+                format!("Open {} folder", state::TEMPLATES_FOLDER),
+                String::new(),
+                state.notes_folder.is_some().then_some(Message::NotesOpenTemplatesFolder),
+                p,
+            ));
+            items.push(menu_note("Placeholders: {{title}} {{date}} {{time}} {{weekday}} {{cursor}}".into(), p));
+        }
+        NotesMenu::Export => {
+            items.push(menu_item("Export as HTML\u{2026}".into(), String::new(), Some(Message::NotesExport(ExportFormat::Html)), p));
+            items.push(menu_item("Export as PDF\u{2026}".into(), String::new(), Some(Message::NotesExport(ExportFormat::Pdf)), p));
+            items.push(widgets::hline(color(p.border_hairline)));
+            items.push(menu_item(
+                "Copy Markdown".into(),
+                String::new(),
+                editor.map(|e| Message::CopyText(e.document.text().to_string())),
+                p,
+            ));
+        }
+        NotesMenu::Ai => {
+            let has_selection = editor.and_then(EditorState::selection).is_some_and(|(a, b)| a < b);
+            for action in [NotesAiAction::Summarize, NotesAiAction::Rewrite, NotesAiAction::Ask] {
+                let enabled = action != NotesAiAction::Rewrite || has_selection;
+                items.push(menu_item(action.label().into(), String::new(), enabled.then_some(Message::NotesAiStart(action)), p));
+            }
+            items.push(menu_note("Sends note text to Claude (Claude Code CLI).".into(), p));
+        }
+    }
+    let width = 270.0;
+    let panel = container(column(items).spacing(2.0).padding(6.0)).width(Length::Fixed(width)).style(move |_theme| container::Style {
+        background: Some(color(p.surface_raised).into()),
+        border: Border { color: color(p.border_hairline), width: 1.0, radius: 6.0.into() },
+        ..container::Style::default()
+    });
+    let panel = mouse_area(panel).on_press(Message::Noop);
+    let (left, align_right) = match menu {
+        NotesMenu::Templates => (400.0, false),
+        _ => (0.0, true),
+    };
+    let positioned = container(panel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding { top: TOOLBAR_H, left: if align_right { 0.0 } else { left }, right: if align_right { 60.0 } else { 0.0 }, bottom: 0.0 });
+    let positioned = if align_right { positioned.align_right(Length::Fill) } else { positioned };
+    let backdrop = mouse_area(container(Space::new().width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(Length::Fill))
+        .on_press(Message::NotesToggleMenu(menu));
+    Some(iced::widget::stack![backdrop, positioned].into())
 }
 
 /// A formatting-bar button. `font` styles the label like what it does
@@ -231,7 +339,7 @@ fn format_bar(p: Palette) -> Element<'static, Message> {
     .align_y(Alignment::Center);
     container(bar.padding([0.0, 8.0]))
         .width(Length::Fill)
-        .height(Length::Fixed(32.0))
+        .height(Length::Fixed(FORMAT_BAR_H))
         .align_y(iced::alignment::Vertical::Center)
         .style(move |_theme| container::Style { background: Some(color(p.bg_base).into()), ..container::Style::default() })
         .into()
@@ -276,8 +384,24 @@ fn notes_row<'a>(state: &'a State, entry: &'a NotesEntry, active: Option<&Path>,
                 .wrapping(text::Wrapping::None),
         );
     }
+    if !entry.is_dir
+        && let Some(rename) = state.notes_rename.as_ref().filter(|r| r.path == entry.path)
+    {
+        return container(
+            text_input("Note name", &rename.name)
+                .id(state::notes_rename_id())
+                .font(fonts::sans(Weight::Medium))
+                .size(size)
+                .padding([3.0, 6.0])
+                .on_input(Message::NotesRenameChanged)
+                .on_submit(Message::NotesCommitRename)
+                .style(input_style(p)),
+        )
+        .padding([1.0, 4.0])
+        .into();
+    }
     let message = if entry.is_dir { Message::NotesToggleDir(entry.path.clone()) } else { Message::NotesOpenFile(entry.path.clone()) };
-    button(line)
+    let row_button = button(line)
         .width(Length::Fill)
         .padding([4.0, 8.0])
         .on_press(message)
@@ -295,8 +419,133 @@ fn notes_row<'a>(state: &'a State, entry: &'a NotesEntry, active: Option<&Path>,
                 border: Border { radius: 4.0.into(), ..Border::default() },
                 ..button::Style::default()
             }
+        });
+    if entry.is_dir {
+        row_button.into()
+    } else {
+        // Right-click renames (links to it follow along).
+        mouse_area(row_button).on_right_press(Message::NotesBeginRename(Some(entry.path.clone()))).into()
+    }
+}
+
+fn input_style(p: Palette) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style {
+    move |_theme, status| text_input::Style {
+        background: color(p.surface_inset).into(),
+        border: if matches!(status, text_input::Status::Focused { .. }) {
+            Border { color: color(p.border_focus), width: 1.5, radius: 4.0.into() }
+        } else {
+            Border { color: color(p.border_hairline), width: 1.0, radius: 4.0.into() }
+        },
+        icon: color(p.text_muted),
+        placeholder: color(p.text_muted),
+        value: color(p.text_strong),
+        selection: {
+            let mut c = p.accent_solid;
+            c.a = 0.35;
+            color(c)
+        },
+    }
+}
+
+fn section_header(label: String, p: Palette) -> Element<'static, Message> {
+    container(text(label).font(fonts::mono(Weight::Bold)).size(crate::text_scale::px(10.5)).color(color(p.text_muted)))
+        .padding(Padding { top: 8.0, right: 8.0, bottom: 4.0, left: 8.0 })
+        .into()
+}
+
+/// One full-text search hit: the note's name over the matching line, the
+/// match in the accent color.
+fn hit_row<'a>(hit: &'a state::NotesHit, show_name: bool, p: Palette) -> Element<'a, Message> {
+    let chars: Vec<char> = hit.snippet.chars().collect();
+    let (a, b) = (hit.matched.start.min(chars.len()), hit.matched.end.min(chars.len()));
+    let before: String = chars[..a].iter().collect();
+    let matched: String = chars[a..b].iter().collect();
+    let after: String = chars[b..].iter().collect();
+    let size = crate::text_scale::px(12.0);
+    let spans: Vec<text::Span<'static, ()>> = vec![
+        span(before).color(color(p.text_muted)),
+        span(matched).color(color(p.accent_solid)).font(fonts::sans(Weight::Bold)),
+        span(after).color(color(p.text_muted)),
+    ];
+    let snippet = rich_text(spans)
+    .font(fonts::sans(Weight::Normal))
+    .size(size)
+    .wrapping(text::Wrapping::WordOrGlyph);
+    let mut body = column![].spacing(1.0);
+    if show_name {
+        let name = hit.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        body = body.push(text(name).font(fonts::sans(Weight::Semibold)).size(crate::text_scale::px(13.0)).wrapping(text::Wrapping::None));
+    }
+    body = body.push(snippet);
+    button(body)
+        .width(Length::Fill)
+        .padding([3.0, 8.0])
+        .on_press(Message::NotesOpenHit(hit.path.clone(), hit.line, hit.col))
+        .style(move |_theme, status| button::Style {
+            background: (status == button::Status::Hovered).then(|| color(p.surface_hover).into()),
+            text_color: color(p.text_body),
+            border: Border { radius: 4.0.into(), ..Border::default() },
+            ..button::Style::default()
         })
         .into()
+}
+
+/// A tag chip: click filters the sidebar by it.
+fn tag_chip(tag: String, count: Option<usize>, active: bool, p: Palette) -> Element<'static, Message> {
+    let label = match count {
+        Some(n) => format!("#{tag} {n}"),
+        None => format!("#{tag}"),
+    };
+    button(text(label).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(12.0)))
+        .padding([2.0, 8.0])
+        .on_press(Message::NotesFilterTag(tag))
+        .style(move |_theme, status| {
+            let hovered = status == button::Status::Hovered;
+            button::Style {
+                background: Some(if active || hovered { color(p.accent_quiet) } else { color(p.surface_raised) }.into()),
+                text_color: if active || hovered { color(p.text_strong) } else { color(p.accent_solid) },
+                border: Border { radius: 999.0.into(), ..Border::default() },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+/// The sidebar's TAGS section: every tag in the folder, foldable.
+fn tags_section(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    let tags = state::tag_counts(&state.notes_index);
+    if tags.is_empty() {
+        return None;
+    }
+    let open = state.notes_tags_open;
+    let header = button(
+        row![
+            text(if open { "\u{25be}" } else { "\u{25b8}" }).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(10.0)),
+            text(format!("TAGS \u{00b7} {}", tags.len())).font(fonts::mono(Weight::Bold)).size(crate::text_scale::px(10.5)),
+        ]
+        .spacing(6.0)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([6.0, 8.0])
+    .on_press(Message::NotesToggleTags)
+    .style(move |_theme, status| button::Style {
+        background: (status == button::Status::Hovered).then(|| color(p.surface_hover).into()),
+        text_color: color(p.text_muted),
+        ..button::Style::default()
+    });
+    let mut col = column![widgets::hline(color(p.border_hairline)), header];
+    if open {
+        let chips: Vec<Element<'static, Message>> = tags.into_iter().map(|(tag, n)| tag_chip(tag, Some(n), false, p)).collect();
+        col = col.push(
+            scrollable(container(row(chips).spacing(4.0).wrap().vertical_spacing(4.0)).padding([2.0, 8.0]))
+                .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
+                .style(widgets::scrollbar_style(p))
+                .height(Length::Shrink),
+        );
+        col = col.push(Space::new().height(Length::Fixed(8.0)));
+    }
+    Some(container(col).max_height(220.0).into())
 }
 
 /// The notes-folder sidebar: the folder's name with New / Refresh / Change
@@ -359,30 +608,33 @@ fn notes_sidebar<'a>(state: &'a State, active: Option<&'a Path>, p: Palette) -> 
         .center_x(Length::Fill)
         .into()
     } else {
-        let filter = text_input("Filter notes\u{2026}", &state.notes_filter)
+        let filter = text_input("Search notes, #tags\u{2026}", &state.notes_filter)
+            .id(state::notes_filter_id())
             .font(fonts::sans(Weight::Medium))
             .size(crate::text_scale::px(13.0))
             .padding([5.0, 8.0])
             .on_input(Message::NotesFilterChanged)
-            .style(move |_theme, status| text_input::Style {
-                background: color(p.surface_inset).into(),
-                border: if matches!(status, text_input::Status::Focused { .. }) {
-                    Border { color: color(p.border_focus), width: 1.5, radius: 4.0.into() }
-                } else {
-                    Border { color: color(p.border_hairline), width: 1.0, radius: 4.0.into() }
-                },
-                icon: color(p.text_muted),
-                placeholder: color(p.text_muted),
-                value: color(p.text_strong),
-                selection: {
-                    let mut c = p.accent_solid;
-                    c.a = 0.35;
-                    color(c)
-                },
-            });
-        let flat = !state.notes_filter.trim().is_empty();
+            .style(input_style(p));
+        let query = state.notes_filter.trim();
+        let flat = !query.is_empty();
         let rows = state::visible_notes_entries(state);
-        let list: Element<'a, Message> = if rows.is_empty() {
+        let mut items: Vec<Element<'a, Message>> = Vec::new();
+        if flat && query.starts_with('#') && query.len() > 1 {
+            items.push(section_header(format!("{} \u{00b7} {} NOTE{}", query.to_uppercase(), rows.len(), if rows.len() == 1 { "" } else { "S" }), p));
+        } else if flat && !rows.is_empty() {
+            items.push(section_header("TITLES".into(), p));
+        }
+        items.extend(rows.iter().map(|entry| notes_row(state, entry, active, flat, p)));
+        if flat && !query.starts_with('#') && !state.notes_hits.is_empty() {
+            items.push(section_header(format!("IN CONTENT \u{00b7} {}", state.notes_hits.len()), p));
+            let mut last: Option<&Path> = None;
+            for hit in &state.notes_hits {
+                let first = last != Some(hit.path.as_path());
+                last = Some(hit.path.as_path());
+                items.push(hit_row(hit, first, p));
+            }
+        }
+        let list: Element<'a, Message> = if items.is_empty() {
             let note = if flat { "No notes match" } else { "No Markdown files in this folder" };
             container(text(note).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(13.0)).color(color(p.text_muted)))
                 .padding(16.0)
@@ -390,13 +642,17 @@ fn notes_sidebar<'a>(state: &'a State, active: Option<&'a Path>, p: Palette) -> 
                 .center_x(Length::Fill)
                 .into()
         } else {
-            scrollable(column(rows.into_iter().map(|entry| notes_row(state, entry, active, flat, p))).spacing(1.0).padding([2.0, 6.0]))
+            scrollable(column(items).spacing(1.0).padding([2.0, 6.0]))
                 .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
                 .style(widgets::scrollbar_style(p))
                 .height(Length::Fill)
                 .into()
         };
-        column![container(filter).padding([0.0, 6.0]), Space::new().height(Length::Fixed(6.0)), list].height(Length::Fill).into()
+        let mut body = column![container(filter).padding([0.0, 6.0]), Space::new().height(Length::Fixed(6.0)), list].height(Length::Fill);
+        if !flat && let Some(tags) = tags_section(state, p) {
+            body = body.push(tags);
+        }
+        body.into()
     };
 
     container(column![header, body].height(Length::Fill))
@@ -450,7 +706,15 @@ fn empty_state(state: &State, p: Palette) -> Element<'static, Message> {
 fn content<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) -> Element<'a, Message> {
     let Some(editor) = editor else { return empty_state(state, p) };
     let zoom = state.markdown_preview_zoom;
-    match state.md_layout {
+    let main: Element<'a, Message> = match state.md_layout {
+        MdLayout::Edit if state.notes_focus => {
+            // A readable column in the middle of the screen.
+            container(container(shell::code_area(editor, state, Pane::Primary, p)).max_width(FOCUS_COLUMN).height(Length::Fill))
+                .center_x(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_theme| container::Style { background: Some(color(p.editor_bg).into()), ..container::Style::default() })
+                .into()
+        }
         MdLayout::Edit => shell::code_area(editor, state, Pane::Primary, p),
         MdLayout::Preview => markdown_view::view_with(editor, Pane::Primary, zoom, false, false, p),
         MdLayout::Split => row![
@@ -465,10 +729,190 @@ fn content<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
         .width(Length::Fill)
         .height(Length::Fill)
         .into(),
+    };
+    if state.notes_focus {
+        return main;
     }
+    let mut out = row![main].width(Length::Fill).height(Length::Fill);
+    if state.notes_links_open {
+        out = out.push(widgets::vline(color(p.border_hairline))).push(links_panel(state, editor, p));
+    }
+    if state.notes_ai.action.is_some() {
+        out = out.push(widgets::vline(color(p.border_hairline))).push(ai_panel(state, p));
+    }
+    out.into()
 }
 
-fn status_bar(editor: Option<&EditorState>, p: Palette) -> Element<'static, Message> {
+/// The readable width of focus mode's editor column.
+const FOCUS_COLUMN: f32 = 860.0;
+const SIDE_PANEL_WIDTH: f32 = 280.0;
+
+fn panel_frame<'a>(title: String, close: Message, body: Element<'a, Message>, p: Palette) -> Element<'a, Message> {
+    let header = row![
+        text(title).font(fonts::mono(Weight::Bold)).size(crate::text_scale::px(11.5)).color(color(p.text_muted)).width(Length::Fill),
+        tool_button("\u{2715}", "Close", Some(close), false, p),
+    ]
+    .align_y(Alignment::Center)
+    .padding([4.0, 6.0]);
+    container(column![header, body].height(Length::Fill))
+        .width(Length::Fixed(SIDE_PANEL_WIDTH))
+        .height(Length::Fill)
+        .clip(true)
+        .style(move |_theme| container::Style { background: Some(color(p.bg_base).into()), ..container::Style::default() })
+        .into()
+}
+
+fn link_row<'a>(name: String, context: String, message: Message, p: Palette) -> Element<'a, Message> {
+    let mut body = column![text(name).font(fonts::sans(Weight::Semibold)).size(crate::text_scale::px(13.0)).wrapping(text::Wrapping::None)].spacing(1.0);
+    if !context.is_empty() {
+        body = body.push(
+            text(context).font(fonts::sans(Weight::Normal)).size(crate::text_scale::px(12.0)).color(color(p.text_muted)).wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    button(body)
+        .width(Length::Fill)
+        .padding([4.0, 8.0])
+        .on_press(message)
+        .style(move |_theme, status| button::Style {
+            background: (status == button::Status::Hovered).then(|| color(p.surface_hover).into()),
+            text_color: color(p.text_body),
+            border: Border { radius: 4.0.into(), ..Border::default() },
+            ..button::Style::default()
+        })
+        .into()
+}
+
+fn stem(path: &Path) -> String {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The "Links" panel: notes linking here (with the line that does), this
+/// note's own outgoing links, and its tags.
+fn links_panel<'a>(state: &'a State, editor: &'a EditorState, p: Palette) -> Element<'a, Message> {
+    let mut items: Vec<Element<'a, Message>> = Vec::new();
+    let path = editor.document.path().map(Path::to_path_buf);
+    if path.is_none() {
+        items.push(menu_note("Save this note to see what links to it.".into(), p));
+    }
+    if state.notes_folder.is_none() {
+        items.push(menu_note("Choose a notes folder (Files) to find backlinks across your notes.".into(), p));
+    }
+    items.push(section_header(format!("BACKLINKS \u{00b7} {}", state.notes_backlinks.len()), p));
+    if state.notes_backlinks.is_empty() {
+        items.push(menu_note("No other note links here yet. Link to it with [[".to_string() + &stem(&editor.path) + "]].", p));
+    }
+    for link in &state.notes_backlinks {
+        items.push(link_row(stem(&link.from), link.context.clone(), Message::NotesOpenHit(link.from.clone(), link.line, 0), p));
+    }
+    if let Some(path) = path.as_ref() {
+        // Outgoing links and tags from the buffer as it is now.
+        let meta = state::note_meta(&editor.document.text().to_string());
+        let notes = state::known_notes(state);
+        let root = state.notes_folder.as_deref();
+        let mut outgoing: Vec<(String, Option<std::path::PathBuf>)> = Vec::new();
+        for link in &meta.links {
+            let resolved = state::resolve_link(&link.target, path, root, &notes).filter(|p| p.is_file());
+            let name = match &link.target {
+                state::LinkTarget::Wiki(target) => target.clone(),
+                state::LinkTarget::Path(rel) => rel.clone(),
+            };
+            if !outgoing.iter().any(|(n, _)| *n == name) {
+                outgoing.push((name, resolved));
+            }
+        }
+        if !outgoing.is_empty() {
+            items.push(section_header(format!("OUTGOING \u{00b7} {}", outgoing.len()), p));
+            for (name, resolved) in outgoing {
+                let message = match resolved {
+                    Some(target) => Message::NotesOpenHit(target, 0, 0),
+                    None => Message::OpenMarkdownLink { pane: Pane::Primary, url: format!("{}{}", state::WIKILINK_SCHEME, name) },
+                };
+                let hint = if matches!(message, Message::OpenMarkdownLink { .. }) { "not created yet \u{2014} click to create".to_string() } else { String::new() };
+                items.push(link_row(name, hint, message, p));
+            }
+        }
+        if !meta.tags.is_empty() {
+            items.push(section_header("TAGS".into(), p));
+            let chips: Vec<Element<'a, Message>> = meta.tags.into_iter().map(|t| tag_chip(t, None, false, p)).collect();
+            items.push(container(row(chips).spacing(4.0).wrap().vertical_spacing(4.0)).padding([2.0, 8.0]).into());
+        }
+    }
+    let body = scrollable(column(items).spacing(1.0).padding([2.0, 6.0]))
+        .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
+        .style(widgets::scrollbar_style(p))
+        .height(Length::Fill);
+    panel_frame("LINKS".into(), Message::NotesToggleLinks, body.into(), p)
+}
+
+/// The AI panel: the question box (Ask), progress, the answer, and what to
+/// do with it.
+fn ai_panel<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
+    let ai = &state.notes_ai;
+    let action = ai.action.unwrap_or(NotesAiAction::Summarize);
+    let mut items: Vec<Element<'a, Message>> = Vec::new();
+    if action == NotesAiAction::Ask {
+        let input = text_input("Ask something about your notes\u{2026}", &ai.question)
+            .id(state::notes_ai_question_id())
+            .font(fonts::sans(Weight::Medium))
+            .size(crate::text_scale::px(13.0))
+            .padding([6.0, 8.0])
+            .on_input(Message::NotesAiQuestionChanged)
+            .on_submit(Message::NotesAiSubmit)
+            .style(input_style(p));
+        items.push(input.into());
+        items.push(
+            row![
+                Space::new().width(Length::Fill),
+                tool_button("Ask", "Send the question", (!ai.busy && !ai.question.trim().is_empty()).then_some(Message::NotesAiSubmit), false, p)
+            ]
+            .into(),
+        );
+    }
+    if ai.busy {
+        items.push(menu_note("Thinking\u{2026}".into(), p));
+    }
+    match &ai.output {
+        Some(Ok(answer)) => {
+            items.push(
+                container(text(answer.as_str()).font(fonts::sans(Weight::Normal)).size(crate::text_scale::px(13.0)).color(color(p.text_body)))
+                    .padding(8.0)
+                    .width(Length::Fill)
+                    .style(move |_theme| container::Style {
+                        background: Some(color(p.surface_inset).into()),
+                        border: Border { color: color(p.border_hairline), width: 1.0, radius: 4.0.into() },
+                        ..container::Style::default()
+                    })
+                    .into(),
+            );
+            let apply = if action == NotesAiAction::Rewrite { "Replace selection" } else { "Insert at cursor" };
+            items.push(
+                row![
+                    tool_button(apply, "Put this into the note", Some(Message::NotesAiApply), false, p),
+                    tool_button("Copy", "Copy to the clipboard", Some(Message::CopyText(answer.clone())), false, p),
+                    tool_button("Again", "Ask again", (!ai.busy).then_some(Message::NotesAiSubmit), false, p),
+                ]
+                .spacing(4.0)
+                .into(),
+            );
+        }
+        Some(Err(err)) => {
+            items.push(
+                container(text(err.as_str()).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(12.5)).color(color(p.status_danger)))
+                    .padding(8.0)
+                    .into(),
+            );
+            items.push(tool_button("Try again", "Send it again", (!ai.busy).then_some(Message::NotesAiSubmit), false, p));
+        }
+        None => {}
+    }
+    let body = scrollable(column(items).spacing(8.0).padding(8.0))
+        .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
+        .style(widgets::scrollbar_style(p))
+        .height(Length::Fill);
+    panel_frame(action.label().to_uppercase(), Message::NotesAiClose, body.into(), p)
+}
+
+fn status_bar(state: &State, editor: Option<&EditorState>, p: Palette) -> Element<'static, Message> {
     let item = |s: String| text(s).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(12.0)).color(color(p.text_muted));
     let mut bar = row![].spacing(18.0).align_y(Alignment::Center);
     if let Some(editor) = editor {
@@ -483,8 +927,17 @@ fn status_bar(editor: Option<&EditorState>, p: Palette) -> Element<'static, Mess
             .push(item(path).width(Length::Fill))
             .push(item(format!("Ln {}, Col {}", editor.cursor.line + 1, editor.cursor.col + 1)))
             .push(item(format!("{words} words")))
-            .push(item(format!("{} min read", state::reading_minutes(words))))
-            .push(item(saved.into()));
+            .push(item(format!("{} min read", state::reading_minutes(words))));
+        if state.notes_spellcheck && let Some(dict) = state.spell_dict.as_ref() {
+            let n = editor.spelling.len();
+            let label = if n == 0 { format!("{} \u{2713}", dict.language) } else { format!("{} \u{00b7} {n} misspelled", dict.language) };
+            bar = bar.push(item(label));
+        }
+        if state.notes_links_open || !state.notes_backlinks.is_empty() {
+            let n = state.notes_backlinks.len();
+            bar = bar.push(item(format!("{n} backlink{}", if n == 1 { "" } else { "s" })));
+        }
+        bar = bar.push(item(saved.into()));
     } else {
         bar = bar.push(Space::new().width(Length::Fill));
     }
@@ -502,27 +955,32 @@ pub fn view(state: &State, p: Palette) -> Element<'_, Message> {
         _ => None,
     };
 
-    let mut main = column![tab_bar::view(state, p)];
-    if editor.is_some() && state.md_layout != MdLayout::Preview {
-        main = main.push(format_bar(p)).push(widgets::hline(color(p.border_hairline)));
-    }
-    let main = main.push(content(state, editor, p)).width(Length::Fill).height(Length::Fill);
-    let middle: Element<'_, Message> = if state.notes_sidebar_open {
-        let active = editor.and_then(|e| e.document.path());
-        row![notes_sidebar(state, active, p), widgets::vline(color(p.border_hairline)), main].height(Length::Fill).into()
+    let root: Element<'_, Message> = if state.notes_focus {
+        // Focus mode: the note alone.
+        content(state, editor, p)
     } else {
-        main.into()
+        let mut main = column![tab_bar::view(state, p)];
+        if editor.is_some() && state.md_layout != MdLayout::Preview {
+            main = main.push(format_bar(p)).push(widgets::hline(color(p.border_hairline)));
+        }
+        let main = main.push(content(state, editor, p)).width(Length::Fill).height(Length::Fill);
+        let middle: Element<'_, Message> = if state.notes_sidebar_open {
+            let active = editor.and_then(|e| e.document.path());
+            row![notes_sidebar(state, active, p), widgets::vline(color(p.border_hairline)), main].height(Length::Fill).into()
+        } else {
+            main.into()
+        };
+        column![
+            toolbar(state, editor, p),
+            widgets::hline(color(p.border_hairline)),
+            middle,
+            widgets::hline(color(p.border_hairline)),
+            status_bar(state, editor, p),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     };
-
-    let root = column![
-        toolbar(state, editor, p),
-        widgets::hline(color(p.border_hairline)),
-        middle,
-        widgets::hline(color(p.border_hairline)),
-        status_bar(editor, p),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
 
     let base = container(root).width(Length::Fill).height(Length::Fill).style(move |_theme| container::Style {
         background: Some(color(p.bg_canvas).into()),
@@ -531,6 +989,13 @@ pub fn view(state: &State, p: Palette) -> Element<'_, Message> {
     });
 
     let mut layers: Vec<Element<'_, Message>> = vec![base.into()];
+    if state.notes_focus {
+        layers.push(focus_exit_hint(p));
+    }
+    layers.extend(rename_layer(state, p));
+    let (top, left) = editor_origin(state);
+    layers.extend(completions::view_at(state, p, top, left));
+    layers.extend(menu_layer(state, editor, p));
     layers.extend(command_palette::view(state));
     layers.extend(settings_panel::view(state));
     layers.extend(tab_bar::overflow_menu(state, p));
@@ -543,6 +1008,84 @@ pub fn view(state: &State, p: Palette) -> Element<'_, Message> {
     layers.extend(flash::view(state));
 
     mouse_area(iced::widget::Stack::with_children(layers)).on_move(Message::MouseMoved).into()
+}
+
+/// Where the editor's text area starts in the window — what the `[[`
+/// completion popup is positioned from.
+fn editor_origin(state: &State) -> (f32, f32) {
+    if state.notes_focus {
+        let left = if state.md_layout == MdLayout::Edit { ((state.window_width - FOCUS_COLUMN) / 2.0).max(0.0) } else { 0.0 };
+        return (0.0, left);
+    }
+    let mut top = TOOLBAR_H + 1.0 + state.density.tab_bar_h();
+    if state.md_layout != MdLayout::Preview {
+        top += FORMAT_BAR_H + 1.0;
+    }
+    let left = if state.notes_sidebar_open { NOTES_SIDEBAR_WIDTH + 1.0 } else { 0.0 };
+    (top, left)
+}
+
+/// The rename box, when the note being renamed has no row on screen in the
+/// sidebar to edit it in (the sidebar is closed, filtered, or the note is
+/// outside the notes folder): floating under the toolbar instead.
+fn rename_layer(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    let rename = state.notes_rename.as_ref()?;
+    let in_sidebar = state.notes_sidebar_open
+        && !state.notes_focus
+        && state::visible_notes_entries(state).iter().any(|e| e.path == rename.path);
+    if in_sidebar {
+        return None;
+    }
+    let input = text_input("Note name", &rename.name)
+        .id(state::notes_rename_id())
+        .font(fonts::sans(Weight::Medium))
+        .size(crate::text_scale::px(14.0))
+        .padding([6.0, 8.0])
+        .on_input(Message::NotesRenameChanged)
+        .on_submit(Message::NotesCommitRename)
+        .style(input_style(p));
+    let card = container(
+        column![
+            text("RENAME NOTE").font(fonts::mono(Weight::Bold)).size(crate::text_scale::px(11.0)).color(color(p.text_muted)),
+            input,
+            text("Enter renames and updates links to it \u{00b7} Esc cancels")
+                .font(fonts::sans(Weight::Medium))
+                .size(crate::text_scale::px(12.0))
+                .color(color(p.text_muted)),
+        ]
+        .spacing(8.0),
+    )
+    .padding(12.0)
+    .width(Length::Fixed(380.0))
+    .style(move |_theme| container::Style {
+        background: Some(color(p.surface_raised).into()),
+        border: Border { color: color(p.border_accent), width: 1.0, radius: 6.0.into() },
+        ..container::Style::default()
+    });
+    Some(
+        container(mouse_area(card).on_press(Message::Noop))
+            .width(Length::Fill)
+            .padding(Padding { top: TOOLBAR_H + 48.0, ..Padding::ZERO })
+            .center_x(Length::Fill)
+            .into(),
+    )
+}
+
+/// Focus mode's only chrome: a faint way back out, top right.
+fn focus_exit_hint(p: Palette) -> Element<'static, Message> {
+    let exit = button(text("Exit focus  \u{00b7}  F11 / Esc").font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(11.5)))
+        .padding([4.0, 10.0])
+        .on_press(Message::NotesToggleFocus)
+        .style(move |_theme, status| {
+            let hovered = status == button::Status::Hovered;
+            button::Style {
+                background: hovered.then(|| color(p.surface_raised).into()),
+                text_color: if hovered { color(p.text_strong) } else { color(p.text_faint) },
+                border: Border { radius: 4.0.into(), ..Border::default() },
+                ..button::Style::default()
+            }
+        });
+    container(exit).width(Length::Fill).align_right(Length::Fill).padding(Padding { top: 8.0, right: 24.0, bottom: 0.0, left: 0.0 }).into()
 }
 
 #[cfg(test)]

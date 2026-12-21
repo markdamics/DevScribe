@@ -543,6 +543,29 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
             if state.notes_scroll_sync { "Notes: Turn off Split scroll sync" } else { "Notes: Turn on Split scroll sync" },
             Message::MdToggleScrollSync,
         ));
+        entries.push(notes("Notes: Today's daily note", Message::NotesDaily));
+        for template in list_templates(state) {
+            let name = template.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            entries.push(PaletteEntry {
+                label: format!("Notes: New from template \u{201c}{name}\u{201d}"),
+                action: PaletteAction::Send(Box::new(Message::NotesNewFromTemplate(template))),
+            });
+        }
+        if state.notes_folder.is_some() {
+            entries.push(notes("Notes: Open templates folder", Message::NotesOpenTemplatesFolder));
+        }
+        entries.push(notes("Notes: Search all notes\u{2026}", Message::FocusSearchTab));
+        entries.push(notes("Notes: Rename note\u{2026}", Message::NotesBeginRename(None)));
+        entries.push(notes(if state.notes_links_open { "Notes: Hide backlinks" } else { "Notes: Show backlinks" }, Message::NotesToggleLinks));
+        entries.push(notes(if state.notes_focus { "Notes: Leave focus mode" } else { "Notes: Focus mode" }, Message::NotesToggleFocus));
+        entries.push(notes("Notes: Export as HTML\u{2026}", Message::NotesExport(ExportFormat::Html)));
+        entries.push(notes("Notes: Export as PDF\u{2026}", Message::NotesExport(ExportFormat::Pdf)));
+        entries.push(notes(if state.notes_spellcheck { "Notes: Turn off spell check" } else { "Notes: Turn on spell check" }, Message::ToggleSpellcheck));
+        if state.notes_ai_enabled {
+            entries.push(notes("AI: Summarize note", Message::NotesAiStart(NotesAiAction::Summarize)));
+            entries.push(notes("AI: Rewrite selection", Message::NotesAiStart(NotesAiAction::Rewrite)));
+            entries.push(notes("AI: Ask about your notes\u{2026}", Message::NotesAiStart(NotesAiAction::Ask)));
+        }
         for (label, format) in [
             ("Format: Bold", MdFormat::Bold),
             ("Format: Italic", MdFormat::Italic),

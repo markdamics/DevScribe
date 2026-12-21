@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.6.1-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.7.0-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -157,15 +157,51 @@ Inline styles act on the selection, or on the word under the caret if nothing is
 
 **Notes folder**
 
-**Files** in the toolbar (`Ctrl+Shift+E`) opens a sidebar for a folder of notes. Choose a folder once and the sidebar shows every Markdown file in it, subfolders included, as a tree you can fold. You can filter by name or path, and `+` creates a new note in the folder. The list updates by itself when files change on disk. Open and Save As also start in this folder for notes that haven't been saved yet.
+**Files** in the toolbar (`Ctrl+Shift+E`) opens a sidebar for a folder of notes. Choose a folder once and the sidebar shows every Markdown file in it, subfolders included, as a tree you can fold. `+` creates a new note in the folder, and right-clicking a note (or `F2` for the open one) renames it. The list updates by itself when files change on disk. Open and Save As also start in this folder for notes that haven't been saved yet.
+
+**Search, links and tags**
+
+- **Search** (`Ctrl+Shift+F`, or the sidebar's search box) matches note titles and, from two characters on, every line of every note. Click a match to jump to it
+- **`[[Wikilinks]]`** link notes by name: `[[Note]]`, `[[folder/Note]]`, `[[Note#Heading]]` or `[[Note|shown text]]`. Typing `[[` suggests your notes. In the preview, a link opens the note, or creates it next to the current one if it doesn't exist yet
+- **Backlinks**: **Links** in the toolbar shows every note that links to this one (with the line that does), its outgoing links and its tags
+- **Renaming** a note updates `[[links]]` and relative Markdown links to it in every other note
+- **`#tags`** anywhere in the text (or `tags:` in YAML front matter) are listed in the sidebar's TAGS section. Click a tag, here or in the preview, to list its notes. `#project` also finds `#project/alpha`
+
+**Daily notes and templates**
+
+- **Today** (`Ctrl+Shift+D`) opens `Daily/YYYY-MM-DD.md` in the notes folder, creating it the first time
+- **Template ▾** makes a new note from any Markdown file in the notes folder's `Templates/` folder. `Templates/Daily.md`, if you have one, is used for daily notes
+- Templates can use `{{title}}`, `{{date}}`, `{{time}}`, `{{datetime}}`, `{{weekday}}`, `{{date:%d %B}}` (any strftime format) and `{{cursor}}` (where the caret lands)
+
+**Images and attachments**
+
+Paste an image (`Ctrl+V`) or drop any file onto the window, and it's saved in an `assets/` folder next to the note and linked at the caret. Images show in the preview. Copying image files in a file manager and pasting them works too. Pasting images needs `wl-paste` (Wayland) or `xclip` (X11).
+
+**Tasks, export and focus**
+
+- Task checkboxes (`- [ ]`) in the preview are clickable and update the source
+- **Export ▾** saves the note as a standalone HTML page (images embedded, light and dark styles) or a PDF. PDF export uses Chromium/Chrome, `wkhtmltopdf` or WeasyPrint, whichever is installed
+- **Focus** (`F11`) hides everything but the note and goes full screen. `F11` or `Esc` leaves it
+
+**Spell check**
+
+Misspelled words are underlined as you write, using the system's Hunspell dictionary for your language (`/usr/share/hunspell`). Right-click a word for suggestions or to add it to your dictionary (`~/.config/devscribe/dictionary.txt`). Code, links, tags and wikilinks aren't checked. You can turn it off in Settings › Notes.
+
+**AI (optional)**
+
+Off by default. Turn on **AI helpers** in Settings › Notes to get an **AI ▾** menu: summarize the note, rewrite the selected text, or ask a question about your notes (the open note and the notes that best match the question are sent along). It uses the Claude Code CLI (`claude`), so the note text goes to Anthropic when you use it.
+
+**Settings**
+
+In the Notes window, Settings only shows what applies to notes: a Notes page (default layout, scroll sync, notes folder, spell check, AI), Appearance, the editor settings that matter for writing, and the Notes shortcuts.
 
 **In the window**
 
 - New, Open, Save and Save As (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`). New notes start as `Untitled-N.md`, and Open/Save As start in the current note's folder, then the notes folder, then `~/Documents`
 - The preview has an outline (table of contents), heading-anchor and relative-file links, local images and zoom
-- Find in the note (`Ctrl+F`), plus Copy to copy the Markdown source
+- Find in the note (`Ctrl+F`), plus Export › Copy Markdown to copy the source
 - **Code** opens the note's folder as a project in the DevScribe code editor. The tab menu has the same option, along with Copy Path
-- A status bar with the file path, cursor position, word count, reading time and saved state
+- A status bar with the file path, cursor position, word count, reading time, spelling and backlink counts, and saved state
 - Your open notes come back next time. When you close the window, every changed note that already has a file is saved, and you're asked about untitled ones
 
 ### Supported languages

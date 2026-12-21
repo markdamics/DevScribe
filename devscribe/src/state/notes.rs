@@ -131,6 +131,7 @@ pub fn notes_session_root() -> PathBuf {
 /// when there's nothing else.
 pub fn enter_markdown_mode(state: &mut State, files: Vec<PathBuf>) {
     state.app_mode = AppMode::Markdown;
+    set_notes_syntax(true);
     state.welcome_open = false;
     state.startup_reopen = None;
     state.loading_project = None;
@@ -325,8 +326,38 @@ pub fn route(state: &mut State, message: Message) -> Result<Message, iced::Task<
         // Ctrl+Shift+E (code: reveal in the file tree) shows/hides the
         // notes-folder sidebar.
         Message::RevealActiveInTree => Err(toggle_notes_sidebar(state)),
-        Message::FocusSearchTab
-        | Message::Search(_)
+        // Ctrl+Shift+F (code: search the project) searches every note.
+        Message::FocusSearchTab => {
+            let show = if state.notes_sidebar_open { iced::Task::none() } else { toggle_notes_sidebar(state) };
+            state.notes_focus = false;
+            Err(iced::Task::batch([show, iced::widget::operation::focus(notes_filter_id())]))
+        }
+        // Ctrl+Shift+D (code: working-tree diff) opens today's note.
+        Message::ViewWorkingTreeDiff => Err(open_daily_note(state)),
+        // F2 with nothing else to rename renames the active note.
+        Message::NavKey(NavKey::Rename) if !state.palette_open && !state.quick_open_open => Err(begin_note_rename(state, None)),
+        // Ctrl+V: an image or copied files go into the note's assets
+        // folder; anything else pastes as text (`MdPasteAttachment`).
+        Message::EditorPaste { pane } => Err(iced::Task::perform(
+            async { read_clipboard_attachment() },
+            move |attachment| Message::MdPasteAttachment { pane, attachment },
+        )),
+        // The right-click menu offers spelling suggestions for the word
+        // under the click.
+        Message::OpenEditorContext { line, col, x, y } => {
+            state.spell_menu = spell_menu_at(state, line, col);
+            Ok(Message::OpenEditorContext { line, col, x, y })
+        }
+        Message::EscapePressed if state.notes_rename.is_some() => {
+            state.notes_rename = None;
+            none()
+        }
+        Message::EscapePressed if state.notes_menu.is_some() => {
+            state.notes_menu = None;
+            none()
+        }
+        Message::EscapePressed if state.notes_focus && !escape_has_other_target(state) => Err(toggle_focus_mode(state)),
+        Message::Search(_)
         | Message::Commit(_)
         | Message::Dock(_)
         | Message::Task(_)
@@ -337,10 +368,25 @@ pub fn route(state: &mut State, message: Message) -> Result<Message, iced::Task<
         | Message::ChatNewSession
         | Message::ChatAttachFileDialog
         | Message::ChatToggleActions
-        | Message::ViewWorkingTreeDiff
         | Message::OpenInNewWindow(_) => none(),
         other => Ok(other),
     }
+}
+
+/// Whether Escape would close something else first (a popup, the find
+/// bar, settings, a menu) rather than leave focus mode.
+fn escape_has_other_target(state: &State) -> bool {
+    state.settings_open
+        || state.palette_open
+        || state.editor_ctx_menu.is_some()
+        || state.tab_ctx_menu.is_some()
+        || active_file_path(state)
+            .and_then(|p| find_editor(state, &p))
+            .is_some_and(|e| e.find.is_some() || e.completions.is_some() || e.completions_active())
+}
+
+pub fn notes_filter_id() -> iced::widget::Id {
+    iced::widget::Id::new("notes-filter")
 }
 
 /// `Message::MdOpenPaths`: another `devscribe --markdown` launch handed its
@@ -666,6 +712,14 @@ pub fn rescan_notes_folder(state: &State) -> iced::Task<Message> {
 /// filter, every file whose name or path below the notes folder matches.
 pub fn visible_notes_entries(state: &State) -> Vec<&NotesEntry> {
     let filter = state.notes_filter.trim().to_lowercase();
+    // `#tag`: the notes carrying it (or a tag nested under it).
+    if filter.len() > 1 && filter.starts_with('#') {
+        return state
+            .notes_entries
+            .iter()
+            .filter(|e| !e.is_dir && state.notes_index.notes.get(&e.path).is_some_and(|m| has_tag(&m.tags, &filter)))
+            .collect();
+    }
     if !filter.is_empty() {
         let root = state.notes_folder.as_deref();
         return state

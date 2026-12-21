@@ -221,6 +221,13 @@ fn key_hints(p: Palette) -> Element<'static, Message> {
 }
 
 pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
+    view_at(state, p, HEADER_HEIGHT, 0.0)
+}
+
+/// `view`, for an editor whose content area starts `top` px down and `left`
+/// px across the window — the Notes window's chrome differs from the code
+/// editor's.
+pub fn view_at(state: &State, p: Palette, top: f32, left: f32) -> Option<Element<'static, Message>> {
     let path = crate::state::active_file_path(state)?;
     let editor = crate::state::find_editor(state, &path)?;
     let items = editor.completions.as_ref()?;
@@ -241,9 +248,10 @@ pub fn view(state: &State, p: Palette) -> Option<Element<'static, Message>> {
         font_size,
         editor.scroll_offset,
         editor.scroll_offset_x,
-        HEADER_HEIGHT,
+        top,
         if editor.viewport_width > 0.0 { editor.viewport_width } else { crate::state::ASSUMED_VIEWPORT_WIDTH },
     );
+    let x = x + left;
 
     let rows: Vec<Element<'static, Message>> = items
         .iter()

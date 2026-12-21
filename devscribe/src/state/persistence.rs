@@ -29,6 +29,8 @@ pub(super) fn persist_settings(state: &State) {
         notes_folder: state.notes_folder.clone(),
         notes_sidebar: state.notes_sidebar_open,
         notes_scroll_sync: state.notes_scroll_sync,
+        notes_spellcheck: state.notes_spellcheck,
+        notes_ai: state.notes_ai_enabled,
         git_status_in_tree: state.git_status_in_tree,
         show_hidden_files: state.show_hidden_files,
         compact_folders: state.compact_folders,

@@ -79,7 +79,10 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     } else {
         Vec::new()
     };
-    let diagnostics = editor.diagnostics.clone();
+    // Notes has no language server; its squiggles are spelling mistakes,
+    // underlined without the inline lens.
+    let spelling = state.app_mode == state::AppMode::Markdown && state.notes_spellcheck;
+    let diagnostics = if spelling { editor.spelling.clone() } else { editor.diagnostics.clone() };
     let gutter_marks = editor.gutter_marks.clone();
     let bracket_depths = editor.bracket_depths.clone();
     let bracket_pair_colorization = state.bracket_pair_colorization;
@@ -107,7 +110,7 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
     let markers = editor.line_markers();
     let content_revision = editor.revision();
     let pending_revert_line = editor.pending_revert_line;
-    let problem_lens_enabled = state.problem_lens_enabled;
+    let problem_lens_enabled = state.problem_lens_enabled && !spelling;
     let show_line_numbers = state.show_line_numbers;
     let word_wrap = state.word_wrap;
     let font_size = state.editor_font_size;

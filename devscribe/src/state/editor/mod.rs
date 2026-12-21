@@ -455,6 +455,18 @@ pub struct EditorState {
     pub markdown_text_mode: bool,
     pub markdown_headings: Vec<MarkdownHeading>,
     pub markdown_toc_open: bool,
+    /// The byte offset of every task-list marker (`[ ]`/`[x]`) in the
+    /// source, in document order — what a click on the preview's Nth
+    /// checkbox toggles (`notes_tools::toggle_task`).
+    pub markdown_tasks: Vec<usize>,
+    /// Opened in the Notes window: the preview reads `[[wikilinks]]` and
+    /// `#tags` (see `notes_syntax_enabled`).
+    pub notes_syntax: bool,
+    /// Misspelled words, as diagnostics the canvas underlines in Notes mode
+    /// instead of the (absent) language server's (`spell::refresh_spelling`).
+    pub spelling: Rc<Vec<EditorDiagnostic>>,
+    /// The `revision()` `spelling` was computed for.
+    pub spell_revision: Option<u64>,
     pub diff: DiffStatus,
     pub gutter_marks: Rc<Vec<Option<GutterMark>>>,
     /// Same grouping as `gutter_marks`, kept as hunks rather than flattened

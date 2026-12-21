@@ -654,9 +654,9 @@ fn wallpaper_section(state: &State, p: Palette) -> Element<'static, Message> {
     column(rows).spacing(8.0).into()
 }
 
-fn category_nav_row(category: SettingsCategory, active: bool, p: Palette) -> Element<'static, Message> {
+fn category_nav_row(category: SettingsCategory, label: &'static str, active: bool, p: Palette) -> Element<'static, Message> {
     button(
-        text(category.label())
+        text(label)
             .font(fonts::mono(Weight::Medium))
             .size(crate::text_scale::px(15.0))
             .color(if active { color(p.text_strong) } else { color(p.text_body) })
@@ -687,9 +687,10 @@ fn category_nav_row(category: SettingsCategory, active: bool, p: Palette) -> Ele
 }
 
 fn category_nav(state: &State, p: Palette) -> Element<'static, Message> {
-    let rows: Vec<Element<'static, Message>> = SettingsCategory::ALL
-        .into_iter()
-        .map(|category| category_nav_row(category, state.settings_category == category, p))
+    let current = state::effective_settings_category(state);
+    let rows: Vec<Element<'static, Message>> = SettingsCategory::for_mode(state.app_mode)
+        .iter()
+        .map(|&category| category_nav_row(category, category.label_in(state.app_mode), current == category, p))
         .collect();
 
     container(column(rows).spacing(2.0).padding(8.0))
@@ -709,6 +710,29 @@ fn category_nav(state: &State, p: Palette) -> Element<'static, Message> {
 /// DevScribe's old flat panel where it sat under an "Editor" label that
 /// didn't match the mockup's own categorization.
 fn explorer_content(state: &State, p: Palette) -> Element<'static, Message> {
+    if state.app_mode == state::AppMode::Markdown {
+        return column![
+            column![section_label("WALLPAPER", p), wallpaper_section(state, p)].spacing(8.0),
+            column![section_label("THEME", p), theme_mode_row(state, p)].spacing(8.0),
+            column![section_label("ACCENT", p), accent_row(state, p)].spacing(8.0),
+            column![section_label("CUSTOM ACCENT", p), custom_accent_picker(state, p)].spacing(8.0),
+            column![
+                section_label("ACCESSIBILITY", p),
+                toggle_row(
+                    "High Contrast",
+                    "Stronger text and border contrast throughout the app",
+                    state.high_contrast,
+                    Message::ToggleHighContrast,
+                    p,
+                ),
+            ]
+            .spacing(8.0),
+            column![section_label("ROW DENSITY", p), density_row(state, p)].spacing(8.0),
+            column![section_label("UI TEXT SIZE", p), ui_scale_row(state, p)].spacing(8.0),
+        ]
+        .spacing(24.0)
+        .into();
+    }
     column![
         column![section_label("WALLPAPER", p), wallpaper_section(state, p)].spacing(8.0),
         column![section_label("THEME", p), theme_mode_row(state, p)].spacing(8.0),
@@ -1395,13 +1419,211 @@ fn about_content(state: &State, p: Palette) -> Element<'static, Message> {
     .into()
 }
 
+/// A line of explanatory text under a section.
+fn note_line(label: String, p: Palette) -> Element<'static, Message> {
+    container(text(label).font(fonts::mono(Weight::Normal)).size(crate::text_scale::px(13.0)).color(color(p.text_muted)))
+        .padding([0.0, 10.0])
+        .into()
+}
+
+/// The Notes window's own settings page.
+fn notes_content(state: &State, p: Palette) -> Element<'static, Message> {
+    let layouts = row(state::MdLayout::ALL.into_iter().map(|layout| {
+        let active = state.md_layout == layout;
+        button(text(layout.label()).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(14.0)))
+            .padding([6.0, 14.0])
+            .on_press(Message::SetMdLayout(layout))
+            .style(move |_theme, status| {
+                let hovered = status == button::Status::Hovered;
+                button::Style {
+                    background: if active {
+                        Some(color(p.accent_solid).into())
+                    } else if hovered {
+                        Some(color(p.surface_hover).into())
+                    } else {
+                        None
+                    },
+                    text_color: if active { color(p.accent_on) } else { color(p.text_body) },
+                    border: Border { color: color(p.border_hairline), width: 1.0, radius: 3.0.into() },
+                    ..button::Style::default()
+                }
+            })
+            .into()
+    }))
+    .spacing(6.0);
+
+    let folder = match state.notes_folder.as_ref() {
+        Some(dir) => match dirs::home_dir().and_then(|home| dir.strip_prefix(home).ok().map(|r| r.to_path_buf())) {
+            Some(rel) => format!("~/{}", rel.display()),
+            None => dir.display().to_string(),
+        },
+        None => "No notes folder chosen".to_string(),
+    };
+    let spell_status = match (&state.spell_dict, state.notes_spellcheck, state.spell_loading) {
+        (_, false, _) => "Off".to_string(),
+        (Some(dict), true, _) => format!("Checking with the {} Hunspell dictionary. Right-click a word for suggestions.", dict.language),
+        (None, true, true) => "Loading the dictionary\u{2026}".to_string(),
+        (None, true, false) => "No Hunspell dictionary found (install hunspell-en_US or similar).".to_string(),
+    };
+
+    column![
+        column![
+            section_label("LAYOUT", p),
+            layouts,
+            note_line("Ctrl+E cycles Preview \u{2192} Edit \u{2192} Split.".into(), p),
+            toggle_row(
+                "Scroll sync",
+                "In Split, keep the editor and the preview on the same part of the note",
+                state.notes_scroll_sync,
+                Message::MdToggleScrollSync,
+                p,
+            ),
+        ]
+        .spacing(8.0),
+        column![
+            section_label("NOTES FOLDER", p),
+            row![
+                text(folder).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(14.0)).color(color(p.text_strong)).width(Length::Fill),
+                widgets::small_button("Choose\u{2026}", Some(Message::NotesChooseFolder), p),
+            ]
+            .spacing(8.0)
+            .align_y(Alignment::Center)
+            .padding([0.0, 10.0]),
+            note_line(format!(
+                "Daily notes go in {}/, templates in {}/, pasted images in assets/ next to each note.",
+                state::DAILY_FOLDER,
+                state::TEMPLATES_FOLDER
+            ), p),
+        ]
+        .spacing(8.0),
+        column![
+            section_label("WRITING", p),
+            toggle_row(
+                "Spell check",
+                "Underline misspelled words while you write",
+                state.notes_spellcheck,
+                Message::ToggleSpellcheck,
+                p,
+            ),
+            note_line(spell_status, p),
+            toggle_row(
+                "Word wrap",
+                "Wrap long lines to the pane width instead of scrolling sideways",
+                state.word_wrap,
+                Message::ToggleWordWrap,
+                p,
+            ),
+        ]
+        .spacing(8.0),
+        column![
+            section_label("AI", p),
+            toggle_row(
+                "AI helpers",
+                "Summarize a note, rewrite a selection, ask questions about your notes",
+                state.notes_ai_enabled,
+                Message::ToggleNotesAi,
+                p,
+            ),
+            note_line("Off by default. Uses the Claude Code CLI (claude), and sends the note text to Anthropic when you use it.".into(), p),
+        ]
+        .spacing(8.0),
+    ]
+    .spacing(24.0)
+    .into()
+}
+
+/// The Editor page in Notes: what applies to writing notes, without
+/// language-server, bracket and code-specific switches.
+fn notes_editor_content(state: &State, p: Palette) -> Element<'static, Message> {
+    column![
+        column![section_label("SYNTAX THEME", p), syntax_theme_row(state, p), wallpaper_syntax_note(state, p)].spacing(8.0),
+        column![section_label("FONT SIZE", p), font_size_row(state, p)].spacing(8.0),
+        column![section_label("MARKDOWN PREVIEW ZOOM", p), markdown_zoom_row(state, p)].spacing(8.0),
+        column![section_label("MAX OPEN TABS", p), tab_limit_row(state, p)].spacing(8.0),
+        column![
+            section_label("EDITING", p),
+            toggle_row("Smooth scrolling", "Animate mouse-wheel scrolling in the editor", state.smooth_scrolling, Message::ToggleSmoothScrolling, p),
+            toggle_row("Smooth caret", "Glide the caret when arrow keys or clicks move it", state.smooth_caret, Message::ToggleSmoothCaret, p),
+            toggle_row("Show line numbers", "Line number digits in the editor gutter", state.show_line_numbers, Message::ToggleShowLineNumbers, p),
+            toggle_row("Color previews", "Paint #rrggbb and rgb() literals in the color they name", state.color_previews, Message::ToggleColorPreviews, p),
+        ]
+        .spacing(8.0),
+        column![
+            section_label("SAVING", p),
+            toggle_row("Save on focus loss", "Write notes when the window is backgrounded", state.save_on_focus_loss, Message::ToggleSaveOnFocusLoss, p),
+            autosave_row(state, p),
+        ]
+        .spacing(8.0),
+    ]
+    .spacing(24.0)
+    .into()
+}
+
+fn chord_row(label: &'static str, chord: String, p: Palette) -> Element<'static, Message> {
+    let keys = row(chord.split('+').map(|k| keycap(k.to_string(), p))).spacing(6.0).align_y(Alignment::Center);
+    row![
+        text(label).font(fonts::sans(Weight::Medium)).size(crate::text_scale::px(15.0)).color(color(p.text_body)).width(Length::Fill),
+        keys,
+    ]
+    .align_y(Alignment::Center)
+    .padding([7.0, 0.0])
+    .into()
+}
+
+/// The Shortcuts page in Notes: what each key does in this window (several
+/// of the code editor's shortcuts mean something else here).
+fn notes_shortcuts_content(state: &State, p: Palette) -> Element<'static, Message> {
+    use crate::keymap::ShortcutAction as A;
+    let key = |action: A| state.keymap.label(action);
+    column![
+        column![
+            section_label("NOTES", p),
+            chord_row("New note", key(A::NewFile), p),
+            chord_row("Open Markdown files", key(A::Open), p),
+            chord_row("Save", key(A::Save), p),
+            chord_row("Save as", key(A::SaveAs), p),
+            chord_row("Today's daily note", key(A::WorkingTreeDiff), p),
+            chord_row("Rename note", "F2".into(), p),
+            chord_row("Notes folder sidebar", key(A::RevealInTree), p),
+            chord_row("Search all notes", key(A::FindInProject), p),
+            chord_row("Command palette", key(A::CommandPalette), p),
+        ]
+        .spacing(0.0),
+        column![
+            section_label("VIEW", p),
+            chord_row("Cycle Preview / Edit / Split", key(A::QuickOpen), p),
+            chord_row("Toggle Split", key(A::SplitEditor), p),
+            chord_row("Focus mode", "F11".into(), p),
+            chord_row("Find in note", key(A::FindInFile), p),
+            chord_row("Close tab", key(A::CloseTab), p),
+        ]
+        .spacing(0.0),
+        column![
+            section_label("WRITING", p),
+            chord_row("Bold", "Ctrl+B".into(), p),
+            chord_row("Italic", "Ctrl+I".into(), p),
+            chord_row("Link", "Ctrl+Shift+K".into(), p),
+            chord_row("Strikethrough", "Ctrl+Shift+X".into(), p),
+            chord_row("Link to a note (autocomplete)", "[[".into(), p),
+            chord_row("Paste image into assets/", "Ctrl+V".into(), p),
+        ]
+        .spacing(0.0),
+    ]
+    .spacing(24.0)
+    .into()
+}
+
 fn category_content(state: &State, p: Palette) -> Element<'static, Message> {
-    let content = match state.settings_category {
+    let notes = state.app_mode == state::AppMode::Markdown;
+    let content = match state::effective_settings_category(state) {
         SettingsCategory::Explorer => explorer_content(state, p),
+        SettingsCategory::Editor if notes => notes_editor_content(state, p),
         SettingsCategory::Editor => editor_content(state, p),
         SettingsCategory::Toolchains => toolchains_content(state, p),
+        SettingsCategory::Shortcuts if notes => notes_shortcuts_content(state, p),
         SettingsCategory::Shortcuts => shortcuts_content(state, p),
         SettingsCategory::About => about_content(state, p),
+        SettingsCategory::Notes => notes_content(state, p),
     };
     scrollable(container(content).width(Length::Fill).padding(20.0))
         .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))

@@ -893,6 +893,56 @@ pub enum Message {
     NotesOpenFile(PathBuf),
     /// Folder sidebar "+": a new empty note in the notes folder.
     NotesNewInFolder,
+    /// The notes folder's tags and links, indexed in the background
+    /// (`notes_index::reindex_notes`), for the folder they were built for.
+    NotesIndexed(Option<PathBuf>, Box<NotesIndex>),
+    /// Full-text matches for the sidebar filter, for the query they answer.
+    NotesSearchResults(String, Vec<NotesHit>),
+    /// A sidebar search hit: open the note at that line.
+    NotesOpenHit(PathBuf, usize, usize),
+    /// A tag in the sidebar's TAGS list: filter by it.
+    NotesFilterTag(String),
+    NotesToggleTags,
+    /// Toolbar "Links": show/hide the backlinks panel.
+    NotesToggleLinks,
+    /// Rename a note (`None`: the active one) — F2, or a sidebar
+    /// right-click — and the rename box's edits.
+    NotesBeginRename(Option<PathBuf>),
+    NotesRenameChanged(String),
+    NotesCommitRename,
+    /// Today's daily note (Ctrl+Shift+D).
+    NotesDaily,
+    NotesNewFromTemplate(PathBuf),
+    NotesOpenTemplatesFolder,
+    /// Open/close a toolbar dropdown.
+    NotesToggleMenu(NotesMenu),
+    /// Export the active note: ask where, then the export's outcome.
+    NotesExport(ExportFormat),
+    NotesExportTo(ExportFormat, Option<PathBuf>),
+    NotesExportDone(Result<PathBuf, String>),
+    /// Focus mode on/off (F11).
+    NotesToggleFocus,
+    /// A preview task checkbox was clicked: its index in document order.
+    MdToggleTask { pane: Pane, index: usize },
+    /// Ctrl+V in a note: what `read_clipboard_attachment` found (`None`:
+    /// paste text as usual).
+    MdPasteAttachment { pane: Pane, attachment: Option<ClipboardAttachment> },
+    /// A file dropped onto the window.
+    FileDropped(PathBuf),
+    /// Spell checking: the dictionary loaded (or didn't), a suggestion
+    /// picked, a word added to the personal dictionary, the switch.
+    SpellDictLoaded(Result<SpellDict, String>),
+    SpellReplace(String),
+    SpellAddWord,
+    ToggleSpellcheck,
+    /// Optional AI in Notes.
+    ToggleNotesAi,
+    NotesAiStart(NotesAiAction),
+    NotesAiQuestionChanged(String),
+    NotesAiSubmit,
+    NotesAiResult(u64, Result<String, String>),
+    NotesAiApply,
+    NotesAiClose,
     /// Code editor: open this Markdown file (or, with `None`, an empty
     /// session) in the standalone Notes window.
     OpenInNotes(Option<PathBuf>),

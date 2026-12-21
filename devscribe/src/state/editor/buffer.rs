@@ -68,6 +68,10 @@ impl EditorState {
             markdown_text_mode: false,
             markdown_headings: Vec::new(),
             markdown_toc_open: false,
+            markdown_tasks: Vec::new(),
+            notes_syntax: notes_syntax_enabled(),
+            spelling: Rc::new(Vec::new()),
+            spell_revision: None,
             diff: DiffStatus::default(),
             gutter_marks: Rc::new(Vec::new()),
             hunks: Rc::new(Vec::new()),
@@ -559,7 +563,11 @@ impl EditorState {
         // Raw HTML (`<img>`, `<div align=center>`, ...) rewritten into
         // Markdown first: iced's parser drops HTML, so a README's HTML-only
         // screenshots would otherwise never show.
-        let source = if is_markdown { markdown_html_to_md(text) } else { std::borrow::Cow::Borrowed(text) };
+        self.markdown_tasks = if is_markdown { markdown_task_offsets(text) } else { Vec::new() };
+        // Notes mode reads `[[wikilinks]]` and `#tags` too (see
+        // `notes_index::notes_preview_source`).
+        let notes = if is_markdown && self.notes_syntax { notes_preview_source(text) } else { std::borrow::Cow::Borrowed(text) };
+        let source = if is_markdown { markdown_html_to_md(notes.as_ref()) } else { std::borrow::Cow::Borrowed(text) };
         let text = source.as_ref();
         self.markdown = is_markdown.then(|| iced::widget::markdown::Content::parse(text));
         self.markdown_headings =
@@ -676,7 +684,7 @@ impl EditorState {
     }
 
     /// Keeps the cursor inside the buffer after an edit made elsewhere in it.
-    pub(super) fn clamp_cursor(&mut self) {
+    pub(crate) fn clamp_cursor(&mut self) {
         self.cursor.line = self.cursor.line.min(self.document.line_count().saturating_sub(1));
         self.cursor.col = self.cursor.col.min(self.document.line_len_chars(self.cursor.line));
     }
