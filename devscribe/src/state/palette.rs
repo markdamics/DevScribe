@@ -245,6 +245,13 @@ pub fn rename_prompt_id() -> iced::widget::Id {
 /// Search, Git and task entries, which need a project rather than a note.
 fn push_project_entries(state: &State, entries: &mut Vec<PaletteEntry>) {
     use devscribe_core::conflict::Resolution;
+    if let Some(turn) = state.ai_changes.last_undoable().filter(|_| !state.chat.turn_active) {
+        let message = Message::AiChanges(AiChangesMsg::UndoTurn { id: turn.id, force: false });
+        entries.push(PaletteEntry { label: "AI: Undo Last Turn".into(), action: PaletteAction::Send(Box::new(message)) });
+    }
+    if !state.ai_changes.review.is_empty() {
+        entries.push(PaletteEntry { label: "AI: Review Changes".into(), action: PaletteAction::Send(Box::new(Message::AiChanges(AiChangesMsg::OpenReview))) });
+    }
     let mut shortcut = |label: &str, action| {
         entries.push(PaletteEntry { label: label.to_string(), action: PaletteAction::Shortcut(action) });
     };
@@ -255,6 +262,10 @@ fn push_project_entries(state: &State, entries: &mut Vec<PaletteEntry>) {
     shortcut("Tasks: Show / Hide Panel", ShortcutAction::TasksPanel);
     if state.tasks.run.is_some() {
         shortcut("Tasks: Run Last Task Again", ShortcutAction::RerunTask);
+    }
+    if state.app_mode == AppMode::Code && active_editor(state).is_some() {
+        shortcut("AI: Edit Selection\u{2026}", ShortcutAction::InlineEdit);
+        shortcut("AI: Fix Problem at Cursor", ShortcutAction::FixWithAi);
     }
     if let Some(editor) = active_editor(state) {
         if state.repo.is_some() {

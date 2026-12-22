@@ -88,7 +88,8 @@ fn the_default_table_is_sound() {
 fn shift_counts_for_letters_but_not_for_symbols() {
     let keymap = Keymap::default();
     assert_eq!(keymap.action(&chord("Ctrl+Shift+F"), Scope::Anywhere), Some(ShortcutAction::FindInProject));
-    assert_eq!(keymap.action(&chord("Ctrl+Shift+K"), Scope::Anywhere), None);
+    assert_eq!(keymap.action(&chord("Ctrl+Shift+Q"), Scope::Anywhere), None);
+    assert_eq!(keymap.action(&chord("Ctrl+Shift+K"), Scope::Anywhere), Some(ShortcutAction::InlineEdit));
     // A layout where `/` is typed with Shift.
     assert_eq!(keymap.action(&chord("Ctrl+Shift+/"), Scope::Editor), Some(ShortcutAction::ToggleComment));
     assert_eq!(keymap.action(&chord("Ctrl+Shift+["), Scope::Editor), Some(ShortcutAction::Fold));

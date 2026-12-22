@@ -1,3 +1,4 @@
+pub mod ai_review;
 pub mod breadcrumb_bar;
 pub mod chat_panel;
 pub mod command_palette;
@@ -9,6 +10,7 @@ pub mod history_view;
 pub mod find_bar;
 pub mod flash;
 pub mod hover_popup;
+pub mod inline_edit_panel;
 pub mod json_view;
 pub mod logo_mark;
 pub mod markdown_shell;

@@ -202,3 +202,57 @@ fn hunks_and_gutter_marks_agree() {
     };
     assert_eq!(from_hunks, gutter_marks(&lines, 5));
 }
+
+#[test]
+fn change_hunks_finds_each_region_without_context() {
+    let old = "a\nb\nc\nd\ne\n";
+    let new = "a\nB\nc\nd\ne\nf\n";
+    let hunks = change_hunks(old, new);
+    assert_eq!(hunks, vec![ChangeHunk { old: 1..2, new: 1..2 }, ChangeHunk { old: 5..5, new: 5..6 }]);
+}
+
+#[test]
+fn change_hunks_of_equal_texts_is_empty() {
+    assert!(change_hunks("x\ny\n", "x\ny\n").is_empty());
+}
+
+#[test]
+fn accepting_and_rejecting_each_hunk_converges() {
+    let old = "fn a() {}\nfn b() {}\nfn c() {}\n";
+    let new = "fn a() { 1 }\nfn b() {}\nfn d() {}\nfn c() {}\n";
+    let hunks = change_hunks(old, new);
+    assert_eq!(hunks.len(), 2);
+
+    // Accept the first: the old text takes the new lines.
+    let accepted = splice_lines(old, hunks[0].old.clone(), new, hunks[0].new.clone());
+    assert_eq!(accepted, "fn a() { 1 }\nfn b() {}\nfn c() {}\n");
+    assert_eq!(change_hunks(&accepted, new).len(), 1);
+
+    // Reject the second: the new text gets the old lines back.
+    let rejected = splice_lines(new, hunks[1].new.clone(), old, hunks[1].old.clone());
+    assert_eq!(rejected, "fn a() { 1 }\nfn b() {}\nfn c() {}\n");
+    assert_eq!(rejected, accepted);
+}
+
+#[test]
+fn splice_keeps_a_missing_final_newline_from_gluing_lines() {
+    // The new text ends without a newline; rejecting a hunk in front of
+    // another line must not join them.
+    let old = "x\ny";
+    let new = "x\nz\ny";
+    let hunks = change_hunks(old, new);
+    let rejected = splice_lines(new, hunks[0].new.clone(), old, hunks[0].old.clone());
+    assert_eq!(rejected, old);
+    let accepted = splice_lines(old, hunks[0].old.clone(), new, hunks[0].new.clone());
+    assert_eq!(accepted, new);
+}
+
+#[test]
+fn splice_at_end_of_text_without_newline() {
+    let old = "a\nb";
+    let new = "a\nc";
+    let hunks = change_hunks(old, new);
+    assert_eq!(hunks.len(), 1);
+    assert_eq!(splice_lines(new, hunks[0].new.clone(), old, hunks[0].old.clone()), old);
+    assert_eq!(splice_lines(old, hunks[0].old.clone(), new, hunks[0].new.clone()), new);
+}

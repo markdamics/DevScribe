@@ -22,6 +22,7 @@
 - Markdown preview anchor-link and relative-file-link navigation
 - Markdown preview inline local images
 - Markdown preview zoom control
+- Markdown preview Mermaid diagrams (```` ```mermaid ```` fences, rendered offline in theme colors; also in HTML/PDF export)
 - Diff view (working tree) — unified or side-by-side, word-level highlighting, ignore-whitespace toggle
 - Word wrap / density settings
 - Adjustable text scale
@@ -70,6 +71,10 @@
 - Fix bug / explain selection from chat
 - Diff preview of AI-proposed changes
 - Permission modes for agent actions
+- Undo an AI turn in one click: every file the agent edited goes back to how it was before that turn (and any later ones). If a file changed since, it asks first
+- Review AI changes hunk by hunk across all edited files: Accept or Reject each hunk, each file, or everything (Review changes, above the chat input)
+- Inline edit: select code, `Ctrl+Shift+K` (or right-click → Edit with AI…), describe the change, and the proposed diff shows right under the code; Enter accepts it as one undo step
+- Fix with AI on problems: `Alt+.`, right-click → Fix with AI, or the button on each row of the Problems panel
 
 ## Project & File Management
 - Sidebar file tree

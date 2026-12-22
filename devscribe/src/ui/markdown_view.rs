@@ -775,6 +775,65 @@ impl<'a> PreviewViewer<'a> {
             .align_x(align)
             .into()
     }
+
+    /// A ```` ```mermaid ```` fence: the diagram, centered on the same
+    /// tinted box a code block gets and drawn in the theme's colors, at the
+    /// preview's zoom but never wider than the pane. Copy still copies the
+    /// source. A diagram that doesn't parse shows its source as a plain
+    /// code block, with the renderer's message underneath.
+    fn mermaid_block(
+        &self,
+        settings: markdown::Settings,
+        language: Option<&'a str>,
+        code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> Element<'a, PreviewMsg> {
+        let p = self.p;
+        let bg = tint(p, 0.06);
+        let block_bg = devscribe_core::theme::Rgba { r: bg.r, g: bg.g, b: bg.b, a: 1.0 };
+        let boxed = move |content: Element<'a, PreviewMsg>| {
+            container(content).padding(settings.text_size.0).width(Length::Fill).style(move |_theme| container::Style {
+                background: Some(tint(p, 0.06).into()),
+                border: Border { color: color(p.border_hairline), width: 1.0, radius: 6.0.into() },
+                ..container::Style::default()
+            })
+        };
+        // The diagram's 14px text tracks the preview's 16px body text.
+        let scale = settings.text_size.0 / 16.0;
+        match crate::mermaid::preview(code, p, block_bg, scale) {
+            crate::mermaid::Preview::Diagram { handle, width, .. } => {
+                let picture = container(iced::widget::svg(handle).width(Length::Fill).content_fit(ContentFit::Contain))
+                    .max_width(width)
+                    .width(Length::Fill);
+                let body = boxed(container(picture).center_x(Length::Fill).into());
+                with_copy_button(settings, p, code, body.into())
+            }
+            crate::mermaid::Preview::Error(err) => {
+                let source = column(self.code_lines(settings, language, code, lines)).width(Length::Fill);
+                let message = text(format!("Mermaid: {err}"))
+                    .font(prose(Weight::Normal))
+                    .size(settings.code_size)
+                    .color(color(p.status_danger))
+                    .wrapping(PREVIEW_WRAPPING)
+                    .width(Length::Fill);
+                boxed(column![source, message].spacing(settings.text_size.0 * 0.75).into()).into()
+            }
+        }
+    }
+}
+
+/// `body` (a code block's box) with GitHub's Copy button in its corner,
+/// copying `code`.
+fn with_copy_button<'a>(settings: markdown::Settings, p: Palette, code: &str, body: Element<'a, PreviewMsg>) -> Element<'a, PreviewMsg> {
+    let copy = button(text("Copy").font(fonts::mono(Weight::Medium)).size(settings.code_size.0 * 0.85).color(color(p.text_muted)))
+        .padding([2.0, 8.0])
+        .on_press(PreviewMsg::Copy(code.to_owned()))
+        .style(move |_theme, status| button::Style {
+            background: Some(if status == button::Status::Hovered { color(p.surface_raised) } else { tint(p, 0.06) }.into()),
+            border: Border { color: color(p.border_hairline), width: 1.0, radius: 4.0.into() },
+            ..button::Style::default()
+        });
+    stack![body, container(copy).width(Length::Fill).align_x(Alignment::End).padding(6.0)].into()
 }
 
 /// The link an image sat inside (`[![alt](img)](target)`): iced keeps it
@@ -890,6 +949,9 @@ impl<'a> markdown::Viewer<'a, PreviewMsg> for PreviewViewer<'a> {
         lines: &'a [markdown::Text],
     ) -> Element<'a, PreviewMsg> {
         let p = self.p;
+        if crate::mermaid::is_mermaid_fence(language) {
+            return self.mermaid_block(settings, language, code, lines);
+        }
         let body = container(column(self.code_lines(settings, language, code, lines)).width(Length::Fill))
             .padding(settings.text_size.0)
             .width(Length::Fill)
@@ -898,17 +960,7 @@ impl<'a> markdown::Viewer<'a, PreviewMsg> for PreviewViewer<'a> {
                 border: Border { color: color(p.border_hairline), width: 1.0, radius: 6.0.into() },
                 ..container::Style::default()
             });
-        let copy = button(text("Copy").font(fonts::mono(Weight::Medium)).size(settings.code_size.0 * 0.85).color(color(p.text_muted)))
-            .padding([2.0, 8.0])
-            .on_press(PreviewMsg::Copy(code.to_owned()))
-            .style(move |_theme, status| button::Style {
-                background: Some(
-                    if status == button::Status::Hovered { color(p.surface_raised) } else { tint(p, 0.06) }.into(),
-                ),
-                border: Border { color: color(p.border_hairline), width: 1.0, radius: 4.0.into() },
-                ..button::Style::default()
-            });
-        stack![body, container(copy).width(Length::Fill).align_x(Alignment::End).padding(6.0)].into()
+        with_copy_button(settings, p, code, body.into())
     }
 
     fn unordered_list(&self, settings: markdown::Settings, bullets: &'a [markdown::Bullet]) -> Element<'a, PreviewMsg> {

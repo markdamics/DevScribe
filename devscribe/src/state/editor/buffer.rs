@@ -564,6 +564,9 @@ impl EditorState {
         // Markdown first: iced's parser drops HTML, so a README's HTML-only
         // screenshots would otherwise never show.
         self.markdown_tasks = if is_markdown { markdown_task_offsets(text) } else { Vec::new() };
+        if is_markdown && crate::mermaid::has_mermaid_fence(text) {
+            crate::mermaid::warm_up();
+        }
         // Notes mode reads `[[wikilinks]]` and `#tags` too (see
         // `notes_index::notes_preview_source`).
         let notes = if is_markdown && self.notes_syntax { notes_preview_source(text) } else { std::borrow::Cow::Borrowed(text) };

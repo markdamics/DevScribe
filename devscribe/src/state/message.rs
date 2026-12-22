@@ -816,6 +816,10 @@ pub enum Message {
     /// The header's ▼ / ▲ counters.
     Commit(CommitMsg),
     Dock(DockMsg),
+    /// Undo an AI turn / review the agent's changes hunk by hunk.
+    AiChanges(AiChangesMsg),
+    /// The inline AI edit and "Fix with AI" panel.
+    InlineEdit(InlineEditMsg),
     Shortcut(ShortcutMsg),
     Task(TaskMsg),
     History(HistoryMsg),

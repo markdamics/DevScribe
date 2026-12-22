@@ -194,6 +194,14 @@ fn html_export_embeds_images_and_resolves_wikilinks() {
 }
 
 #[test]
+fn html_export_draws_mermaid_diagrams() {
+    let source = "```mermaid\nflowchart LR\n  A --> B\n```\n\n```mermaid\nflowchart LR\n  A -->\n```\n";
+    let html = export_html(source, "Diagrams", None, None, &[]);
+    assert_eq!(html.matches("src=\"data:image/svg+xml;base64,").count(), 1, "{html}");
+    assert!(html.contains("language-mermaid"), "a diagram that doesn't parse stays a code block: {html}");
+}
+
+#[test]
 fn rename_validates_the_new_name() {
     let f = Folder::new("rename-check");
     let a = f.write("a.md", "");

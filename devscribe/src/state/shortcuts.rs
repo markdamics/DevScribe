@@ -105,6 +105,8 @@ pub fn shortcut_message(action: ShortcutAction) -> Option<Message> {
         A::ChatNewSession => Message::ChatNewSession,
         A::ChatActions => Message::ChatToggleActions,
         A::ChatAttach => Message::ChatAttachFileDialog,
+        A::InlineEdit => Message::InlineEdit(InlineEditMsg::Start),
+        A::FixWithAi => Message::InlineEdit(InlineEditMsg::FixAtCursor),
         A::ToggleComment
         | A::NextOccurrence
         | A::JumpNextOccurrence

@@ -326,7 +326,7 @@ pub fn spell_replace(state: &mut State, replacement: String) -> iced::Task<Messa
     let start = editor.document.char_index(menu.start.line, menu.start.col);
     let end = editor.document.char_index(menu.end.line, menu.end.col);
     let rope = editor.document.text();
-    if end > rope.len_chars() || rope.slice(start..end).to_string() != menu.word {
+    if end > rope.len_chars() || rope.slice(start..end) != menu.word {
         return iced::Task::none();
     }
     let (a, b) = (rope.char_to_byte(start), rope.char_to_byte(end));

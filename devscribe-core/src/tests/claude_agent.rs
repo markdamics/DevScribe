@@ -597,10 +597,71 @@ fn generate_settings_gates_bash_with_the_same_rule_as_edit_write() {
     let manual_with_bash = generate_settings(&exe, &socket, PermissionMode::Manual, true);
     assert_eq!(manual_with_bash["hooks"]["PreToolUse"][0]["matcher"], "Edit|Write|Bash");
 
-    // Non-gating modes stay hook-free regardless of `allow_bash` — the same
-    // `json!({})` `generate_settings` has always returned for them.
-    for mode in [PermissionMode::EditAuto, PermissionMode::Plan, PermissionMode::Auto] {
-        assert_eq!(generate_settings(&exe, &socket, mode, false), json!({}));
-        assert_eq!(generate_settings(&exe, &socket, mode, true), json!({}));
+    // The snapshot hook always follows the permission hook.
+    assert_eq!(manual_no_bash["hooks"]["PreToolUse"][1]["matcher"], SNAPSHOT_TOOLS);
+    let command = manual_no_bash["hooks"]["PreToolUse"][1]["hooks"][0]["command"].as_str().unwrap();
+    assert!(command.contains("--claude-snapshot-hook"), "{command}");
+
+    // Non-gating modes have only the snapshot hook, whatever `allow_bash` is.
+    for mode in [PermissionMode::EditAuto, PermissionMode::Auto] {
+        for allow_bash in [false, true] {
+            let settings = generate_settings(&exe, &socket, mode, allow_bash);
+            let entries = settings["hooks"]["PreToolUse"].as_array().unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["matcher"], SNAPSHOT_TOOLS);
+        }
     }
+    // Plan can't edit anything, so it needs no hooks at all.
+    assert_eq!(generate_settings(&exe, &socket, PermissionMode::Plan, false), json!({}));
+    assert_eq!(generate_settings(&exe, &socket, PermissionMode::Plan, true), json!({}));
+}
+
+#[test]
+fn snapshot_target_resolves_relative_paths_and_notebooks() {
+    let root = Path::new("/proj");
+    assert_eq!(snapshot_target(root, &json!({"file_path": "/abs/a.rs"})), Some(PathBuf::from("/abs/a.rs")));
+    assert_eq!(snapshot_target(root, &json!({"file_path": "src/a.rs"})), Some(PathBuf::from("/proj/src/a.rs")));
+    assert_eq!(snapshot_target(root, &json!({"notebook_path": "n.ipynb"})), Some(PathBuf::from("/proj/n.ipynb")));
+    assert_eq!(snapshot_target(root, &json!({"file_path": ""})), None);
+    assert_eq!(snapshot_target(root, &json!({"command": "ls"})), None);
+}
+
+#[test]
+fn read_snapshot_reports_missing_files_as_none() {
+    let dir = std::env::temp_dir().join(format!("devscribe-snapshot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    assert_eq!(read_snapshot(&file), Some(None));
+    std::fs::write(&file, b"hello").unwrap();
+    assert_eq!(read_snapshot(&file), Some(Some(b"hello".to_vec())));
+    assert_eq!(read_snapshot(&dir), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The snapshot hook's socket round trip: the event arrives, and the hook
+/// gets its (empty) answer so the tool call can go on.
+#[test]
+fn snapshot_connection_reports_the_file_and_answers() {
+    let dir = std::env::temp_dir().join(format!("devscribe-snapshot-conn-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("b.txt"), "before").unwrap();
+    let socket = dir.join("s.sock");
+    let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+    let (tx, mut rx) = mpsc::unbounded();
+    spawn_permission_listener(socket.clone(), dir.clone(), pending, tx).unwrap();
+
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    let request = json!({"devscribe_snapshot": {"tool_name": "Edit", "tool_input": {"file_path": "b.txt"}}});
+    writeln!(stream, "{request}").unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(stream).read_line(&mut reply).unwrap();
+    assert_eq!(reply.trim(), "{}");
+    match rx.try_recv() {
+        Ok(ClaudeEvent::FileSnapshot { path, before }) => {
+            assert_eq!(path, dir.join("b.txt"));
+            assert_eq!(before.as_deref(), Some(&b"before"[..]));
+        }
+        other => panic!("expected a FileSnapshot, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

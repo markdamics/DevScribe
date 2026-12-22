@@ -325,7 +325,7 @@ fn diagnostic_row(path: &Path, root: &Path, d: &EditorDiagnostic, p: Palette) ->
         d.start.col + 1,
     );
 
-    button(
+    let jump = button(
         row![
             widgets::dot(color(severity_color), 6.0),
             text(location)
@@ -349,8 +349,14 @@ fn diagnostic_row(path: &Path, root: &Path, d: &EditorDiagnostic, p: Palette) ->
             background: if hovered { Some(color(p.surface_raised).into()) } else { None },
             ..button::Style::default()
         }
-    })
-    .into()
+    });
+    let fix = crate::ui::ai_review::small_button(
+        "Fix with AI",
+        Some(Message::InlineEdit(crate::state::InlineEditMsg::FixAt(path.to_path_buf(), d.start))),
+        false,
+        p,
+    );
+    row![jump, container(fix).padding([0.0, 12.0])].align_y(Alignment::Center).into()
 }
 
 /// The Problems dock panel: every diagnostic across all open files, listed

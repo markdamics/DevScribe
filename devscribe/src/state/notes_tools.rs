@@ -599,6 +599,7 @@ pub fn export_html(source: &str, title: &str, note_dir: Option<&Path>, root: Opt
         }
         other => other,
     });
+    let events = with_mermaid_diagrams(events).into_iter();
     let mut body = String::new();
     pulldown_cmark::html::push_html(&mut body, events);
     format!(
@@ -606,6 +607,39 @@ pub fn export_html(source: &str, title: &str, note_dir: Option<&Path>, root: Opt
         env!("CARGO_PKG_VERSION"),
         html_escape(title),
     )
+}
+
+/// Swaps each ```` ```mermaid ```` fence in `events` for its rendered
+/// diagram (`mermaid::export_img`). A fence that doesn't render stays a
+/// code block.
+fn with_mermaid_diagrams<'e>(events: impl Iterator<Item = pulldown_cmark::Event<'e>>) -> Vec<pulldown_cmark::Event<'e>> {
+    use pulldown_cmark::{CodeBlockKind, CowStr, Event, Tag, TagEnd};
+    let mut out = Vec::new();
+    let mut fence: Option<Vec<Event<'e>>> = None;
+    for event in events {
+        match (&mut fence, event) {
+            (None, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))) if crate::mermaid::is_mermaid_fence(Some(&info)) => {
+                fence = Some(vec![Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))]);
+            }
+            (Some(held), Event::End(TagEnd::CodeBlock)) => {
+                let code: String = held.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_ref()) } else { None }).collect();
+                match crate::mermaid::export_img(&code) {
+                    Some(img) => out.push(Event::Html(CowStr::from(img))),
+                    None => {
+                        out.append(held);
+                        out.push(Event::End(TagEnd::CodeBlock));
+                    }
+                }
+                fence = None;
+            }
+            (Some(held), event) => held.push(event),
+            (None, event) => out.push(event),
+        }
+    }
+    if let Some(held) = fence {
+        out.extend(held);
+    }
+    out
 }
 
 /// Browsers that can print a page to PDF headlessly, best first.
@@ -873,6 +907,12 @@ fn ai_system_prompt(action: NotesAiAction) -> &'static str {
 /// Runs the Claude Code CLI once, with no tools and nothing saved, on
 /// `prompt`. Blocking: run off the UI thread.
 pub fn run_claude_once(system: &str, prompt: &str) -> Result<String, String> {
+    run_claude_once_untrimmed(system, prompt).map(|out| out.trim().to_string())
+}
+
+/// `run_claude_once`, but with the answer's whitespace left alone — code
+/// keeps its first line's indentation.
+pub fn run_claude_once_untrimmed(system: &str, prompt: &str) -> Result<String, String> {
     use std::io::{Read, Write};
     let mut child = std::process::Command::new("claude")
         .args(["-p", "--output-format", "text", "--tools", "", "--no-session-persistence", "--system-prompt", system])
@@ -920,7 +960,7 @@ pub fn run_claude_once(system: &str, prompt: &str) -> Result<String, String> {
     let out = out_reader.join().unwrap_or_default();
     let err = err_reader.join().unwrap_or_default();
     if status.success() && !out.trim().is_empty() {
-        Ok(out.trim().to_string())
+        Ok(out)
     } else {
         let detail = if err.trim().is_empty() { out.trim().to_string() } else { err.trim().to_string() };
         Err(if detail.is_empty() { format!("claude exited with {status}") } else { detail.chars().take(400).collect() })

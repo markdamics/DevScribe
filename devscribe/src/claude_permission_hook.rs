@@ -37,3 +37,22 @@ fn deny(reason: &str) {
     let response = serde_json::json!({"decision": "block", "reason": reason});
     println!("{response}");
 }
+
+/// `--claude-snapshot-hook <socket>`: the `PreToolUse` hook that lets the
+/// running session copy a file before `claude` edits it (see
+/// `claude_agent::ClaudeEvent::FileSnapshot`). Waits for the session's
+/// answer so the copy is taken before the edit happens, then prints
+/// nothing — no decision, so the tool call goes on exactly as it would
+/// without this hook. Every failure is silent for the same reason: a
+/// snapshot that couldn't be taken must never block the edit itself.
+pub fn run_snapshot(socket_path: &Path) {
+    let mut request = String::new();
+    if std::io::stdin().read_to_string(&mut request).is_err() {
+        return;
+    }
+    let Ok(inner) = serde_json::from_str::<serde_json::Value>(request.trim()) else {
+        return;
+    };
+    let wrapped = serde_json::json!({ "devscribe_snapshot": inner });
+    let _ = forward(socket_path, &wrapped.to_string());
+}

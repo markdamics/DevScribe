@@ -399,6 +399,8 @@ shortcuts! {
         ChatNewSession "chat-new-session" "New session" Anywhere "Ctrl+Alt+I",
         ChatActions "chat-actions" "Open actions menu" Anywhere "Ctrl+Shift+U",
         ChatAttach "chat-attach" "Attach file" Anywhere "Ctrl+U",
+        InlineEdit "ai-inline-edit" "Edit selection with AI" Anywhere "Ctrl+Shift+K",
+        FixWithAi "ai-fix" "Fix problem with AI" Anywhere "Alt+.",
     }
 }
 

@@ -11,7 +11,7 @@ use crate::state::{self, ChatMode, EditorState, Message, Pane, State, TabKey};
 use crate::ui::editor_canvas::{self, EditorCanvas};
 use crate::ui::{
     breadcrumb_bar, chat_panel, history_view, command_palette, completions, context_menu, diff_view, dock, find_bar, flash,
-    hover_popup, json_view, markdown_view, open_project_prompt, overview_ruler, quick_open, references_panel,
+    hover_popup, inline_edit_panel, json_view, markdown_view, open_project_prompt, overview_ruler, quick_open, references_panel,
     search_view, settings_panel, sidebar, status_bar, tab_bar, title_bar, toast, welcome, which_key,
 };
 use crate::widgets;
@@ -167,6 +167,16 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         .and_then(|g| g.insert_text.lines().next())
         .filter(|line| !line.is_empty())
         .map(str::to_string);
+
+    // The inline AI edit panel sits right under the lines it edits, kept
+    // inside the viewport when they're scrolled out of it. Word wrap and
+    // folds can shift rows; `row_top` without wrap offsets is close enough
+    // for a floating panel.
+    let inline_edit = state.inline_edit.as_ref().filter(|e| pane == Pane::Primary && e.path == editor.path).map(|edit| {
+        let below = editor_canvas::row_top(&document, &unwrapped_offsets, None, &md, edit.last_line + 1, 0, font_size);
+        let top = (below - view.scroll_offset + 4.0).min(editor.viewport_height - 180.0).max(8.0);
+        (inline_edit_panel::view(edit, p), top)
+    });
 
     // `responsive` hands us the pane's actual available height up front
     // (rather than waiting for a scroll event to learn it), so the canvas
@@ -339,6 +349,16 @@ pub(crate) fn code_area(editor: &EditorState, state: &State, pane: Pane, p: Pale
         iced::widget::stack![base, find_bar::view(editor, p)].into()
     } else {
         base.into()
+    };
+    let editor_area: Element<'static, Message> = match inline_edit {
+        Some((panel, top)) => {
+            let gutter = editor_canvas::GUTTER_WIDTH + 8.0;
+            let positioned = container(panel)
+                .width(Length::Fill)
+                .padding(iced::Padding { top, right: overview_ruler::WIDTH + 16.0, bottom: 0.0, left: gutter });
+            iced::widget::stack![editor_area, positioned].into()
+        }
+        None => editor_area,
     };
 
     // The split pane skips this floating badge rather than rendering a

@@ -120,6 +120,56 @@ pub enum ClaudeEvent {
     /// — see that function's own doc. The chat panel's "Load earlier
     /// messages" affordance shows only after seeing this.
     HistoryTruncated,
+    /// What `path` held just before an `Edit`/`Write`/`MultiEdit`/
+    /// `NotebookEdit` call changed it — `None` when the file didn't exist
+    /// yet. Captured by the `--claude-snapshot-hook` `PreToolUse` hook (see
+    /// `generate_settings`), which blocks the tool call until the content
+    /// has been read, so this is always the *real* before-state rather than
+    /// whatever a racing read after `ToolUseStarted` might see. Lets the app
+    /// undo an AI turn and review its changes hunk by hunk. Files larger
+    /// than `SNAPSHOT_MAX_BYTES` (or unreadable ones) are never reported.
+    FileSnapshot { path: PathBuf, before: Option<Vec<u8>> },
+}
+
+/// The largest file `FileSnapshot` keeps a copy of.
+pub const SNAPSHOT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The tools whose target file gets snapshotted before they run.
+pub const SNAPSHOT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
+
+/// The file a file-editing tool call is about to change, resolved against
+/// `root` when the path is relative.
+pub fn snapshot_target(root: &Path, tool_input: &Value) -> Option<PathBuf> {
+    let raw = tool_input.get("file_path").or_else(|| tool_input.get("notebook_path")).and_then(Value::as_str)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() { path } else { root.join(path) })
+}
+
+/// `Some(None)` for a file that doesn't exist, `None` for one that can't
+/// be kept (too large, unreadable, a directory).
+pub fn read_snapshot(path: &Path) -> Option<Option<Vec<u8>>> {
+    match std::fs::metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+        Ok(meta) if !meta.is_file() || meta.len() > SNAPSHOT_MAX_BYTES => None,
+        Ok(_) => std::fs::read(path).ok().map(Some),
+    }
+}
+
+/// One `--claude-snapshot-hook` connection: snapshot the target file, send
+/// `FileSnapshot`, then answer so the hook process (and with it the tool
+/// call) can go on. Always answers, even when nothing could be kept —
+/// snapshots are best-effort and must never block an edit.
+fn handle_snapshot_request(mut stream: UnixStream, root: &Path, request: &Value, requests: &mpsc::UnboundedSender<ClaudeEvent>) {
+    if let Some(path) = request.get("tool_input").and_then(|input| snapshot_target(root, input))
+        && let Some(before) = read_snapshot(&path)
+    {
+        let _ = requests.unbounded_send(ClaudeEvent::FileSnapshot { path, before });
+    }
+    let _ = writeln!(stream, "{{}}");
 }
 
 /// Removes the generated socket and settings files on drop — critically,
@@ -162,7 +212,7 @@ type PendingMap = Arc<Mutex<HashMap<String, PendingPermission>>>;
 /// request line, and waits for exactly one JSON response line — so unlike
 /// most socket servers, there's no request/response multiplexing to do on
 /// the wire itself.
-fn handle_permission_connection(stream: UnixStream, pending: PendingMap, requests: mpsc::UnboundedSender<ClaudeEvent>) {
+fn handle_permission_connection(stream: UnixStream, root: &Path, pending: PendingMap, requests: mpsc::UnboundedSender<ClaudeEvent>) {
     let mut reader = std::io::BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -174,6 +224,10 @@ fn handle_permission_connection(stream: UnixStream, pending: PendingMap, request
     let Ok(request) = serde_json::from_str::<Value>(&line) else {
         return;
     };
+    if let Some(inner) = request.get("devscribe_snapshot") {
+        handle_snapshot_request(stream, root, inner, &requests);
+        return;
+    }
     let id = request.get("tool_use_id").and_then(Value::as_str).unwrap_or_default().to_string();
     let tool_name = request.get("tool_name").and_then(Value::as_str).unwrap_or_default().to_string();
     let tool_input = request.get("tool_input").cloned().unwrap_or(Value::Null);
@@ -209,14 +263,15 @@ fn handle_permission_connection(stream: UnixStream, pending: PendingMap, request
 /// exists — torn down implicitly when `run` returns and the bound listener
 /// (owned by that thread) is dropped along with the process exiting, or
 /// explicitly by removing the socket file, whichever comes first.
-fn spawn_permission_listener(socket_path: PathBuf, pending: PendingMap, requests: mpsc::UnboundedSender<ClaudeEvent>) -> std::io::Result<()> {
+fn spawn_permission_listener(socket_path: PathBuf, root: PathBuf, pending: PendingMap, requests: mpsc::UnboundedSender<ClaudeEvent>) -> std::io::Result<()> {
     let listener = UnixListener::bind(&socket_path)?;
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let pending = pending.clone();
             let requests = requests.clone();
-            std::thread::spawn(move || handle_permission_connection(stream, pending, requests));
+            let root = root.clone();
+            std::thread::spawn(move || handle_permission_connection(stream, &root, pending, requests));
         }
     });
     Ok(())
@@ -294,24 +349,26 @@ impl PermissionMode {
 /// `--disallowedTools` in `run` instead, same as before this toggle
 /// existed); when it's on, `Bash` joins `Edit`/`Write` and is gated by
 /// exactly the same `gates_edits` rule as they are.
+///
+/// Every mode that can edit files (all but `Plan`) also registers the
+/// `--claude-snapshot-hook` for `SNAPSHOT_TOOLS`, after the permission hook
+/// when there is one: it reports each target file's content before the
+/// edit (`ClaudeEvent::FileSnapshot`) and never blocks or decides anything.
 fn generate_settings(devscribe_exe: &std::path::Path, socket_path: &std::path::Path, mode: PermissionMode, allow_bash: bool) -> Value {
-    if !mode.gates_edits() {
+    if mode == PermissionMode::Plan {
         return json!({});
     }
-    let command = format!(
-        "\"{}\" --claude-permission-hook \"{}\"",
-        devscribe_exe.display(),
-        socket_path.display()
-    );
-    let matcher = if allow_bash { "Edit|Write|Bash" } else { "Edit|Write" };
-    json!({
-        "hooks": {
-            "PreToolUse": [{
-                "matcher": matcher,
-                "hooks": [{ "type": "command", "command": command }]
-            }]
-        }
-    })
+    let hook = |flag: &str| {
+        let command = format!("\"{}\" {flag} \"{}\"", devscribe_exe.display(), socket_path.display());
+        json!([{ "type": "command", "command": command }])
+    };
+    let mut entries = Vec::new();
+    if mode.gates_edits() {
+        let matcher = if allow_bash { "Edit|Write|Bash" } else { "Edit|Write" };
+        entries.push(json!({ "matcher": matcher, "hooks": hook("--claude-permission-hook") }));
+    }
+    entries.push(json!({ "matcher": SNAPSHOT_TOOLS, "hooks": hook("--claude-snapshot-hook") }));
+    json!({ "hooks": { "PreToolUse": entries } })
 }
 
 async fn emit_session_init_if_ready(
@@ -638,7 +695,7 @@ pub async fn run(root: PathBuf, binary: PathBuf, devscribe_exe: PathBuf, options
 
     let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
     let (perm_tx, mut perm_rx) = mpsc::unbounded::<ClaudeEvent>();
-    if let Err(err) = spawn_permission_listener(socket_path.clone(), pending.clone(), perm_tx) {
+    if let Err(err) = spawn_permission_listener(socket_path.clone(), root.clone(), pending.clone(), perm_tx) {
         let _ = output.send(ClaudeEvent::Unavailable(format!("couldn't start the permission-hook socket: {err}"))).await;
         return;
     }

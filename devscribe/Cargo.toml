@@ -44,6 +44,9 @@ iced_runtime = "0.14"
 # markdown_tables`), whose rows iced's own `markdown::Row` keeps private.
 # Pinned to the version `iced`'s markdown feature already builds.
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+# Mermaid fences in the Markdown preview (`mermaid.rs`): pure-Rust SVG
+# rendering. Library only: its defaults add a CLI and PNG output.
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 rfd = "0.17.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["preserve_order"] }

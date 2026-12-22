@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.7.0-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.8.2-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -68,6 +68,8 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - `@file`, `#symbol` and `/command` references
 - Diff preview of proposed changes
 - Permission modes: Manual · Auto-Edit · Plan · Auto
+- One-click undo of an AI turn, and per-hunk Accept / Reject review
+- Inline edit (`Ctrl+Shift+K`) and **Fix with AI** on problems
 - Copilot-style inline completion
 
 </td>
@@ -103,7 +105,7 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - High-contrast mode
 - Keyboard shortcuts you can change
 - Colors that follow your wallpaper (DankMaterialShell / matugen)
-- Markdown preview and JSON tree view
+- Markdown preview (with Mermaid diagrams) and JSON tree view
 
 </td>
 </tr>
@@ -220,6 +222,7 @@ All of these have syntax highlighting.
 | JSON · TOML · YAML · XML · INI · Markdown | — |
 
 > The complete list of features is in [docs/features.md](docs/features.md).
+> How the code is put together is in [docs/architecture.md](docs/architecture.md).
 
 ## Screenshots
 

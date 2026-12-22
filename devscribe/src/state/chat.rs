@@ -308,8 +308,17 @@ pub fn send_chat_text(state: &mut State, text: String) {
     // convention every other chat client follows, regardless of whether the
     // user had scrolled up to reread something first.
     state.chat_pinned_to_bottom = true;
+    if state.chat.sender.is_none() {
+        return;
+    }
+    begin_ai_turn(state, &text);
+    // After an undo, the agent still thinks its edits are in place.
+    let wire_text = match state.ai_changes.revert_note.take() {
+        Some(note) => format!("{note}\n\n{text}"),
+        None => text,
+    };
     if let Some(sender) = state.chat.sender.as_mut() {
-        state.chat.sending = sender.try_send(ClaudeCommand::SendPrompt(text)).is_ok();
+        state.chat.sending = sender.try_send(ClaudeCommand::SendPrompt(wire_text)).is_ok();
         state.chat.turn_active = state.chat.sending;
     }
 }
@@ -541,7 +550,11 @@ pub fn handle_chat_event(state: &mut State, event: ClaudeEvent) -> iced::Task<Me
     // says nothing about whether an in-flight prompt has been picked up yet.
     if !matches!(
         event,
-        ClaudeEvent::SessionStarting | ClaudeEvent::Ready(_) | ClaudeEvent::SessionInit { .. } | ClaudeEvent::HistoryTruncated
+        ClaudeEvent::SessionStarting
+            | ClaudeEvent::Ready(_)
+            | ClaudeEvent::SessionInit { .. }
+            | ClaudeEvent::HistoryTruncated
+            | ClaudeEvent::FileSnapshot { .. }
     ) {
         state.chat.sending = false;
     }
@@ -632,6 +645,7 @@ pub fn handle_chat_event(state: &mut State, event: ClaudeEvent) -> iced::Task<Me
             state.chat.input_tokens = input_tokens;
             state.chat.output_tokens = output_tokens;
             state.chat.turn_active = false;
+            finish_ai_turn(state);
             // A `Stop`-interrupted turn ends here with no final
             // `AssistantText` to flip a still-`streaming` bubble's caret
             // off (see `ClaudeCommand::Interrupt`'s own doc comment) — a
@@ -645,8 +659,10 @@ pub fn handle_chat_event(state: &mut State, event: ClaudeEvent) -> iced::Task<Me
             state.chat.status = ChatStatus::Unavailable(reason);
             state.chat.sender = None;
             state.chat.turn_active = false;
+            finish_ai_turn(state);
         }
         ClaudeEvent::HistoryTruncated => state.chat.history_truncated = true,
+        ClaudeEvent::FileSnapshot { path, before } => record_ai_snapshot(state, path, before),
     }
     sync_message_content(&mut state.chat);
     // Follow new output only while the user hasn't scrolled away from the

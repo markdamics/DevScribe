@@ -13,6 +13,7 @@ mod fuzzy;
 mod keymap;
 mod logging;
 mod md_instance;
+mod mermaid;
 mod recent_projects;
 mod recovery;
 mod server_install;
@@ -159,6 +160,12 @@ pub fn main() -> iced::Result {
     if let Some(pos) = args.iter().position(|a| a == "--claude-permission-hook") {
         if let Some(socket_path) = args.get(pos + 1) {
             claude_permission_hook::run(Path::new(socket_path));
+        }
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--claude-snapshot-hook") {
+        if let Some(socket_path) = args.get(pos + 1) {
+            claude_permission_hook::run_snapshot(Path::new(socket_path));
         }
         return Ok(());
     }

@@ -1411,7 +1411,9 @@ pub fn thread_view<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
         rows.push(row);
     }
 
-    let list: Element<'a, Message> = if rows.is_empty() { empty_state(state, p) } else {
+    let list: Element<'a, Message> = if state.ai_changes.review_open && !state.ai_changes.review.is_empty() {
+        crate::ui::ai_review::review_view(state, p)
+    } else if rows.is_empty() { empty_state(state, p) } else {
         scrollable(column(rows).spacing(12.0).padding(16.0).width(Length::Fill))
             .id(crate::state::chat_scroll_id())
             .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))
@@ -1425,8 +1427,10 @@ pub fn thread_view<'a>(state: &'a State, p: Palette) -> Element<'a, Message> {
             .into()
     };
 
+    let strip: Element<'a, Message> = crate::ui::ai_review::changes_strip(state, p).unwrap_or_else(|| Space::new().into());
     column![
         container(list).width(Length::Fill).height(Length::Fill),
+        strip,
         container(input_bar(state, p)).width(Length::Fill).padding(12.0).style(move |_theme| container::Style {
             background: Some(color(p.bg_base).into()),
             border: Border { color: color(p.border_hairline), width: 1.0, radius: 0.0.into() },

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["devscribe", "devscribe-core"]
 
 [workspace.package]
-version = "1.7.0"
+version = "1.8.2"
 edition = "2024"
 
 # CI runs clippy with `-D warnings`. These are matters of taste here: the big

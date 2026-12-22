@@ -235,6 +235,78 @@ pub fn gutter_marks(lines: &[DiffLine], new_line_count: usize) -> Vec<Option<Gut
     marks
 }
 
+/// One change region between two texts, in lines (`split_lines`' indices):
+/// `old` lines of the old text became `new` lines of the new one. Either
+/// range may be empty (a pure insertion or deletion). The unit the AI
+/// review accepts or rejects — no context lines, so applying one never
+/// touches its neighbours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeHunk {
+    pub old: std::ops::Range<usize>,
+    pub new: std::ops::Range<usize>,
+}
+
+/// `text`'s lines with their endings kept, the same tokens `similar`'s
+/// line diff works on, so `ChangeHunk` ranges index straight into this and
+/// joining it gives back `text` byte for byte.
+pub fn split_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n').collect()
+}
+
+/// Every change region from `old` to `new`, in order.
+pub fn change_hunks(old: &str, new: &str) -> Vec<ChangeHunk> {
+    TextDiff::from_lines(old, new)
+        .grouped_ops(0)
+        .into_iter()
+        .filter_map(|group| {
+            let changes: Vec<_> = group.iter().filter(|op| op.tag() != similar::DiffTag::Equal).collect();
+            let (first, last) = (changes.first()?, changes.last()?);
+            Some(ChangeHunk {
+                old: first.old_range().start..last.old_range().end,
+                new: first.new_range().start..last.new_range().end,
+            })
+        })
+        .collect()
+}
+
+/// `target` with its lines `target_range` replaced by `source`'s lines
+/// `source_range`. Accepting a hunk splices the new lines into the old
+/// text; rejecting one splices the old lines back into the new text.
+pub fn splice_lines(target: &str, target_range: std::ops::Range<usize>, source: &str, source_range: std::ops::Range<usize>) -> String {
+    let target_lines = split_lines(target);
+    let source_lines = split_lines(source);
+    let mut out = String::with_capacity(target.len());
+    let end = target_range.end.min(target_lines.len());
+    let start = target_range.start.min(end);
+    for line in &target_lines[..start] {
+        out.push_str(line);
+    }
+    let source_end = source_range.end.min(source_lines.len());
+    let source_start = source_range.start.min(source_end);
+    let mut inserted: Vec<&str> = source_lines[source_start..source_end].to_vec();
+    // Spliced into the middle of `target`, a last source line with no line
+    // ending would glue itself to the line after it.
+    let mut owned_last = None;
+    if end < target_lines.len()
+        && let Some(last) = inserted.last()
+        && !last.ends_with('\n')
+    {
+        let ending = if target_lines[end.saturating_sub(1)].ends_with("\r\n") { "\r\n" } else { "\n" };
+        owned_last = Some(format!("{last}{ending}"));
+        inserted.pop();
+    }
+    for line in inserted {
+        out.push_str(line);
+    }
+    if let Some(last) = owned_last {
+        out.push_str(&last);
+    }
+    for line in &target_lines[end..] {
+        out.push_str(line);
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "tests/diff.rs"]
 mod tests;

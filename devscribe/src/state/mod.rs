@@ -28,12 +28,14 @@ use crate::session;
 use crate::settings;
 use crate::ui::editor_canvas;
 
+mod ai_changes;
 mod chat;
 mod diagnostics;
 mod dock;
 mod editor;
 mod file_history;
 mod git_panel;
+mod inline_edit;
 mod leader;
 mod lsp_pool;
 mod notes;
@@ -49,12 +51,14 @@ mod project_search;
 mod shortcuts;
 mod subscriptions;
 mod tree;
+pub use ai_changes::*;
 pub use chat::*;
 pub use diagnostics::*;
 pub use dock::*;
 pub use editor::*;
 pub use file_history::*;
 pub use git_panel::*;
+pub use inline_edit::*;
 pub use leader::*;
 pub use lsp_pool::*;
 pub use notes::*;
@@ -909,6 +913,12 @@ pub struct State {
     /// AI panel.
     pub notes_ai_enabled: bool,
     pub notes_ai: NotesAi,
+    /// What the chat agent changed on disk, for undo and review — see
+    /// `ai_changes`.
+    pub ai_changes: AiChanges,
+    /// The inline AI edit / "Fix with AI" panel, while open — see
+    /// `inline_edit`.
+    pub inline_edit: Option<InlineEdit>,
     /// Where Split's editor and preview were last lined up — see
     /// `notes::MdScrollSync`.
     pub md_scroll_sync: MdScrollSync,
@@ -1327,6 +1337,8 @@ impl Default for State {
             spell_menu: None,
             notes_ai_enabled: settings.notes_ai,
             notes_ai: NotesAi::default(),
+            ai_changes: AiChanges::default(),
+            inline_edit: None,
             md_scroll_sync: MdScrollSync::default(),
             tab_size: settings.tab_size,
             show_line_numbers: settings.show_line_numbers,
@@ -4052,6 +4064,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             return finish_save_as(state, old_path, new_path);
         }
         Message::EscapePressed if state.leader.is_some() => state.leader = None,
+        Message::EscapePressed if state.inline_edit.is_some() => state.inline_edit = None,
+        Message::EscapePressed if state.ai_changes.confirm_undo.is_some() => state.ai_changes.confirm_undo = None,
         Message::EscapePressed if tree_escape(state) => {}
         Message::EscapePressed => {
             if state.code_actions.take().is_some() {
@@ -4327,6 +4341,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
         }
         Message::Dock(message) => return update_dock(state, message),
+        Message::AiChanges(message) => return update_ai_changes(state, message),
+        Message::InlineEdit(message) => return update_inline_edit(state, message),
         Message::Shortcut(message) => update_shortcuts(state, message),
         Message::Task(message) => return update_tasks(state, message),
         Message::History(message) => return update_history(state, message),

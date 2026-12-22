@@ -277,6 +277,23 @@ pub fn editor_menu_view(state: &State, p: Palette) -> Option<Element<'static, Me
         rows.push(menu_row("Organize Imports", "", Message::OrganizeImports, p));
         rows.push(widgets::hline(color(p.border_hairline)));
     }
+    // Inline AI edit and "Fix with AI" (code editor only: Notes has its own
+    // AI menu).
+    if state.app_mode != state::AppMode::Markdown
+        && let Some(path) = state::active_file_path(state)
+    {
+        rows.push(menu_row("Edit with AI\u{2026}", state.keymap.label(ShortcutAction::InlineEdit), Message::InlineEdit(state::InlineEditMsg::Start), p));
+        let pos = state::CursorPos { line: menu.line, col: menu.col };
+        if state::find_editor(state, &path).and_then(|e| state::diagnostic_at(e, pos)).is_some() {
+            rows.push(menu_row(
+                "Fix with AI",
+                state.keymap.label(ShortcutAction::FixWithAi),
+                Message::InlineEdit(state::InlineEditMsg::FixAt(path, pos)),
+                p,
+            ));
+        }
+        rows.push(widgets::hline(color(p.border_hairline)));
+    }
     if state.app_mode == state::AppMode::Markdown {
         // Notes: spelling suggestions for the word under the click, else a
         // couple of note actions.

@@ -30,7 +30,7 @@ use crate::state::{
 /// proportions stay the same as `font_size` changes via the settings panel.
 const LINE_HEIGHT_RATIO: f32 = 22.0 / 13.0;
 const CHAR_WIDTH_RATIO: f32 = 0.6;
-const GUTTER_WIDTH: f32 = 52.0;
+pub const GUTTER_WIDTH: f32 = 52.0;
 const TEXT_INSET: f32 = 4.0;
 const TOP_PAD: f32 = 12.0;
 
