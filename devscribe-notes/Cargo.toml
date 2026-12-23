@@ -1,0 +1,24 @@
+[package]
+name = "devscribe-notes"
+version.workspace = true
+edition.workspace = true
+
+# The grammars only color fenced code blocks here. A smaller build that
+# highlights just Markdown and config files:
+# `cargo build --release -p devscribe-notes --no-default-features --features lang-config`
+[features]
+default = ["all-languages"]
+all-languages = ["devscribe/all-languages"]
+lang-web = ["devscribe/lang-web"]
+lang-systems = ["devscribe/lang-systems"]
+lang-jvm = ["devscribe/lang-jvm"]
+lang-python = ["devscribe/lang-python"]
+lang-swift = ["devscribe/lang-swift"]
+lang-config = ["devscribe/lang-config"]
+
+[lints]
+workspace = true
+
+[dependencies]
+devscribe = { path = "../devscribe", default-features = false }
+iced = { version = "0.14", default-features = false }

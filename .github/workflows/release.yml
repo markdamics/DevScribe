@@ -9,7 +9,8 @@
 #
 # Nothing is published unless the checks in ci.yml pass too.
 #
-# One x86_64 binary, packaged five ways:
+# Two separate apps, `devscribe` (the code editor) and `devscribe-notes`, so
+# people can install either or both. Each x86_64 binary is packaged five ways:
 #   .tar.gz    any distro (unpack, run ./install.sh)
 #   .AppImage  any distro (chmod +x and run)
 #   .deb       Debian, Ubuntu, Linux Mint, Pop!_OS, elementary
@@ -57,32 +58,38 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --locked -p devscribe
+        run: cargo build --release --locked -p devscribe -p devscribe-notes
 
-      - name: Check the binary's shared libraries
+      - name: Check the binaries' shared libraries
         # Anything beyond glibc/libgcc here is a soname that may not exist on
         # every distro (Debian and Fedora name libbz2 differently, say).
         run: |
-          objdump -p target/release/devscribe | awk '/NEEDED/ {print $2}' | tee needed.txt
-          if grep -vE '^(libc|libm|libgcc_s|libpthread|libdl|librt|ld-linux-x86-64)\.so' needed.txt; then
-            echo "::error::Unexpected shared library dependency (listed above)"
-            exit 1
-          fi
-          target/release/devscribe --version
+          for app in devscribe devscribe-notes; do
+            objdump -p "target/release/$app" | awk '/NEEDED/ {print $2}' | tee needed.txt
+            if grep -vE '^(libc|libm|libgcc_s|libpthread|libdl|librt|ld-linux-x86-64)\.so' needed.txt; then
+              echo "::error::Unexpected shared library dependency of $app (listed above)"
+              exit 1
+            fi
+            "target/release/$app" --version
+          done
 
-      - name: Tarball
+      - name: Tarballs
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          name="devscribe-$VERSION-x86_64-unknown-linux-gnu"
-          mkdir -p "dist/$name"
-          cp README.md LICENSE target/release/devscribe "dist/$name/"
-          cp packaging/linux/devscribe.desktop packaging/linux/devscribe-notes.desktop packaging/linux/install.sh "dist/$name/"
-          cp devscribe/assets/icons/devscribe-icon-256.png "dist/$name/devscribe.png"
-          cp devscribe/assets/icons/devscribe-notes-icon-256.png "dist/$name/devscribe-notes.png"
-          chmod +x "dist/$name/install.sh"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          rm -r "dist/$name"
+          mkdir -p dist
+          package() {
+            app=$1 icon=$2
+            name="$app-$VERSION-x86_64-unknown-linux-gnu"
+            mkdir -p "build/$name"
+            cp README.md LICENSE "target/release/$app" "build/$name/"
+            cp "packaging/linux/$app.desktop" packaging/linux/install.sh "build/$name/"
+            cp "devscribe/assets/icons/$icon" "build/$name/$app.png"
+            chmod +x "build/$name/install.sh"
+            tar -C build -czf "dist/$name.tar.gz" "$name"
+          }
+          package devscribe devscribe-icon-256.png
+          package devscribe-notes devscribe-notes-icon-256.png
 
       - name: Install nfpm
         run: |
@@ -96,27 +103,34 @@ jobs:
         run: |
           for packager in deb rpm archlinux; do
             nfpm pkg --config packaging/linux/nfpm.yaml --packager "$packager" --target dist/
+            nfpm pkg --config packaging/linux/nfpm-notes.yaml --packager "$packager" --target dist/
           done
           ls -l dist
 
-      - name: AppImage
+      - name: AppImages
         env:
           VERSION: ${{ steps.version.outputs.version }}
           # The runner has no FUSE; let appimagetool unpack itself instead.
           APPIMAGE_EXTRACT_AND_RUN: 1
           ARCH: x86_64
         run: |
-          appdir=build/DevScribe.AppDir
-          install -Dm755 target/release/devscribe "$appdir/usr/bin/devscribe"
-          install -Dm644 packaging/linux/devscribe.desktop "$appdir/devscribe.desktop"
-          install -Dm644 devscribe/assets/icons/devscribe-icon-256.png "$appdir/devscribe.png"
-          install -Dm644 devscribe/assets/icons/devscribe-icon-256.png "$appdir/usr/share/icons/hicolor/256x256/apps/devscribe.png"
-          printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/devscribe" "$@"\n' > "$appdir/AppRun"
-          chmod +x "$appdir/AppRun"
+          mkdir -p build
           curl -fsSL -o build/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x build/appimagetool
-          build/appimagetool "$appdir" "dist/DevScribe-$VERSION-x86_64.AppImage"
-          "dist/DevScribe-$VERSION-x86_64.AppImage" --version
+          package() {
+            app=$1 title=$2 icon=$3
+            appdir="build/$title.AppDir"
+            install -Dm755 "target/release/$app" "$appdir/usr/bin/$app"
+            install -Dm644 "packaging/linux/$app.desktop" "$appdir/$app.desktop"
+            install -Dm644 "devscribe/assets/icons/$icon" "$appdir/$app.png"
+            install -Dm644 "devscribe/assets/icons/$icon" "$appdir/usr/share/icons/hicolor/256x256/apps/$app.png"
+            printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/%s" "$@"\n' "$app" > "$appdir/AppRun"
+            chmod +x "$appdir/AppRun"
+            build/appimagetool "$appdir" "dist/$title-$VERSION-x86_64.AppImage"
+            "dist/$title-$VERSION-x86_64.AppImage" --version
+          }
+          package devscribe DevScribe devscribe-icon-256.png
+          package devscribe-notes DevScribe-Notes devscribe-notes-icon-256.png
 
       - uses: actions/upload-artifact@v4
         with:
@@ -124,23 +138,29 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Installs each package with the distro's own package manager, which also
-  # proves the declared dependencies resolve, then runs the binary.
+  # Installs each app by itself with the distro's own package manager, which
+  # also proves the declared dependencies resolve, then runs the binary. Then
+  # adds the other app, to prove the two can be installed together.
   test:
-    name: Install on ${{ matrix.image }}
+    name: Install ${{ matrix.app }} on ${{ matrix.distro.image }}
     needs: build
     runs-on: ubuntu-latest
-    container: ${{ matrix.image }}
+    container: ${{ matrix.distro.image }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { image: "ubuntu:22.04", install: "apt-get update && apt-get install -y ./dist/*.deb" }
-          - { image: "ubuntu:24.04", install: "apt-get update && apt-get install -y ./dist/*.deb" }
-          - { image: "debian:12", install: "apt-get update && apt-get install -y ./dist/*.deb" }
-          - { image: "fedora:latest", install: "dnf install -y ./dist/*.rpm" }
-          - { image: "opensuse/tumbleweed", install: "zypper --non-interactive install --allow-unsigned-rpm ./dist/*.rpm" }
-          - { image: "archlinux:latest", install: "pacman -Sy --noconfirm && pacman -U --noconfirm ./dist/*.pkg.tar.zst" }
+        app: [devscribe, devscribe-notes]
+        distro:
+          - { image: "ubuntu:22.04", ext: deb, prepare: "apt-get update", install: "apt-get install -y" }
+          - { image: "ubuntu:24.04", ext: deb, prepare: "apt-get update", install: "apt-get install -y" }
+          - { image: "debian:12", ext: deb, prepare: "apt-get update", install: "apt-get install -y" }
+          - { image: "fedora:latest", ext: rpm, prepare: "true", install: "dnf install -y" }
+          - { image: "opensuse/tumbleweed", ext: rpm, prepare: "true", install: "zypper --non-interactive install --allow-unsigned-rpm" }
+          - { image: "archlinux:latest", ext: pkg.tar.zst, prepare: "pacman -Sy --noconfirm", install: "pacman -U --noconfirm" }
+    env:
+      APP: ${{ matrix.app }}
+      OTHER: ${{ matrix.app == 'devscribe' && 'devscribe-notes' || 'devscribe' }}
+      EXT: ${{ matrix.distro.ext }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -148,12 +168,24 @@ jobs:
           path: dist
 
       - name: Install
-        run: ${{ matrix.install }}
+        # The version's first digit keeps "devscribe" from matching the
+        # "devscribe-notes" file too.
+        run: |
+          ${{ matrix.distro.prepare }}
+          ${{ matrix.distro.install }} ./dist/"$APP"[-_][0-9]*."$EXT"
 
       - name: Run
         run: |
-          devscribe --version
-          test -f /usr/share/applications/devscribe.desktop
+          "$APP" --version
+          test -f "/usr/share/applications/$APP.desktop"
+          test ! -e "/usr/bin/$OTHER"
+          test ! -e "/usr/share/applications/$OTHER.desktop"
+
+      - name: Add the other app
+        run: |
+          ${{ matrix.distro.install }} ./dist/"$OTHER"[-_][0-9]*."$EXT"
+          "$APP" --version
+          "$OTHER" --version
 
   release:
     name: Publish release

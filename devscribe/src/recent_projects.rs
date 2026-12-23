@@ -49,8 +49,12 @@ fn load_from(path: &Path) -> Vec<RecentProject> {
 /// Best-effort: this list is a convenience (auto-reopen, recent-list
 /// display), not state the app can't function without, so a write failure
 /// (read-only config dir, disk full) is silently swallowed rather than
-/// surfaced anywhere.
+/// surfaced anywhere. Does nothing in tests, which would otherwise replace
+/// the developer's own list.
 pub fn save(list: &[RecentProject]) {
+    if cfg!(test) {
+        return;
+    }
     if let Some(path) = store_path() {
         save_to(&path, list);
     }

@@ -1,0 +1,51 @@
+# nfpm config for DevScribe Notes' .deb, .rpm and Arch packages, the
+# counterpart of nfpm.yaml (see there for how to run it and why the
+# dependencies are what they are). Expects target/release/devscribe-notes.
+#
+# Up to 1.8 the `devscribe` package held the Notes menu entry and icon too,
+# so an older one can't be installed next to this package.
+name: devscribe-notes
+arch: amd64
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: 1
+section: editors
+priority: optional
+maintainer: Mark Damics
+description: |
+  A standalone Markdown notes app.
+  DevScribe Notes edits and previews Markdown files, with wikilinks, tags,
+  daily notes, templates and spell check. It doesn't need the DevScribe
+  code editor.
+vendor: DevScribe
+homepage: https://github.com/markdamics/DevScribe
+license: MIT
+
+deb:
+  breaks: ["devscribe (<< 1.9.0)"]
+
+overrides:
+  deb:
+    depends: [libxkbcommon0]
+    recommends: [libvulkan1, libegl1, libwayland-client0, libxkbcommon-x11-0]
+    replaces: ["devscribe (<< 1.9.0)"]
+  rpm:
+    depends: ["libxkbcommon.so.0()(64bit)"]
+    conflicts: ["devscribe < 1.9.0"]
+  archlinux:
+    depends: [libxkbcommon]
+    conflicts: ["devscribe<1.9.0"]
+
+contents:
+  - src: target/release/devscribe-notes
+    dst: /usr/bin/devscribe-notes
+    file_info: { mode: 0755 }
+  - src: packaging/linux/devscribe-notes.desktop
+    dst: /usr/share/applications/devscribe-notes.desktop
+  - src: devscribe/assets/icons/devscribe-notes-icon-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/devscribe-notes.png
+  - src: LICENSE
+    dst: /usr/share/licenses/devscribe-notes/LICENSE
+  - src: README.md
+    dst: /usr/share/doc/devscribe-notes/README.md

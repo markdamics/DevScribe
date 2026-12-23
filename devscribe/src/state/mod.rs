@@ -587,6 +587,9 @@ pub struct State {
     /// `None` when `OpenFileDialog` was used from an already-open project,
     /// where the file opens immediately with no project load to wait on.
     pub pending_solo_open: Option<PathBuf>,
+    /// Files from the command line, opened as tabs once their project has
+    /// loaded.
+    pub pending_open_files: Vec<PathBuf>,
     /// The project `startup()` picked to auto-reopen, taken by `boot` and
     /// loaded in the background (`start_loading_project`).
     pub startup_reopen: Option<PathBuf>,
@@ -863,9 +866,12 @@ pub struct State {
     /// (chrome only, never the previewed document).
     pub markdown_preview_zoom: f32,
     /// Whether this process is the full code editor or the standalone
-    /// Markdown Notes window — fixed at startup (`main::boot`), never
+    /// Markdown Notes window — fixed at startup (`boot` in `lib.rs`), never
     /// switched at runtime. See `state::notes`.
     pub app_mode: AppMode,
+    /// Whether the other DevScribe app was found at startup. Without it, the
+    /// buttons that open it are hidden (`companion`).
+    pub companion_installed: bool,
     /// Edit/Split/Preview for the Notes window's content area. Persisted
     /// (`Settings::notes_layout`); unused in `AppMode::Code`.
     pub md_layout: MdLayout,
@@ -1227,6 +1233,7 @@ impl Default for State {
             recovery: crate::recovery::Store::new(crate::recovery::default_dir()),
             recovery_offer: None,
             pending_solo_open: None,
+            pending_open_files: Vec::new(),
             startup_reopen: reopen,
             highlight_jobs: Vec::new(),
             root,
@@ -1313,6 +1320,7 @@ impl Default for State {
             ui_font_scale: settings.ui_font_scale,
             markdown_preview_zoom: settings.markdown_preview_zoom,
             app_mode: AppMode::Code,
+            companion_installed: false,
             md_layout: settings.notes_layout,
             notes_folder: settings.notes_folder,
             notes_sidebar_open: settings.notes_sidebar,
@@ -1792,7 +1800,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::OpenFolderInEditor(path) => {
             state.tab_ctx_menu = None;
-            spawn_project_window(state, path);
+            open_folder_in_editor(state, &path);
         }
         Message::SetThemeMode(mode) => set_theme_mode(state, mode),
         Message::SetAccent(accent) => set_accent(state, accent),

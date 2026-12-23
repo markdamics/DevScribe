@@ -563,10 +563,7 @@ pub fn launch_terminal_in_dir(dir: &Path) -> bool {
 /// quietly adding a tab on another workspace. See `crate::external_open`.
 /// `failure` is the toast to show if the launch fails.
 pub fn open_externally(state: &State, path: PathBuf, failure: &'static str) -> iced::Task<Message> {
-    let app_id = match state.app_mode {
-        AppMode::Code => "devscribe",
-        AppMode::Markdown => "devscribe-notes",
-    };
+    let app_id = crate::companion::binary_name(state.app_mode);
     let launch = move |token: Option<String>| match crate::external_open::open_with_token(&path, token) {
         Ok(()) => iced::Task::none(),
         Err(err) => {
@@ -679,7 +676,7 @@ pub fn start_loading_project(state: &mut State, path: PathBuf, init_git: bool) -
 
 /// Opens `path` as a brand-new project in its own OS window — by launching a
 /// second copy of this same binary with `path` as its startup argument (see
-/// `main.rs`'s CLI handling), rather than trying to fit a second project
+/// `parse_editor_args`), rather than trying to fit a second project
 /// into this process's single-project `State`. Best-effort: a failure to
 /// resolve/spawn the current exe surfaces as a toast instead of silently
 /// dropping the pick.

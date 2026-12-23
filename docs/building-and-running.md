@@ -1,9 +1,10 @@
 # Building and running DevScribe
 
-DevScribe is a Rust workspace with two crates:
+DevScribe is a Rust workspace with three crates:
 
 - `devscribe-core` — library crate: text buffer, syntax highlighting, git diffing, search, and LSP client logic.
-- `devscribe` — binary crate: the `iced`-based desktop UI, built on top of `devscribe-core`.
+- `devscribe` — the code editor, and the `iced`-based UI and state that both apps share (as a library), built on top of `devscribe-core`.
+- `devscribe-notes` — the DevScribe Notes app: a small binary on top of the `devscribe` library.
 
 ## Prerequisites
 
@@ -14,20 +15,21 @@ DevScribe is a Rust workspace with two crates:
 From the repo root (workspace):
 
 ```sh
-cargo build            # debug build
-cargo build --release  # optimized build
+cargo build --workspace            # debug build
+cargo build --workspace --release  # optimized build
 ```
 
-This builds both workspace members. Build artifacts land in `target/debug` or `target/release`.
+This builds both apps. Without `--workspace`, only the code editor is built. Build artifacts land in `target/debug` or `target/release`.
 
 ## Run
 
 ```sh
-cargo run -p devscribe            # debug
-cargo run -p devscribe --release  # release
+cargo run -p devscribe                  # the code editor, debug
+cargo run -p devscribe --release        # release
+cargo run -p devscribe-notes            # DevScribe Notes
 ```
 
-`devscribe` is the only binary in the workspace, so `cargo run` (without `-p`) also works from the repo root.
+`cargo run` (without `-p`) starts the code editor. An app looks for the other one next to its own executable, then on the `PATH`, and hides the buttons for it if it isn't there. Build both to try those.
 
 ## Notes
 
@@ -64,6 +66,6 @@ Releases are built by [`.github/workflows/release.yml`](../.github/workflows/rel
    git push origin v1.2.11
    ```
 
-The workflow fails early if the tag and `Cargo.toml` disagree. It builds one Linux x86_64 binary on Ubuntu 22.04 (glibc 2.35) and packages it as a `.tar.gz`, an AppImage, a `.deb`, an `.rpm` and an Arch `.pkg.tar.zst`. The `.deb`, `.rpm` and Arch packages come from [`packaging/linux/nfpm.yaml`](../packaging/linux/nfpm.yaml). Each package is then installed and run (`devscribe --version`) in Ubuntu 22.04/24.04, Debian 12, Fedora, openSUSE Tumbleweed and Arch containers. The release also runs the [checks](#checks) above. Only when all of that passes does it publish a GitHub release, with notes generated from the merged pull requests and a `SHA256SUMS.txt`. Running the workflow by hand from the Actions tab builds and tests the packages as downloadable artifacts without publishing a release. macOS and Windows aren't built for now.
+The workflow fails early if the tag and `Cargo.toml` disagree. It builds the two Linux x86_64 binaries on Ubuntu 22.04 (glibc 2.35) and packages each app separately as a `.tar.gz`, an AppImage, a `.deb`, an `.rpm` and an Arch `.pkg.tar.zst`. The `.deb`, `.rpm` and Arch packages come from [`packaging/linux/nfpm.yaml`](../packaging/linux/nfpm.yaml) and [`nfpm-notes.yaml`](../packaging/linux/nfpm-notes.yaml). Each app is then installed and run on its own (`--version`), and then together with the other one, in Ubuntu 22.04/24.04, Debian 12, Fedora, openSUSE Tumbleweed and Arch containers. The release also runs the [checks](#checks) above. Only when all of that passes does it publish a GitHub release, with notes generated from the merged pull requests and a `SHA256SUMS.txt`. Running the workflow by hand from the Actions tab builds and tests the packages as downloadable artifacts without publishing a release. macOS and Windows aren't built for now.
 
-The Linux archive includes `install.sh`, which installs the binary to `~/.local/bin` with a menu entry and icon (`--uninstall` removes them). Packaging files live in `packaging/linux/`.
+Each Linux archive includes `install.sh`, which installs its app to `~/.local/bin` with a menu entry and icon. Packaging files live in `packaging/linux/`.

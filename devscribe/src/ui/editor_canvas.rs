@@ -1255,6 +1255,10 @@ impl EditorCanvas {
                 if self.word_wrap { wrap_row_starts(&text, line_cols, hang) } else { vec![0] };
             let base_units = line_units_top(&self.wrap_offsets, line);
             let text_len_bytes = text.len();
+            // This line's inlay hints: the ones at its end draw in place,
+            // the rest move past the code (see `place_inlay_hints`).
+            let line_hints: Vec<&EditorInlayHint> = inlay_hints_visible.iter().copied().filter(|h| h.line == line).collect();
+            let (hints_in_place, hints_after) = place_inlay_hints(&text, &line_hints);
 
             for (row_in_line, &row_start_byte) in row_starts.iter().enumerate() {
                 let row_is_last = row_in_line + 1 == row_starts.len();
@@ -1584,29 +1588,45 @@ impl EditorCanvas {
                     self.draw_diff_overlay_ghost(frame, line, end_x, y, bounds.width);
                 }
 
-                // Inline type hints (roadmap item 13) — dimmed ghost text
-                // right after the position the server named, on whichever
-                // visual row that column actually falls on (word wrap can
-                // split one buffer line into several).
-                for hint in &inlay_hints_visible {
-                    if hint.line != line || hint.col < row_start_char {
-                        continue;
-                    }
-                    if hint.col > row_end_char || (hint.col == row_end_char && !row_is_last) {
+                // Inline type hints (roadmap item 13) — dimmed ghost text.
+                // The canvas lays code out on a fixed column grid, so a hint
+                // can't push the code after it aside: one drawn mid-line
+                // would sit on top of that code. Only hints at the end of
+                // the line draw at their own column (on whichever visual
+                // row it falls, since word wrap can split the line); the
+                // others go past the end of the line's last row, named
+                // after their binding (`err: Error`).
+                let hint_text = |content: String, x: f32| Text {
+                    content,
+                    position: Point::new(x, y),
+                    color: tint(p.text_muted, 0.7),
+                    size: Pixels(font_size - 1.0),
+                    line_height: LineHeight::Absolute(Pixels(line_height)),
+                    font: mono,
+                    align_y: Vertical::Top,
+                    ..Text::default()
+                };
+                // Columns past the row's end that hints use, so the problem
+                // lens starts after them instead of on top.
+                let mut eol_used = 0;
+                for hint in &hints_in_place {
+                    if hint.col < row_start_char || hint.col > row_end_char || (hint.col == row_end_char && !row_is_last) {
                         continue;
                     }
                     let x = text_x0 + (hint.col - row_start_char) as f32 * char_width;
+                    if row_is_last {
+                        eol_used = eol_used.max(hint.col.saturating_sub(row_end_char) + hint.text.chars().count());
+                    }
                     if x <= bounds.width {
-                        frame.fill_text(Text {
-                            content: hint.text.clone(),
-                            position: Point::new(x, y),
-                            color: tint(p.text_muted, 0.7),
-                            size: Pixels(font_size - 1.0),
-                            line_height: LineHeight::Absolute(Pixels(line_height)),
-                            font: mono,
-                            align_y: Vertical::Top,
-                            ..Text::default()
-                        });
+                        frame.fill_text(hint_text(hint.text.clone(), x));
+                    }
+                }
+                if row_is_last && !hints_after.is_empty() {
+                    let col = (row_end_char - row_start_char) + eol_used + 2;
+                    let x = text_x0 + col as f32 * char_width;
+                    eol_used += 2 + hints_after.chars().count();
+                    if x <= bounds.width {
+                        frame.fill_text(hint_text(hints_after.clone(), x));
                     }
                 }
 
@@ -1644,7 +1664,7 @@ impl EditorCanvas {
                     }
                 }
                 if let Some((message, sev_color)) = lens {
-                    let lens_col = (row_end_char - row_start_char) + 3;
+                    let lens_col = (row_end_char - row_start_char) + eol_used + 3;
                     let lens_x = text_x0 + lens_col as f32 * char_width;
                     // Past the canvas's own (capped) width the annotation is
                     // unreachable even via horizontal scroll, so shaping it
@@ -2232,6 +2252,33 @@ fn draw_fold_chevron(frame: &mut Frame, center: Point, folded: bool, p: Palette)
 }
 
 /// The `⋯` box drawn after a folded line's text.
+/// Splits one line's inlay hints into the ones that draw at their own
+/// column (at the line's end, past its last non-blank character, where
+/// there's no code to cover) and one combined label for the rest, drawn
+/// after the line. A mid-line type hint (`: Error` right after `err` in
+/// `Err(err) if …`) gets its binding's name in front, so it still reads
+/// on its own out there: `err: Error, meta: Metadata`.
+fn place_inlay_hints<'h>(line: &str, hints: &[&'h EditorInlayHint]) -> (Vec<&'h EditorInlayHint>, String) {
+    let chars: Vec<char> = line.chars().collect();
+    let code_end = chars.iter().rposition(|c| !c.is_whitespace()).map_or(0, |i| i + 1);
+    let mut sorted = hints.to_vec();
+    sorted.sort_by_key(|h| h.col);
+    let mut in_place = Vec::new();
+    let mut after: Vec<String> = Vec::new();
+    for hint in sorted {
+        if hint.col >= code_end {
+            in_place.push(hint);
+            continue;
+        }
+        let label = hint.text.trim();
+        let col = hint.col.min(chars.len());
+        let ident_start = chars[..col].iter().rposition(|c| !(c.is_alphanumeric() || *c == '_')).map_or(0, |i| i + 1);
+        let ident: String = chars[ident_start..col].iter().collect();
+        after.push(if label.starts_with(':') && !ident.is_empty() { format!("{ident}{label}") } else { label.to_owned() });
+    }
+    (in_place, after.join(", "))
+}
+
 fn draw_fold_marker(frame: &mut Frame, origin: Point, char_width: f32, line_height: f32, p: Palette) {
     let size = Size::new(char_width * 3.0, line_height - 6.0);
     let top_left = Point::new(origin.x, origin.y + 3.0);
@@ -2795,6 +2842,39 @@ fn byte_to_char(text: &str, byte_idx: usize) -> usize {
 mod tests {
     use super::*;
     use devscribe_core::Document;
+
+    fn hint(col: usize, text: &str) -> EditorInlayHint {
+        EditorInlayHint { line: 0, col, text: text.to_owned() }
+    }
+
+    #[test]
+    fn mid_line_inlay_hints_move_past_the_code_with_their_binding() {
+        let line = "        Err(err) if err.kind() == NotFound => Some(None),";
+        let err = hint(line.find("err)").unwrap() + 3, ": Error");
+        let (in_place, after) = place_inlay_hints(line, &[&err]);
+        assert!(in_place.is_empty(), "nothing draws over the code");
+        assert_eq!(after, "err: Error");
+    }
+
+    #[test]
+    fn end_of_line_inlay_hints_stay_in_place() {
+        let line = "    let items = list.iter()  ";
+        let chain = hint(line.trim_end().len(), " Iter<'_, u8>");
+        let mid = hint(line.find("items").unwrap() + 5, ": Vec<u8>");
+        let (in_place, after) = place_inlay_hints(line, &[&chain, &mid]);
+        assert_eq!(in_place.len(), 1);
+        assert_eq!(in_place[0].text, " Iter<'_, u8>");
+        assert_eq!(after, "items: Vec<u8>");
+    }
+
+    #[test]
+    fn moved_inlay_hints_keep_order_and_labels_without_a_binding() {
+        let line = "Ok(meta) if f(meta, x) => 1,";
+        let second = hint(line.find("x)").unwrap() + 1, "-> u8");
+        let first = hint(line.find("meta)").unwrap() + 4, ": Metadata");
+        let (_, after) = place_inlay_hints(line, &[&second, &first]);
+        assert_eq!(after, "meta: Metadata, -> u8");
+    }
 
     #[test]
     fn wrap_row_starts_does_not_break_a_line_shorter_than_wrap_cols() {

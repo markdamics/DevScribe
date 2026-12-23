@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["devscribe", "devscribe-core"]
+members = ["devscribe", "devscribe-notes", "devscribe-core"]
+# Keeps a plain `cargo run` starting the code editor.
+default-members = ["devscribe", "devscribe-core"]
 
 [workspace.package]
-version = "1.8.2"
+version = "1.9.0"
 edition = "2024"
 
 # CI runs clippy with `-D warnings`. These are matters of taste here: the big

@@ -1017,7 +1017,7 @@ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
 name = "devscribe"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "base64 0.22.1",
  "devscribe-core",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "devscribe-core"
-version = "1.8.2"
+version = "1.9.0"
 dependencies = [
  "async-lsp",
  "async-process",
@@ -1084,6 +1084,14 @@ dependencies = [
  "tree-sitter-xml",
  "tree-sitter-yaml",
  "uuid",
+]
+
+[[package]]
+name = "devscribe-notes"
+version = "1.9.0"
+dependencies = [
+ "devscribe",
+ "iced",
 ]
 
 [[package]]

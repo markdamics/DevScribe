@@ -596,7 +596,9 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
         ] {
             entries.push(notes(label, Message::MdFormat(format)));
         }
-    } else if let Some(path) = active_file_path(state).filter(|p| is_markdown_path(p) && p.is_absolute()) {
+    } else if state.companion_installed
+        && let Some(path) = active_file_path(state).filter(|p| is_markdown_path(p) && p.is_absolute())
+    {
         entries.push(PaletteEntry {
             label: "Open in Markdown Notes".to_string(),
             action: PaletteAction::OpenInNotes(path),

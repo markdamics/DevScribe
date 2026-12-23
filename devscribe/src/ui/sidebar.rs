@@ -1107,7 +1107,7 @@ fn collapsed_rail(state: &State, p: Palette) -> Element<'static, Message> {
 }
 
 /// Raw SVG bytes for the EXPLORER header's icon buttons, embedded the same
-/// way as the window icon (`main.rs`'s `ICON_RGBA`) — no filesystem lookup
+/// way as the window icon (`lib.rs`'s `ICON_RGBA`) — no filesystem lookup
 /// at runtime. Single-color outline glyphs: `svg::Handle`'s rasterized
 /// alpha mask is what the color-filter in `header_icon_button` recolors, so
 /// the stroke color baked into these files is irrelevant to how they render.

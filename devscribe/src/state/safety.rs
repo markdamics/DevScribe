@@ -79,6 +79,7 @@ pub fn dismiss_safety_prompt(state: &mut State) -> bool {
         if matches!(prompt.action, CloseAction::ShowLoadedProject(_)) {
             state.loading_project = None;
             state.pending_solo_open = None;
+            state.pending_open_files.clear();
         }
         return true;
     }
@@ -143,6 +144,9 @@ fn perform_close(state: &mut State, action: CloseAction) -> iced::Task<Message> 
         }
         CloseAction::ShowLoadedProject(loaded) => {
             apply_loaded_project(state, *loaded);
+            for path in std::mem::take(&mut state.pending_open_files) {
+                open_or_focus_file(state, path);
+            }
             if let Some(path) = state.pending_solo_open.take() {
                 return open_in_new_window(state, path);
             }

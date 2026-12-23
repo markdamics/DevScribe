@@ -1,6 +1,6 @@
 //! Markdown Notes mode: the standalone Markdown viewer/editor window.
 //!
-//! A Notes process (`devscribe notes.md`, `devscribe --markdown`) is the
+//! The Notes app (the `devscribe-notes` binary) is the
 //! same `State`/`update` machine as the code editor, with `app_mode` set to
 //! `AppMode::Markdown` once at startup (`enter_markdown_mode`). From then on
 //! there's no project: no sidebar/tree, git, chat, search tab or LSP — tabs
@@ -69,40 +69,42 @@ pub fn is_markdown_path(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"))
 }
 
-/// What a command line asked for (`main.rs`).
+/// What a command line asked for (`lib.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchMode {
-    /// The code editor, optionally on this project folder.
-    Code(Option<PathBuf>),
+    /// The code editor, optionally on this project folder, with these files
+    /// as tabs once it has loaded.
+    Code { project: Option<PathBuf>, files: Vec<PathBuf> },
     /// The Notes window, with these Markdown files (maybe none).
     Markdown(Vec<PathBuf>),
 }
 
 /// Parses `devscribe`'s positional arguments (program name already
-/// stripped). `--markdown`/`--notes` force Notes mode; otherwise any
-/// Markdown file does. A plain directory opens it as a project, and a
-/// non-Markdown file opens its parent folder as one.
-pub fn parse_launch_args(args: &[String]) -> LaunchMode {
-    let forced = args.iter().any(|a| a == "--markdown" || a == "--notes");
-    let paths: Vec<PathBuf> = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).collect();
-    let markdown: Vec<PathBuf> = paths
-        .iter()
-        .filter(|p| is_markdown_path(p) && !p.is_dir())
-        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
-        .collect();
-    if forced || !markdown.is_empty() {
-        return LaunchMode::Markdown(markdown);
-    }
-    let project = paths.into_iter().find_map(|p| {
-        if p.is_dir() {
-            Some(p)
-        } else if p.is_file() {
-            p.parent().filter(|d| !d.as_os_str().is_empty()).map(Path::to_path_buf).or_else(|| std::env::current_dir().ok())
-        } else {
-            None
+/// stripped). A directory opens as a project. Files open as tabs, in the
+/// given directory or else the first file's own folder.
+pub fn parse_editor_args(args: &[String]) -> LaunchMode {
+    let paths = args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from);
+    let (mut project, mut files) = (None, Vec::new());
+    for path in paths {
+        if path.is_dir() {
+            project = project.or(Some(path));
+        } else if path.is_file() {
+            files.push(path.canonicalize().unwrap_or(path));
         }
-    });
-    LaunchMode::Code(project)
+    }
+    let project = project.or_else(|| files.first().and_then(|f| f.parent()).map(Path::to_path_buf));
+    LaunchMode::Code { project, files }
+}
+
+/// Parses `devscribe-notes`' arguments: the Markdown files among them, as
+/// absolute paths (a running window may have another working directory).
+pub fn parse_notes_args(args: &[String]) -> Vec<PathBuf> {
+    args.iter()
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from)
+        .filter(|p| is_markdown_path(p) && !p.is_dir())
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
+        .collect()
 }
 
 /// The key the Notes window's session (`session::load`/`save`, keyed by
@@ -242,25 +244,20 @@ pub fn set_md_layout(state: &mut State, layout: MdLayout) {
 
 /// Launches a Notes window for `path` (or just focuses/starts one with
 /// `None`) — the code editor's "Open in Markdown Notes". Goes through the
-/// same `devscribe --markdown` command line as the desktop entry, so an
-/// already-running Notes window picks it up as a tab (`md_instance`).
+/// same command line as its desktop entry, so an already-running Notes window
+/// picks it up as a tab (`md_instance`). Notes is a separate app, so it may
+/// not be installed.
 pub fn spawn_notes_window(state: &mut State, path: Option<PathBuf>) {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(err) => {
-            crate::logging::error(format!("couldn't resolve devscribe's own path: {err}"));
-            push_toast(state, ToastKind::Warning, "Couldn't open Markdown Notes.");
-            return;
-        }
-    };
-    let mut command = std::process::Command::new(exe);
-    command.arg("--markdown");
-    if let Some(path) = path {
-        command.arg(path);
+    if let Err(problem) = crate::companion::launch(AppMode::Markdown, path.as_deref()) {
+        push_toast(state, ToastKind::Warning, problem);
     }
-    if let Err(err) = command.spawn() {
-        crate::logging::error(format!("failed to spawn Markdown Notes: {err}"));
-        push_toast(state, ToastKind::Warning, "Couldn't open Markdown Notes.");
+}
+
+/// Opens `folder` as a project in the code editor, the other DevScribe app
+/// (Notes' "Code" button).
+pub fn open_folder_in_editor(state: &mut State, folder: &Path) {
+    if let Err(problem) = crate::companion::launch(AppMode::Code, Some(folder)) {
+        push_toast(state, ToastKind::Warning, problem);
     }
 }
 
@@ -389,7 +386,7 @@ pub fn notes_filter_id() -> iced::widget::Id {
     iced::widget::Id::new("notes-filter")
 }
 
-/// `Message::MdOpenPaths`: another `devscribe --markdown` launch handed its
+/// `Message::MdOpenPaths`: another `devscribe-notes` launch handed its
 /// files to this window (`md_instance`). Opens them and raises the window.
 pub fn receive_handoff(state: &mut State, paths: Vec<PathBuf>) -> iced::Task<Message> {
     open_notes(state, paths);

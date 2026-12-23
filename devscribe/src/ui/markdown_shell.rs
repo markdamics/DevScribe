@@ -177,7 +177,7 @@ fn toolbar<'a>(state: &'a State, editor: Option<&'a EditorState>, p: Palette) ->
     if state.notes_ai_enabled {
         bar = bar.push(tool_button("AI \u{25be}", "Summarize, rewrite, ask your notes", has_file.then_some(Message::NotesToggleMenu(NotesMenu::Ai)), menu_open(NotesMenu::Ai), p));
     }
-    if let Some(dir) = on_disk_dir {
+    if let Some(dir) = on_disk_dir.filter(|_| state.companion_installed) {
         bar = bar.push(tool_button("Code", "Open this folder in the DevScribe code editor", Some(Message::OpenFolderInEditor(dir)), false, p));
     }
     bar = bar.push(tool_button("\u{2699}", "Settings", Some(Message::ToggleSettings), false, p));

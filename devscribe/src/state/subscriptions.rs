@@ -283,7 +283,7 @@ pub fn subscription(state: &State) -> iced::Subscription<Message> {
     // and respawned (see `chat_worker`'s own doc comment for exactly when)
     // whenever this becomes true again, the project changes, the target
     // session changes, or `chat_restart_token` is bumped.
-    // The Notes window's single-instance socket: later `devscribe --markdown`
+    // The Notes window's single-instance socket: later `devscribe-notes`
     // launches hand their files to this one (`md_instance`).
     if state.app_mode == AppMode::Markdown {
         subs.push(iced::Subscription::run_with(crate::md_instance::socket_path(), crate::md_instance::listen).map(Message::MdOpenPaths));

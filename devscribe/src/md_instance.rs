@@ -1,5 +1,5 @@
 //! Single-instance hand-off for the Markdown Notes window: every `.md` file
-//! the desktop opens (`devscribe notes.md`, a double-click) should land as a
+//! the desktop opens (`devscribe-notes notes.md`, a double-click) should land as a
 //! tab in the *one* running Notes window rather than a window per file.
 //!
 //! The first Notes process binds a Unix socket (`socket_path`) and listens

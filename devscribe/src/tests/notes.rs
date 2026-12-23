@@ -52,18 +52,55 @@ fn file_tabs(state: &State) -> Vec<PathBuf> {
 }
 
 #[test]
-fn launch_args_pick_the_mode() {
+fn editor_args_open_folders_and_files() {
     let s = Scratch::new("args");
     let arg = |p: &Path| p.to_string_lossy().into_owned();
+    let code = |project: Option<&Path>, files: &[&Path]| LaunchMode::Code {
+        project: project.map(Path::to_path_buf),
+        files: files.iter().map(|f| f.canonicalize().unwrap()).collect(),
+    };
+    let dir = s.dir.canonicalize().unwrap();
 
-    assert_eq!(parse_launch_args(&[]), LaunchMode::Code(None));
-    assert_eq!(parse_launch_args(&[arg(&s.dir)]), LaunchMode::Code(Some(s.dir.clone())));
-    // A non-Markdown file opens its folder as a project.
-    assert_eq!(parse_launch_args(&[arg(&s.rs)]), LaunchMode::Code(Some(s.dir.canonicalize().unwrap())));
-    assert_eq!(parse_launch_args(&[arg(&s.a)]), LaunchMode::Markdown(vec![s.a.clone()]));
-    assert_eq!(parse_launch_args(&[arg(&s.a), arg(&s.b)]), LaunchMode::Markdown(vec![s.a.clone(), s.b.clone()]));
-    assert_eq!(parse_launch_args(&["--markdown".into()]), LaunchMode::Markdown(vec![]));
-    assert_eq!(parse_launch_args(&["--notes".into(), arg(&s.a)]), LaunchMode::Markdown(vec![s.a.clone()]));
+    assert_eq!(parse_editor_args(&[]), code(None, &[]));
+    assert_eq!(parse_editor_args(&[arg(&s.dir)]), code(Some(&s.dir), &[]));
+    // Files open in their own folder, Markdown ones too.
+    assert_eq!(parse_editor_args(&[arg(&s.rs)]), code(Some(&dir), &[&s.rs]));
+    assert_eq!(parse_editor_args(&["--markdown".into(), arg(&s.a), arg(&s.b)]), code(Some(&dir), &[&s.a, &s.b]));
+    assert_eq!(parse_editor_args(&[arg(&s.dir.join("missing.rs"))]), code(None, &[]));
+}
+
+#[test]
+fn notes_args_keep_only_markdown_files() {
+    let s = Scratch::new("notes-args");
+    let arg = |p: &Path| p.to_string_lossy().into_owned();
+    assert!(parse_notes_args(&[]).is_empty());
+    assert_eq!(parse_notes_args(&["--markdown".into(), arg(&s.a), arg(&s.rs), arg(&s.dir), arg(&s.b)]), vec![s.a.clone(), s.b.clone()]);
+}
+
+#[test]
+fn files_from_the_command_line_open_once_the_project_has_loaded() {
+    let s = Scratch::new("cli-files");
+    let root = s.dir.canonicalize().unwrap();
+    let file = s.a.canonicalize().unwrap();
+    let mut state = State { pending_open_files: vec![file.clone()], ..State::default() };
+    let loaded = LoadedProject { root: root.clone(), snapshot: snapshot_project(&root, false) };
+    let _ = update(&mut state, Message::ProjectLoaded(Box::new(loaded)));
+    assert_eq!(state.app_mode, AppMode::Code);
+    assert_eq!(file_tabs(&state), vec![file.clone()]);
+    assert_eq!(state.active_tab, Some(TabKey::File(file)));
+    assert!(state.pending_open_files.is_empty());
+    crate::session::forget(&state.root);
+}
+
+#[test]
+fn the_editor_only_offers_notes_when_it_is_installed() {
+    let s = Scratch::new("companion");
+    let mut state = State::default();
+    open_or_focus_file(&mut state, s.a.clone());
+    let offered = |state: &State| all_palette_entries(state).iter().any(|e| matches!(e.action, PaletteAction::OpenInNotes(_)));
+    assert!(!offered(&state));
+    state.companion_installed = true;
+    assert!(offered(&state));
 }
 
 #[test]

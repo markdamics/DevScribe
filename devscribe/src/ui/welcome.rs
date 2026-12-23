@@ -222,13 +222,15 @@ fn right_pane(state: &State, p: Palette) -> Element<'static, Message> {
     ]
     .align_y(Alignment::Center);
 
-    let actions = row![
+    let mut actions = row![
         action_button("+", "Open folder", Message::OpenFolderDialog, p),
         action_button("\u{2726}", "New project", Message::NewProjectDialog, p),
         action_button("\u{25a3}", "Open file", Message::OpenFileDialog, p),
-        action_button("\u{270e}", "Markdown notes", Message::OpenInNotes(None), p),
     ]
     .spacing(12.0);
+    if state.companion_installed {
+        actions = actions.push(action_button("\u{270e}", "Markdown notes", Message::OpenInNotes(None), p));
+    }
 
     use crate::keymap::ShortcutAction;
     let hint = |action, what: &str| widgets::micro(format!("{} {what}", state.keymap.label(action)), color(p.text_muted));

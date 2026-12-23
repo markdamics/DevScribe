@@ -1,12 +1,13 @@
 # DevScribe Architecture
 
 DevScribe is a Rust desktop editor built on [iced](https://iced.rs) 0.14. The
-workspace has two crates:
+workspace has three crates:
 
 | Crate | Kind | Role |
 |-------|------|------|
 | `devscribe-core` | library | UI-free engine: text buffer, syntax, LSP, git, search, diff, AI agents, themes, file watching |
-| `devscribe` | binary | The iced app: state machine (`state/`), views (`ui/`), settings, sessions, crash recovery, helper subprocess modes |
+| `devscribe` | library + binary | The code editor, and the code both apps share: state machine (`state/`), views (`ui/`), settings, sessions, crash recovery, helper subprocess modes |
+| `devscribe-notes` | binary | The DevScribe Notes app: calls `devscribe::run_notes()` |
 
 The diagrams below use Mermaid, which GitHub and DevScribe's own Markdown preview render inline.
 
@@ -27,16 +28,16 @@ flowchart TB
         DMS["DMS wallpaper scheme<br/>~/.cache/dms/dms-colors.json"]
     end
 
-    subgraph BIN["devscribe (binary crate)"]
+    subgraph BIN["devscribe (library; binaries devscribe and devscribe-notes)"]
         direction TB
-        MAIN["main.rs<br/>arg parsing · iced::daemon · mode select"]
+        MAIN["lib.rs<br/>run_editor / run_notes · arg parsing · iced::daemon"]
         subgraph APP["iced application (Elm architecture)"]
             direction LR
             STATE["state/<br/>State + update()"]
             UI["ui/<br/>view() widgets"]
             SUBS["state/subscriptions.rs<br/>keyboard · window · watchers · workers"]
         end
-        SUPPORT["settings · session · recovery · keymap<br/>server_install · md_instance · external_open<br/>terminal · fs_tree · recent_projects"]
+        SUPPORT["settings · session · recovery · keymap<br/>server_install · md_instance · companion · external_open<br/>terminal · fs_tree · recent_projects"]
         HOOK["claude_permission_hook.rs<br/>(--claude-permission-hook / --claude-snapshot-hook)"]
     end
 
@@ -70,9 +71,10 @@ flowchart TB
 
 ---
 
-## 2. Process modes (`main.rs`)
+## 2. The two apps (`lib.rs`)
 
-One binary, chosen at launch by its arguments:
+Each app has its own binary and package, and works without the other. `AppMode` tells the shared
+code which one it is in; `companion.rs` finds and starts the other app when it is installed:
 
 ```mermaid
 flowchart LR
@@ -80,8 +82,9 @@ flowchart LR
     H1 -- yes --> PH["claude_permission_hook::run<br/>relay a tool-permission request<br/>to the session socket, then exit"]
     H1 -- no --> H2{--claude-snapshot-hook?}
     H2 -- yes --> SH["claude_permission_hook::run_snapshot<br/>send pre-edit file snapshot, then exit"]
-    H2 -- no --> H3{".md file(s) or --markdown?"}
-    H3 -- yes --> MI{"md_instance::try_hand_off<br/>(Notes window already running?)"}
+    H2 -- no --> H3{"--markdown, and<br/>Notes installed?"}
+    H3 -- "yes (companion::become_notes)" --> NSTART
+    NSTART([devscribe-notes args]) --> MI{"md_instance::try_hand_off<br/>(Notes window already running?)"}
     MI -- yes --> EXIT([pass the files over the socket, exit])
     MI -- no --> NOTES["AppMode::Markdown<br/>Notes window: ui/markdown_shell.rs"]
     H3 -- no --> CODE["AppMode::Code<br/>Code editor: ui/shell.rs"]

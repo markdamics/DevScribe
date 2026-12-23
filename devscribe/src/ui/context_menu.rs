@@ -482,7 +482,7 @@ pub fn tab_menu_view(state: &State, p: Palette) -> Option<Element<'static, Messa
     if on_disk && state.app_mode == state::AppMode::Markdown {
         rows.push(widgets::hline(color(p.border_hairline)));
         rows.push(menu_row("Copy Path", "", act(TabMenuAction::CopyPath), p));
-        if let Some(dir) = file_path.and_then(|f| f.parent()) {
+        if let Some(dir) = file_path.and_then(|f| f.parent()).filter(|_| state.companion_installed) {
             rows.push(menu_row("Open Folder in DevScribe", "", Message::OpenFolderInEditor(dir.to_path_buf()), p));
         }
     } else if on_disk {
@@ -491,7 +491,7 @@ pub fn tab_menu_view(state: &State, p: Palette) -> Option<Element<'static, Messa
         rows.push(menu_row("Copy Relative Path", "", act(TabMenuAction::CopyRelativePath), p));
         rows.push(menu_row("Reveal in Tree", "", act(TabMenuAction::RevealInTree), p));
         rows.push(menu_row("Open in New Window", "", act(TabMenuAction::OpenInNewWindow), p));
-        if file_path.is_some_and(|f| state::is_markdown_path(f)) {
+        if state.companion_installed && file_path.is_some_and(|f| state::is_markdown_path(f)) {
             rows.push(menu_row("Open in Markdown Notes", "", Message::OpenInNotes(file_path.cloned()), p));
         }
     }
