@@ -1610,6 +1610,8 @@ fn jdtls_config_dir() -> &'static str {
         "config_mac"
     } else if cfg!(target_os = "windows") {
         "config_win"
+    } else if cfg!(target_arch = "aarch64") {
+        "config_linux_arm"
     } else {
         "config_linux"
     }

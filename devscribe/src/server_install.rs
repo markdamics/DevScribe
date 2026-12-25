@@ -420,7 +420,11 @@ fn install_binary_release(
     binary_in_archive: &str,
 ) -> Result<(), String> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err(format!("no automatic install of {} for this system", spec.binary_name));
+        return Err(format!(
+            "DevScribe can't install {0} on this system. Install it with your package manager \
+             (the package is often called clangd, clang-tools-extra or clang) so that {0} is on your PATH",
+            spec.binary_name
+        ));
     }
     let dest = managed_binary_path(spec)
         .ok_or_else(|| "no data directory available".to_string())?;

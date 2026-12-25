@@ -80,6 +80,9 @@ pub struct Settings {
     /// off by default: Notes is meant to be distraction-free, and they send
     /// note text to Claude.
     pub notes_ai: bool,
+    /// Look for a newer release at startup, at most once a day
+    /// (`update_check`).
+    pub check_for_updates: bool,
     pub git_status_in_tree: bool,
     pub show_hidden_files: bool,
     /// Show single-child folder chains in the tree as one `a/b/c` row.
@@ -160,6 +163,7 @@ impl Default for Settings {
             notes_scroll_sync: true,
             notes_spellcheck: true,
             notes_ai: false,
+            check_for_updates: true,
             git_status_in_tree: true,
             show_hidden_files: false,
             compact_folders: true,
@@ -254,6 +258,8 @@ struct SettingsFile {
     notes_spellcheck: bool,
     #[serde(default)]
     notes_ai: bool,
+    #[serde(default = "default_true")]
+    check_for_updates: bool,
     #[serde(default = "default_true")]
     git_status_in_tree: bool,
     #[serde(default)]
@@ -485,6 +491,7 @@ fn load_from(path: &Path) -> Result<Option<Settings>, String> {
         notes_scroll_sync: file.notes_scroll_sync,
         notes_spellcheck: file.notes_spellcheck,
         notes_ai: file.notes_ai,
+        check_for_updates: file.check_for_updates,
         git_status_in_tree: file.git_status_in_tree,
         show_hidden_files: file.show_hidden_files,
         compact_folders: file.compact_folders,
@@ -571,6 +578,7 @@ fn save_to(path: &Path, settings: &Settings) {
         notes_scroll_sync: settings.notes_scroll_sync,
         notes_spellcheck: settings.notes_spellcheck,
         notes_ai: settings.notes_ai,
+        check_for_updates: settings.check_for_updates,
         git_status_in_tree: settings.git_status_in_tree,
         show_hidden_files: settings.show_hidden_files,
         compact_folders: settings.compact_folders,

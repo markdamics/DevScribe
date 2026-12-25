@@ -18,6 +18,29 @@ pub const RELEASE_PAGE: &str = "https://github.com/markdamics/DevScribe/releases
 const CHECK_EVERY_SECS: u64 = 24 * 60 * 60;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How this copy was installed, which decides what to say about an update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallSource {
+    /// A file from the release page.
+    Download,
+    /// A distro repository. It may get a release later than GitHub does.
+    Repository,
+    /// Flatpak updates apps itself, so there is nothing to check.
+    Flatpak,
+}
+
+/// Packages built for a repository set `DEVSCRIBE_REPO_INSTALL=1` while
+/// compiling.
+pub fn install_source() -> InstallSource {
+    if Path::new("/.flatpak-info").exists() {
+        InstallSource::Flatpak
+    } else if option_env!("DEVSCRIBE_REPO_INSTALL").is_some_and(|flag| !matches!(flag, "" | "0")) {
+        InstallSource::Repository
+    } else {
+        InstallSource::Download
+    }
+}
+
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {

@@ -51,6 +51,7 @@ mod project_search;
 mod shortcuts;
 mod subscriptions;
 mod tree;
+mod updates;
 pub use ai_changes::*;
 pub use chat::*;
 pub use diagnostics::*;
@@ -74,6 +75,7 @@ pub use shortcuts::*;
 use persistence::*;
 pub use subscriptions::*;
 pub use tree::*;
+pub use updates::*;
 
 /// Identifies one open tab. Doubles as the dedup/focus key: opening a file
 /// or diff that's already open focuses the matching tab instead of opening
@@ -954,6 +956,14 @@ pub struct State {
     /// The settings file couldn't be used and the user hasn't been told yet
     /// — see `show_settings_problem`.
     pub settings_problem: Option<settings::LoadProblem>,
+    /// Check for a newer release at startup (`Settings::check_for_updates`).
+    pub check_for_updates: bool,
+    /// A check the user asked for is running.
+    pub checking_for_updates: bool,
+    pub update_status: UpdateStatus,
+    /// A new version the user hasn't been told about yet — see
+    /// `show_update_notice`.
+    pub update_notice: Option<String>,
     next_toast_id: u64,
     /// Non-`None` while the sidebar tree has an inline new-file/new-folder/
     /// rename draft open. See `Draft`.
@@ -1354,6 +1364,10 @@ impl Default for State {
             bracket_pair_colorization: settings.bracket_pair_colorization,
             inlay_hints_disabled_languages: settings.inlay_hints_disabled_languages,
             settings_problem,
+            check_for_updates: settings.check_for_updates,
+            checking_for_updates: false,
+            update_status: UpdateStatus::default(),
+            update_notice: None,
             toasts: Vec::new(),
             next_toast_id: 0,
             draft: None,
@@ -3994,6 +4008,13 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
         }
         Message::OpenProjectFolder => return sidebar::open_externally(state, state.root.clone(), "Couldn't open the project folder."),
         Message::OpenLog => return open_log(state),
+        Message::CheckForUpdates => return check_for_updates_now(state),
+        Message::UpdateChecked { manual, result } => finish_update_check(state, manual, result),
+        Message::ToggleCheckForUpdates => {
+            state.check_for_updates = !state.check_for_updates;
+            persist_settings(state);
+        }
+        Message::OpenReleasePage => open_release_page(state),
         Message::CopyDiagnostics => return copy_diagnostics(state),
         Message::OpenAppFile(path) => return open_app_file(state, path),
         Message::ExternalOpenFailed(text) => push_toast(state, ToastKind::Warning, text),

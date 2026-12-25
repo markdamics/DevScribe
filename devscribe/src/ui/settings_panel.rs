@@ -1415,8 +1415,57 @@ fn about_content(state: &State, p: Palette) -> Element<'static, Message> {
         ]
         .spacing(8.0),
     ]
+    .push(updates_section(state, p))
     .spacing(24.0)
     .into()
+}
+
+/// Settings › About: what the update check found, and its switch. The
+/// newer version stays listed here after its toast is gone.
+fn updates_section(state: &State, p: Palette) -> Element<'static, Message> {
+    use crate::update_check::{InstallSource, install_source};
+    let source = install_source();
+    if source == InstallSource::Flatpak {
+        return column![section_label("UPDATES", p), note_line("Flatpak keeps DevScribe up to date.".into(), p)].spacing(8.0).into();
+    }
+    let (status_color, status) = match &state.update_status {
+        _ if state.checking_for_updates => (color(p.text_muted), "CHECKING\u{2026}".to_string()),
+        state::UpdateStatus::Unknown => (color(p.text_muted), "NOT CHECKED YET".to_string()),
+        state::UpdateStatus::UpToDate => (color(p.status_success), "UP TO DATE".to_string()),
+        state::UpdateStatus::Newer(version) => (color(p.accent_solid), format!("{version} IS AVAILABLE")),
+    };
+    let newer = matches!(state.update_status, state::UpdateStatus::Newer(_));
+    let mut actions = row![about_button("Check for Updates", (!state.checking_for_updates).then_some(Message::CheckForUpdates), p)].spacing(8.0);
+    if newer {
+        actions = actions.push(about_button("View Release", Some(Message::OpenReleasePage), p));
+    }
+    let mut section = column![section_label("UPDATES", p), status_row("NEWEST RELEASE", status_color, status, p)].spacing(8.0);
+    if newer && source == InstallSource::Repository {
+        section = section.push(note_line("Update with your package manager. Its repository may get new releases a little later.".into(), p));
+    }
+    section
+        .push(actions)
+        .push(toggle_row(
+            "Check for updates",
+            "Asks GitHub for the newest version at startup, at most once a day",
+            state.check_for_updates,
+            Message::ToggleCheckForUpdates,
+            p,
+        ))
+        .into()
+}
+
+fn about_button(label: &'static str, message: Option<Message>, p: Palette) -> Element<'static, Message> {
+    let text_color = if message.is_some() { color(p.text_strong) } else { color(p.text_muted) };
+    button(text(label).font(fonts::mono(Weight::Medium)).size(crate::text_scale::px(13.0)).color(text_color))
+        .padding([6.0, 12.0])
+        .on_press_maybe(message)
+        .style(move |_theme, status| button::Style {
+            background: (status == button::Status::Hovered).then(|| color(p.surface_hover).into()),
+            border: Border { color: color(p.border_hairline), width: 1.5, radius: 3.0.into() },
+            ..button::Style::default()
+        })
+        .into()
 }
 
 /// A line of explanatory text under a section.

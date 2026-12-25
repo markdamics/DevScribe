@@ -119,6 +119,7 @@
 ## UI / UX
 - Command palette (with keyboard-shortcut hints)
 - "Open Log" and "Copy Diagnostics" in the palette, for reporting problems; logs are in `~/.local/state/devscribe/logs/`
+- Update notice: checks GitHub for a newer release at startup, at most once a day (on by default; turn it off in Settings › About), and "Check for Updates" in the palette and About. It only reads the version number; nothing is downloaded or installed
 - Settings panel (Explorer, Editor, Toolchains, Shortcuts, About)
 - Keyboard shortcuts you can change (Settings → Shortcuts): click one and press the new keys
 - Context menus (sidebar file tree, editor code actions)

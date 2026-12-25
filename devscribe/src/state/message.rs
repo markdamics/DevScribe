@@ -839,6 +839,14 @@ pub enum Message {
     OpenProjectFolder,
     /// "Open Log": this run's log, or the newest earlier one.
     OpenLog,
+    /// "Check for Updates" (palette, Settings › About).
+    CheckForUpdates,
+    /// A check came back; `manual` when the user asked for it.
+    UpdateChecked { manual: bool, result: Result<crate::update_check::Report, String> },
+    /// Settings › About: check for a newer release at startup.
+    ToggleCheckForUpdates,
+    /// Opens the newest release's page in the browser.
+    OpenReleasePage,
     /// "Copy Diagnostics": version, system, language servers and the end of
     /// the log, for a bug report.
     CopyDiagnostics,

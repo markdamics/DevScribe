@@ -97,6 +97,7 @@ fn sample_settings() -> Settings {
         notes_scroll_sync: false,
         notes_spellcheck: false,
         notes_ai: true,
+        check_for_updates: false,
         git_status_in_tree: true,
         show_hidden_files: true,
         compact_folders: true,

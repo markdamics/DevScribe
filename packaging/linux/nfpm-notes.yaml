@@ -5,7 +5,7 @@
 # Up to 1.8 the `devscribe` package held the Notes menu entry and icon too,
 # so an older one can't be installed next to this package.
 name: devscribe-notes
-arch: amd64
+arch: ${PACKAGE_ARCH} # amd64 or arm64
 platform: linux
 version: ${VERSION}
 version_schema: semver

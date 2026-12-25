@@ -31,6 +31,7 @@ pub(super) fn persist_settings(state: &State) {
         notes_scroll_sync: state.notes_scroll_sync,
         notes_spellcheck: state.notes_spellcheck,
         notes_ai: state.notes_ai_enabled,
+        check_for_updates: state.check_for_updates,
         git_status_in_tree: state.git_status_in_tree,
         show_hidden_files: state.show_hidden_files,
         compact_folders: state.compact_folders,

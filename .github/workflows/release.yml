@@ -10,7 +10,8 @@
 # Nothing is published unless the checks in ci.yml pass too.
 #
 # Two separate apps, `devscribe` (the code editor) and `devscribe-notes`, so
-# people can install either or both. Each x86_64 binary is packaged five ways:
+# people can install either or both. Each is built for x86_64 and ARM64
+# (aarch64), and every binary is packaged five ways:
 #   .tar.gz    any distro (unpack, run ./install.sh)
 #   .AppImage  any distro (chmod +x and run)
 #   .deb       Debian, Ubuntu, Linux Mint, Pop!_OS, elementary
@@ -37,9 +38,20 @@ jobs:
       contents: read
 
   build:
-    name: Build Linux packages
+    name: Build Linux packages (${{ matrix.arch }})
     # 22.04's glibc (2.35) keeps the binary running on older distros.
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `package_arch` is nfpm's (Go's) name for the architecture.
+          - { arch: x86_64, package_arch: amd64, runner: ubuntu-22.04 }
+          - { arch: aarch64, package_arch: arm64, runner: ubuntu-22.04-arm }
+    env:
+      # appimagetool reads ARCH too.
+      ARCH: ${{ matrix.arch }}
+      PACKAGE_ARCH: ${{ matrix.package_arch }}
     steps:
       - uses: actions/checkout@v5
 
@@ -66,7 +78,7 @@ jobs:
         run: |
           for app in devscribe devscribe-notes; do
             objdump -p "target/release/$app" | awk '/NEEDED/ {print $2}' | tee needed.txt
-            if grep -vE '^(libc|libm|libgcc_s|libpthread|libdl|librt|ld-linux-x86-64)\.so' needed.txt; then
+            if grep -vE '^(libc|libm|libgcc_s|libpthread|libdl|librt|ld-linux-x86-64|ld-linux-aarch64)\.so' needed.txt; then
               echo "::error::Unexpected shared library dependency of $app (listed above)"
               exit 1
             fi
@@ -80,7 +92,7 @@ jobs:
           mkdir -p dist
           package() {
             app=$1 icon=$2
-            name="$app-$VERSION-x86_64-unknown-linux-gnu"
+            name="$app-$VERSION-$ARCH-unknown-linux-gnu"
             mkdir -p "build/$name"
             cp README.md LICENSE "target/release/$app" "build/$name/"
             cp "packaging/linux/$app.desktop" packaging/linux/install.sh "build/$name/"
@@ -112,10 +124,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           # The runner has no FUSE; let appimagetool unpack itself instead.
           APPIMAGE_EXTRACT_AND_RUN: 1
-          ARCH: x86_64
         run: |
           mkdir -p build
-          curl -fsSL -o build/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL -o build/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$ARCH.AppImage"
           chmod +x build/appimagetool
           package() {
             app=$1 title=$2 icon=$3
@@ -126,15 +137,15 @@ jobs:
             install -Dm644 "devscribe/assets/icons/$icon" "$appdir/usr/share/icons/hicolor/256x256/apps/$app.png"
             printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/%s" "$@"\n' "$app" > "$appdir/AppRun"
             chmod +x "$appdir/AppRun"
-            build/appimagetool "$appdir" "dist/$title-$VERSION-x86_64.AppImage"
-            "dist/$title-$VERSION-x86_64.AppImage" --version
+            build/appimagetool "$appdir" "dist/$title-$VERSION-$ARCH.AppImage"
+            "dist/$title-$VERSION-$ARCH.AppImage" --version
           }
           package devscribe DevScribe devscribe-icon-256.png
           package devscribe-notes DevScribe-Notes devscribe-notes-icon-256.png
 
       - uses: actions/upload-artifact@v4
         with:
-          name: devscribe-linux
+          name: devscribe-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
@@ -142,14 +153,15 @@ jobs:
   # also proves the declared dependencies resolve, then runs the binary. Then
   # adds the other app, to prove the two can be installed together.
   test:
-    name: Install ${{ matrix.app }} on ${{ matrix.distro.image }}
+    name: Install ${{ matrix.app }} on ${{ matrix.distro.image }} (${{ matrix.arch }})
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     container: ${{ matrix.distro.image }}
     strategy:
       fail-fast: false
       matrix:
         app: [devscribe, devscribe-notes]
+        arch: [x86_64, aarch64]
         distro:
           - { image: "ubuntu:22.04", ext: deb, prepare: "apt-get update", install: "apt-get install -y" }
           - { image: "ubuntu:24.04", ext: deb, prepare: "apt-get update", install: "apt-get install -y" }
@@ -157,6 +169,10 @@ jobs:
           - { image: "fedora:latest", ext: rpm, prepare: "true", install: "dnf install -y" }
           - { image: "opensuse/tumbleweed", ext: rpm, prepare: "true", install: "zypper --non-interactive install --allow-unsigned-rpm" }
           - { image: "archlinux:latest", ext: pkg.tar.zst, prepare: "pacman -Sy --noconfirm", install: "pacman -U --noconfirm" }
+        # Arch has no official ARM image, so its ARM package is only built.
+        exclude:
+          - arch: aarch64
+            distro: { image: "archlinux:latest" }
     env:
       APP: ${{ matrix.app }}
       OTHER: ${{ matrix.app == 'devscribe' && 'devscribe-notes' || 'devscribe' }}
@@ -164,7 +180,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: devscribe-linux
+          name: devscribe-linux-${{ matrix.arch }}
           path: dist
 
       - name: Install
@@ -197,7 +213,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: devscribe-linux
+          pattern: devscribe-linux-*
+          merge-multiple: true
           path: dist
 
       - name: Checksums

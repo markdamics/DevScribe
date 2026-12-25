@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.9.0-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.10.1-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -276,7 +276,7 @@ All of these have syntax highlighting.
 
 ## Install
 
-DevScribe currently ships for Linux (x86_64) as two separate apps. Install either one, or both:
+DevScribe currently ships for Linux (x86_64 and ARM64) as two separate apps. Install either one, or both:
 
 - **DevScribe**: the code editor (`devscribe`)
 - **DevScribe Notes**: the Markdown notes app (`devscribe-notes`)
@@ -291,9 +291,13 @@ Download the file for your distro from the [latest release](https://github.com/m
 | Any distro | `DevScribe-<version>-x86_64.AppImage` | `DevScribe-Notes-<version>-x86_64.AppImage` | `chmod +x <file>` and run it |
 | Any distro | `devscribe-<version>-x86_64-unknown-linux-gnu.tar.gz` | `devscribe-notes-<version>-x86_64-unknown-linux-gnu.tar.gz` | unpack it and run `./install.sh` |
 
+On ARM64, pick the `.deb` ending in `arm64`, or the other files with `aarch64` in place of `x86_64`. There, install clangd (C++) from your distro; DevScribe can't fetch it for you.
+
 The packages install to `/usr/bin` with a menu entry for each app. The tarball's `install.sh` uses `~/.local/bin` instead, no root needed. `./install.sh --uninstall` removes the code editor; for Notes it lists the files to delete. The binaries need glibc 2.35 or newer.
 
 With both installed, each app gets buttons that open the other. They share their settings (`~/.config/devscribe`). An AppImage only finds the other app if that is on your `PATH` as `devscribe` or `devscribe-notes`.
+
+DevScribe tells you when a newer release is out. It asks GitHub at startup, at most once a day, and installs nothing by itself. Turn it off in Settings › About.
 
 **Updating from 1.8 or older:** Notes used to be part of the `devscribe` package. Install DevScribe Notes as well to keep it; your notes and settings stay as they are.
 

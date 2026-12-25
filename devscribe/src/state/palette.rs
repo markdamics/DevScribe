@@ -87,6 +87,7 @@ pub enum PaletteAction {
     /// `Message::RestartLanguageServer`.
     RestartLanguageServer(LspKey),
     OpenLog,
+    CheckForUpdates,
     CopyDiagnostics,
 }
 
@@ -219,6 +220,7 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
         PaletteAction::RemoveUnusedImports => return update(state, Message::RemoveUnusedImports),
         PaletteAction::RestartLanguageServer(key) => return update(state, Message::RestartLanguageServer(key)),
         PaletteAction::OpenLog => return update(state, Message::OpenLog),
+        PaletteAction::CheckForUpdates => return update(state, Message::CheckForUpdates),
         PaletteAction::CopyDiagnostics => return update(state, Message::CopyDiagnostics),
     }
     iced::Task::none()
@@ -524,6 +526,9 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
     });
     entries.push(PaletteEntry { label: "Open Log".to_string(), action: PaletteAction::OpenLog });
     entries.push(PaletteEntry { label: "Copy Diagnostics".to_string(), action: PaletteAction::CopyDiagnostics });
+    if crate::update_check::install_source() != crate::update_check::InstallSource::Flatpak {
+        entries.push(PaletteEntry { label: "Check for Updates".to_string(), action: PaletteAction::CheckForUpdates });
+    }
     if active_file_path(state).is_some() {
         entries.push(PaletteEntry {
             label: "Save File".to_string(),

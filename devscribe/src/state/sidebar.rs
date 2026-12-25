@@ -787,6 +787,7 @@ pub fn apply_loaded_project(state: &mut State, loaded: LoadedProject) {
     restore_session(state);
     offer_recovery(state);
     show_settings_problem(state);
+    show_update_notice(state);
 }
 
 pub fn close_project(state: &mut State) {
