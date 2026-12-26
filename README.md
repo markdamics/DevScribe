@@ -281,6 +281,31 @@ DevScribe currently ships for Linux (x86_64 and ARM64) as two separate apps. Ins
 - **DevScribe**: the code editor (`devscribe`)
 - **DevScribe Notes**: the Markdown notes app (`devscribe-notes`)
 
+### openSUSE
+
+On openSUSE, install from the [Open Build Service](https://build.opensuse.org/project/show/home:mdamics12) repository, and `zypper` keeps the apps up to date.
+
+Tumbleweed (x86_64):
+
+```sh
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/mdamics12/openSUSE_Tumbleweed/home:mdamics12.repo
+```
+
+Leap 16.1 (x86_64 and ARM64):
+
+```sh
+sudo zypper addrepo https://download.opensuse.org/repositories/home:/mdamics12/16.1/home:mdamics12.repo
+```
+
+Then install either app, or both. `zypper` asks you to trust the repository's signing key the first time:
+
+```sh
+sudo zypper refresh
+sudo zypper install devscribe devscribe-notes
+```
+
+### Other distros
+
 Download the file for your distro from the [latest release](https://github.com/markdamics/DevScribe/releases/latest):
 
 | Distro | DevScribe | DevScribe Notes | Install |

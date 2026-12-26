@@ -13,9 +13,9 @@
 %global debug_package %{nil}
 
 Name:           devscribe
-Version:        1.10.1
+Version:        1.10.4
 Release:        0
-Summary:        A fast, native code editor
+Summary:        Fast, native code editor with LSP, Git and AI assist
 License:        MIT AND OFL-1.1
 Group:          Productivity/Text/Editors
 URL:            https://github.com/markdamics/DevScribe
@@ -37,11 +37,25 @@ Recommends:     libxkbcommon-x11.so.0()(64bit)
 ExclusiveArch:  x86_64 aarch64
 
 %description
-DevScribe is a GPU-rendered code editor with tree-sitter highlighting,
-LSP support and AI assist.
+DevScribe is a lightweight, keyboard-friendly code editor written
+entirely in Rust. It draws its interface on the GPU and stays small and
+fast while covering daily work.
+
+Language servers, installed automatically, provide completion,
+diagnostics, go to definition and rename. Tree-sitter provides the syntax
+highlighting.
+
+Git diffs, commits and file history, project-wide search and replace,
+tasks and tests are built in, along with split panes, themes and
+shortcuts you can change.
+
+The optional AI assist lets you chat with Claude or GitHub Copilot, and
+review each proposed change before you accept it.
+
+For a separate Markdown notes app, install devscribe-notes.
 
 %package notes
-Summary:        A standalone Markdown notes app
+Summary:        Markdown notes app with wikilinks, tags and live preview
 Group:          Productivity/Text/Editors
 Requires:       libxkbcommon.so.0()(64bit)
 Recommends:     libEGL.so.1()(64bit)
@@ -52,9 +66,14 @@ Recommends:     libxkbcommon-x11.so.0()(64bit)
 Conflicts:      devscribe < 1.9.0
 
 %description notes
-DevScribe Notes edits and previews Markdown files, with wikilinks, tags,
-daily notes, templates and spell check. It doesn't need the DevScribe
-code editor.
+DevScribe Notes is a distraction-free app for Markdown notes, kept as
+plain files in a folder you choose. Read a note, edit it, or do both side
+by side with a live preview.
+
+Connect notes with wikilinks, backlinks and tags, and search all of them
+at once. Daily notes, templates and spell check are included.
+
+It works on its own and doesn't need the DevScribe code editor.
 
 %prep
 # -a1 adds vendor/ and the .cargo/config that points cargo at it.
