@@ -1,0 +1,11 @@
+<!-- A build peaks at about 3.2 GB of memory (fat LTO) and 3.2 GB of disk. -->
+<constraints>
+  <hardware>
+    <memory>
+      <size unit="G">6</size>
+    </memory>
+    <disk>
+      <size unit="G">8</size>
+    </disk>
+  </hardware>
+</constraints>

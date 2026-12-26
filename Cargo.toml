@@ -5,7 +5,7 @@ members = ["devscribe", "devscribe-notes", "devscribe-core"]
 default-members = ["devscribe", "devscribe-core"]
 
 [workspace.package]
-version = "1.10.1"
+version = "1.10.4"
 edition = "2024"
 
 # CI runs clippy with `-D warnings`. These are matters of taste here: the big

@@ -25,6 +25,9 @@ fn language_from_extension() {
     assert_eq!(Language::from_extension("kt"), Some(Language::Kotlin));
     assert_eq!(Language::from_extension("kts"), Some(Language::Kotlin));
     assert_eq!(Language::from_extension("swift"), Some(Language::Swift));
+    assert_eq!(Language::from_extension("sh"), Some(Language::Shell));
+    assert_eq!(Language::from_extension("bash"), Some(Language::Shell));
+    assert_eq!(Language::from_extension("zsh"), Some(Language::Shell));
 }
 
 #[test]
@@ -236,6 +239,56 @@ fn highlights_swift_keywords_types_and_strings() {
     assert!(spans
         .iter()
         .any(|s| source[s.start..s.end].contains("hi") && s.kind == HighlightKind::String));
+}
+
+#[test]
+fn highlights_shell_scripts() {
+    let mut highlighter = Highlighter::new();
+    let source = r#"#!/bin/sh
+# setup
+greet() {
+    local name="$1"
+    if [ -n "$name" ]; then
+        echo -e "hi ${name} and $(whoami)" 2>&1
+    fi
+    return 0
+}
+cat <<EOF
+body $HOME
+EOF
+printf $'tab' || exit 1
+"#;
+    let spans = highlighter.highlight(Language::Shell, source);
+
+    for pair in spans.windows(2) {
+        assert!(pair[0].end <= pair[1].start);
+    }
+    // The kind of the first `needle` at or after `context`.
+    let kind_of = |context: &str, needle: &str| {
+        let from = source.find(context).expect("context is in the source");
+        let at = from + source[from..].find(needle).expect("needle is in the source");
+        let span = spans.iter().find(|s| s.start <= at && at < s.end).expect("spans cover the source");
+        assert!(at + needle.len() <= span.end, "{needle:?} is split across spans");
+        span.kind
+    };
+
+    assert_eq!(kind_of("#!/bin/sh", "#!/bin/sh"), HighlightKind::Comment);
+    assert_eq!(kind_of("# setup", "# setup"), HighlightKind::Comment);
+    assert_eq!(kind_of("greet()", "greet"), HighlightKind::Function);
+    assert_eq!(kind_of("local name", "local"), HighlightKind::Keyword);
+    assert_eq!(kind_of("if [", "if"), HighlightKind::Keyword);
+    assert_eq!(kind_of("return 0", "return"), HighlightKind::Keyword);
+    assert_eq!(kind_of("|| exit", "exit"), HighlightKind::Keyword);
+    assert_eq!(kind_of("echo -e", "echo"), HighlightKind::Function);
+    assert_eq!(kind_of("echo -e", "-e"), HighlightKind::Constant);
+    // Variables and commands stand out from the string around them.
+    assert_eq!(kind_of("\"hi ", "\"hi "), HighlightKind::String);
+    assert_eq!(kind_of("\"hi ", "${name}"), HighlightKind::Constant);
+    assert_eq!(kind_of("\"hi ", "and"), HighlightKind::String);
+    assert_eq!(kind_of("\"hi ", "whoami"), HighlightKind::Function);
+    assert_eq!(kind_of("body $HOME", "body"), HighlightKind::String);
+    assert_eq!(kind_of("body $HOME", "HOME"), HighlightKind::Constant);
+    assert_eq!(kind_of("$'tab'", "$'tab'"), HighlightKind::String);
 }
 
 #[test]

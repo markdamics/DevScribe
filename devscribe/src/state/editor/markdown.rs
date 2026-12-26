@@ -382,7 +382,7 @@ pub type MarkdownCodeHighlights = std::collections::HashMap<(Option<String>, Str
 /// Maps a fence's info string (` ```rust `, ` ```py title="x" `, ...) to
 /// one of the editor's own tree-sitter languages, by its first word —
 /// either a language name or a file extension. `None` for anything the
-/// editor can't highlight (`bash`, `go`, ...).
+/// editor can't highlight (`go`, `ruby`, ...).
 pub fn code_fence_language(info: &str) -> Option<syntax::Language> {
     use syntax::Language as L;
     let token = info.split(|c: char| c.is_whitespace() || c == ',' || c == '{').next()?.to_ascii_lowercase();
@@ -393,6 +393,7 @@ pub fn code_fence_language(info: &str) -> Option<syntax::Language> {
         "typescript" => Some(L::TypeScript),
         "c++" | "objc" => Some(L::Cpp),
         "kotlin" => Some(L::Kotlin),
+        "shell" => Some(L::Shell),
         "markdown" => Some(L::Markdown),
         "jsonc" | "json5" => Some(L::Json),
         "html" | "svg" => Some(L::Xml),

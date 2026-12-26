@@ -138,6 +138,7 @@ fn languages_without_a_landmark_table_produce_no_crumbs() {
         Language::Xml,
         Language::Ini,
         Language::Markdown,
+        Language::Shell,
     ] {
         assert!(parse(lang, "irrelevant").is_none(), "{lang:?} must not parse for breadcrumbs");
     }

@@ -185,7 +185,7 @@ const CPP_LANDMARKS: &[Landmark] = landmarks! {
 /// `None` for languages with no meaningful "function/loop" concept
 /// (JSON/TOML/YAML/XML/INI/Markdown) — the same boundary `lsp::LspLanguage`
 /// already draws around "code with language intelligence" — or for a
-/// language whose landmark table just isn't written yet (Kotlin/Swift: they
+/// language whose landmark table just isn't written yet (Kotlin/Swift/Shell: they
 /// have syntax highlighting via `syntax::Language` but no breadcrumb support
 /// here, a separate, unstarted piece of work). Private: `Landmark` itself
 /// has no reason to be public, so this stays an internal detail of
@@ -204,7 +204,8 @@ fn landmarks_for(language: Language) -> Option<&'static [Landmark]> {
         | Language::Ini
         | Language::Markdown
         | Language::Kotlin
-        | Language::Swift => None,
+        | Language::Swift
+        | Language::Shell => None,
     }
 }
 

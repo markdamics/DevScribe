@@ -1017,7 +1017,7 @@ checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
 name = "devscribe"
-version = "1.10.1"
+version = "1.10.4"
 dependencies = [
  "base64 0.22.1",
  "devscribe-core",
@@ -1029,6 +1029,7 @@ dependencies = [
  "jiff 0.2.35",
  "mermaid-rs-renderer",
  "opener",
+ "png 0.18.1",
  "pulldown-cmark",
  "raw-window-handle",
  "rfd",
@@ -1048,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "devscribe-core"
-version = "1.10.1"
+version = "1.10.4"
 dependencies = [
  "async-lsp",
  "async-process",
@@ -1068,6 +1069,7 @@ dependencies = [
  "similar",
  "tokio",
  "tree-sitter",
+ "tree-sitter-bash",
  "tree-sitter-cpp",
  "tree-sitter-highlight",
  "tree-sitter-ini",
@@ -1088,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "devscribe-notes"
-version = "1.10.1"
+version = "1.10.4"
 dependencies = [
  "devscribe",
  "iced",
@@ -6139,6 +6141,16 @@ dependencies = [
  "regex-syntax",
  "serde_json",
  "streaming-iterator",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-bash"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e5ec769279cc91b561d3df0d8a5deb26b0ad40d183127f409494d6d8fc53062"
+dependencies = [
+ "cc",
  "tree-sitter-language",
 ]
 

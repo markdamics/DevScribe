@@ -21,12 +21,19 @@ lang-python = ["devscribe-core/lang-python"]
 lang-javascript = ["devscribe-core/lang-javascript"]
 lang-typescript = ["devscribe-core/lang-typescript"]
 lang-swift = ["devscribe-core/lang-swift"]
+lang-shell = ["devscribe-core/lang-shell"]
 lang-json = ["devscribe-core/lang-json"]
 lang-toml = ["devscribe-core/lang-toml"]
 lang-yaml = ["devscribe-core/lang-yaml"]
 lang-xml = ["devscribe-core/lang-xml"]
 lang-ini = ["devscribe-core/lang-ini"]
 lang-markdown = ["devscribe-core/lang-markdown"]
+# The README screenshot generator (`examples/screenshots.rs`). Not in releases.
+demo = ["dep:png"]
+
+[[example]]
+name = "screenshots"
+required-features = ["demo"]
 
 [lints]
 workspace = true
@@ -66,6 +73,7 @@ trash = "5.4"
 spellbook = "0.4.2"
 jiff = "0.2"
 base64 = "0.22"
+png = { version = "0.18", optional = true }
 
 # Wayland xdg-activation tokens, so a file manager that's already open comes
 # to the front when we open a folder in it (`external_open`). These are the

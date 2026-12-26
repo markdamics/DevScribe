@@ -5137,7 +5137,9 @@ fn code_fence_language_maps_names_and_extensions() {
     assert_eq!(code_fence_language("Python title=\"x.py\""), Some(Language::Python));
     assert_eq!(code_fence_language("ts,linenos"), Some(Language::TypeScript));
     assert_eq!(code_fence_language("json"), Some(Language::Json));
-    assert_eq!(code_fence_language("bash"), None);
+    assert_eq!(code_fence_language("bash"), Some(Language::Shell));
+    assert_eq!(code_fence_language("shell"), Some(Language::Shell));
+    assert_eq!(code_fence_language("go"), None);
     assert_eq!(code_fence_language(""), None);
 }
 
@@ -5161,10 +5163,10 @@ fn split_highlighted_lines_fills_gaps_and_splits_on_newlines() {
 #[test]
 fn markdown_code_highlights_covers_nested_blocks_and_reuses_previous() {
     use devscribe_core::syntax::HighlightKind;
-    let text = "```rust\nfn main() {}\n```\n\n- item\n\n  ```py\n  x = 1\n  ```\n\n```bash\necho hi\n```\n";
+    let text = "```rust\nfn main() {}\n```\n\n- item\n\n  ```py\n  x = 1\n  ```\n\n```go\nfunc main() {}\n```\n";
     let content = iced::widget::markdown::Content::parse(text);
     let first = markdown_code_highlights(&content, MarkdownCodeHighlights::new());
-    assert_eq!(first.len(), 2, "rust + the nested python block; bash isn't highlightable");
+    assert_eq!(first.len(), 2, "rust + the nested python block; go isn't highlightable");
     let rust = first.iter().find(|((lang, _), _)| lang.as_deref() == Some("rust")).expect("rust block").1;
     assert_eq!(rust.len(), 1);
     assert!(rust[0].iter().any(|(t, k)| t == "fn" && *k == HighlightKind::Keyword), "{rust:?}");

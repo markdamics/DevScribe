@@ -4,7 +4,7 @@
 - Canvas-based text editor (custom-drawn, not a native textarea)
 - Multi-tab editing
 - Large files stay responsive while typing: syntax highlighting runs in the background and the syntax tree is re-parsed incrementally
-- Multi-language syntax highlighting (Rust, JSON, TOML, Java, Python, JavaScript, TypeScript, C++)
+- Multi-language syntax highlighting (Rust, JSON, TOML, Java, Python, JavaScript, TypeScript, C++, shell scripts and more)
 - Line numbers
 - Code folding: gutter chevrons, `Ctrl+Shift+[` / `Ctrl+Shift+]`, Fold All / Unfold All in the command palette; jumping into a fold opens it
 - Smooth mouse-wheel scrolling and a gliding caret (both switchable in Settings)

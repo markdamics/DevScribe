@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.10.1-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.10.4-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -31,7 +31,7 @@
 DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/iced). The text area is drawn directly on a canvas, syntax highlighting comes from tree-sitter, and real language servers provide code intelligence over LSP. The aim is to stay small and fast while still covering daily work: completion, diagnostics, git, project search and an AI assistant inside the editor.
 
 <p align="center">
-  <img src="docs/code_editor/main_screen_1.3.7.png" alt="DevScribe main editor view" width="100%">
+  <img src="docs/code_editor/main_screen.png" alt="DevScribe main editor view" width="100%">
 </p>
 
 ## Features
@@ -116,7 +116,7 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 **DevScribe Notes** is a separate, distraction-free app just for Markdown. It has no project, git, chat or language servers, only your notes. You can [install](#install) it with the code editor or on its own.
 
 <p align="center">
-  <img src="docs/markdown_notes/preview_1.3.7.png" alt="DevScribe Notes in Preview layout" width="100%">
+  <img src="docs/markdown_notes/preview.png" alt="DevScribe Notes in Preview layout" width="100%">
 </p>
 
 **Opening it**
@@ -219,7 +219,7 @@ All of these have syntax highlighting.
 | Swift | sourcekit-lsp |
 | JavaScript · TypeScript · TSX | typescript-language-server |
 | C++ | clangd |
-| JSON · TOML · YAML · XML · INI · Markdown | — |
+| JSON · TOML · YAML · XML · INI · Markdown · Shell | — |
 
 > The complete list of features is in [docs/features.md](docs/features.md).
 > How the code is put together is in [docs/architecture.md](docs/architecture.md).
@@ -231,19 +231,19 @@ All of these have syntax highlighting.
 <table>
 <tr>
 <td width="50%" align="center">
-<img src="docs/code_editor/ai_assist_1.3.7.png" alt="AI assist chat panel"><br>
+<img src="docs/code_editor/ai_assist.png" alt="AI assist chat panel"><br>
 <b>AI assist</b><br>
 <sub>Chat about your project, with permission modes for agent edits</sub>
 </td>
 <td width="50%" align="center">
-<img src="docs/code_editor/search_1.3.7.png" alt="Project-wide search"><br>
+<img src="docs/code_editor/search.png" alt="Project-wide search"><br>
 <b>Project search</b><br>
 <sub>Matches across the whole project, grouped by file</sub>
 </td>
 </tr>
 <tr>
 <td colspan="2" align="center">
-<img src="docs/code_editor/settings_1.3.7.png" alt="Settings panel" width="70%"><br>
+<img src="docs/code_editor/settings.png" alt="Settings panel" width="70%"><br>
 <b>Settings</b><br>
 <sub>Themes, accents, wallpaper colors, accessibility, toolchains and shortcuts</sub>
 </td>
@@ -255,19 +255,19 @@ All of these have syntax highlighting.
 <table>
 <tr>
 <td width="50%" align="center">
-<img src="docs/markdown_notes/edit_1.3.7.png" alt="DevScribe Notes in Edit layout"><br>
+<img src="docs/markdown_notes/edit.png" alt="DevScribe Notes in Edit layout"><br>
 <b>Edit</b><br>
 <sub>The Markdown source, styled as you type</sub>
 </td>
 <td width="50%" align="center">
-<img src="docs/markdown_notes/split_1.3.7.png" alt="DevScribe Notes in Split layout"><br>
+<img src="docs/markdown_notes/split.png" alt="DevScribe Notes in Split layout"><br>
 <b>Split</b><br>
 <sub>The editor with a live preview beside it</sub>
 </td>
 </tr>
 <tr>
 <td colspan="2" align="center">
-<img src="docs/markdown_notes/empty_1.3.7.png" alt="DevScribe Notes with no note open" width="70%"><br>
+<img src="docs/markdown_notes/empty.png" alt="DevScribe Notes with no note open" width="70%"><br>
 <b>Empty window</b><br>
 <sub>Start a new note or open a Markdown file</sub>
 </td>

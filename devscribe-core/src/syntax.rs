@@ -47,6 +47,8 @@ pub enum Language {
     Markdown,
     Kotlin,
     Swift,
+    /// sh/bash/zsh, all read with the Bash grammar.
+    Shell,
 }
 
 impl Language {
@@ -54,7 +56,7 @@ impl Language {
     /// status bar's "Language Mode" picker (roadmap item 9), which lets
     /// this be overridden for syntax highlighting alone (see
     /// `EditorState::set_language`'s own doc comment).
-    pub const ALL: [Language; 15] = [
+    pub const ALL: [Language; 16] = [
         Language::Rust,
         Language::Json,
         Language::Toml,
@@ -70,6 +72,7 @@ impl Language {
         Language::Markdown,
         Language::Kotlin,
         Language::Swift,
+        Language::Shell,
     ];
 
     pub fn from_extension(ext: &str) -> Option<Self> {
@@ -89,6 +92,7 @@ impl Language {
             "md" | "markdown" => Some(Language::Markdown),
             "kt" | "kts" => Some(Language::Kotlin),
             "swift" => Some(Language::Swift),
+            "sh" | "bash" | "zsh" => Some(Language::Shell),
             _ => None,
         }
     }
@@ -107,7 +111,7 @@ impl Language {
             | Language::Cpp
             | Language::Kotlin
             | Language::Swift => Some("//"),
-            Language::Python | Language::Toml | Language::Yaml | Language::Ini => Some("#"),
+            Language::Python | Language::Toml | Language::Yaml | Language::Ini | Language::Shell => Some("#"),
             Language::Json | Language::Xml | Language::Markdown => None,
         }
     }
@@ -130,6 +134,7 @@ impl Language {
             Language::Markdown => "Markdown",
             Language::Kotlin => "Kotlin",
             Language::Swift => "Swift",
+            Language::Shell => "Shell",
         }
     }
 }
@@ -634,6 +639,46 @@ fn swift_config() -> &'static HighlightConfiguration {
     })
 }
 
+/// Added after tree-sitter-bash's own query, which leaves out `local` and
+/// friends, `$VAR` inside strings, and the less common string forms. Later
+/// patterns win on the same node, so `return` and co. (plain commands to the
+/// grammar) end up as keywords rather than function calls.
+#[cfg(feature = "lang-shell")]
+const SHELL_EXTRA_HIGHLIGHTS_QUERY: &str = r#"
+["declare" "local" "readonly" "typeset" "unsetenv"] @keyword
+((command_name) @keyword
+  (#match? @keyword "^(return|exit|break|continue)$"))
+
+[(ansi_c_string) (translated_string) (regex) (heredoc_end)] @string
+(number) @number
+(test_operator) @operator
+
+["[" "]" "[[" "]]" "(" ")" "((" "))" "{" "}" ";" ";;" "$(" "<(" ">("] @punctuation
+["||" "|&" "&" "&>" "&>>" ">&" "<&" ">|" "<<" "<<-" "<<<" "=" "+=" "==" "!=" "=~" "!"] @operator
+
+[(simple_expansion) (expansion)] @constant
+(simple_expansion ["$" (variable_name)] @constant)
+(expansion ["${" "}" (variable_name)] @constant)
+(expansion (subscript (variable_name) @constant))
+"#;
+
+#[cfg(feature = "lang-shell")]
+fn shell_config() -> &'static HighlightConfiguration {
+    static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut config = HighlightConfiguration::new(
+            tree_sitter_bash::LANGUAGE.into(),
+            "bash",
+            &format!("{}\n{}", tree_sitter_bash::HIGHLIGHT_QUERY, SHELL_EXTRA_HIGHLIGHTS_QUERY),
+            "",
+            "",
+        )
+        .expect("the shell highlight queries are valid for tree-sitter-bash's grammar");
+        config.configure(HIGHLIGHT_NAMES);
+        config
+    })
+}
+
 /// `None` when `language`'s grammar was left out of this build (see the
 /// `lang-*` features in devscribe-core's Cargo.toml): the file then shows as
 /// plain text.
@@ -672,6 +717,8 @@ fn config_for(language: Language) -> Option<&'static HighlightConfiguration> {
         Language::Kotlin => Some(kotlin_config()),
         #[cfg(feature = "lang-swift")]
         Language::Swift => Some(swift_config()),
+        #[cfg(feature = "lang-shell")]
+        Language::Shell => Some(shell_config()),
         _ => None,
     }
 }

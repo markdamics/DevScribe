@@ -1,0 +1,13 @@
+<!-- Run by hand with `osc service manualrun`: OBS builds have no network, so
+     the release's source and all its crates are uploaded with the package. -->
+<services>
+  <!-- Fetches Source0 of devscribe.spec. -->
+  <service name="download_files" mode="manual"/>
+  <!-- Makes vendor.tar.zst with exactly the versions in Cargo.lock. -->
+  <service name="cargo_vendor" mode="manual">
+    <param name="src">devscribe-*.tar.gz</param>
+    <param name="compression">zst</param>
+    <param name="update">false</param>
+    <param name="respect-lockfile">true</param>
+  </service>
+</services>

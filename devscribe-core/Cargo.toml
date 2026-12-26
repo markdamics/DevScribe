@@ -11,7 +11,7 @@ edition.workspace = true
 # syntax-highlighted and has no outline/breadcrumbs.
 [features]
 default = ["all-languages"]
-all-languages = ["lang-web", "lang-systems", "lang-jvm", "lang-python", "lang-config", "lang-swift"]
+all-languages = ["lang-web", "lang-systems", "lang-jvm", "lang-python", "lang-config", "lang-swift", "lang-shell"]
 lang-web = ["lang-javascript", "lang-typescript", "lang-json"]
 lang-systems = ["lang-rust", "lang-cpp"]
 lang-jvm = ["lang-java", "lang-kotlin"]
@@ -25,6 +25,7 @@ lang-javascript = ["dep:tree-sitter-javascript"]
 # TypeScript's highlight/injection queries extend JavaScript's.
 lang-typescript = ["dep:tree-sitter-typescript", "dep:tree-sitter-javascript"]
 lang-swift = ["dep:tree-sitter-swift"]
+lang-shell = ["dep:tree-sitter-bash"]
 lang-json = ["dep:tree-sitter-json"]
 lang-toml = ["dep:tree-sitter-toml-ng"]
 lang-yaml = ["dep:tree-sitter-yaml"]
@@ -53,6 +54,7 @@ tree-sitter-ini = { version = "1.4.0", optional = true }
 tree-sitter-md = { version = "0.5.3", optional = true }
 tree-sitter-kotlin-ng = { version = "1.1.0", optional = true }
 tree-sitter-swift = { version = "0.7.3", optional = true }
+tree-sitter-bash = { version = "0.25.1", optional = true }
 dirs = "5"
 async-lsp = "0.2.4"
 async-process = "2.5.0"

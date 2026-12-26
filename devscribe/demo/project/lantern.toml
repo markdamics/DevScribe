@@ -1,0 +1,7 @@
+title = "Field Notes"
+base_url = "https://example.com"
+theme = "paper"
+
+[build]
+drafts = false
+minify = true

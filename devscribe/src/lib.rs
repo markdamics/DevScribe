@@ -6,6 +6,8 @@
 mod claude_permission_hook;
 mod color;
 mod companion;
+#[cfg(feature = "demo")]
+pub mod demo;
 mod density;
 mod external_open;
 mod fonts;

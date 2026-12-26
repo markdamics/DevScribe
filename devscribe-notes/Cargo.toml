@@ -14,6 +14,7 @@ lang-systems = ["devscribe/lang-systems"]
 lang-jvm = ["devscribe/lang-jvm"]
 lang-python = ["devscribe/lang-python"]
 lang-swift = ["devscribe/lang-swift"]
+lang-shell = ["devscribe/lang-shell"]
 lang-config = ["devscribe/lang-config"]
 
 [lints]
