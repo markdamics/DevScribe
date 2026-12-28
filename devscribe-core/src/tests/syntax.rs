@@ -5,10 +5,14 @@ fn language_from_extension() {
     assert_eq!(Language::from_extension("rs"), Some(Language::Rust));
     assert_eq!(Language::from_extension("RS"), Some(Language::Rust));
     assert_eq!(Language::from_extension("json"), Some(Language::Json));
+    assert_eq!(Language::from_extension("html"), Some(Language::Html));
+    assert_eq!(Language::from_extension("css"), Some(Language::Css));
+    assert_eq!(Language::from_extension("less"), Some(Language::Scss));
     assert_eq!(Language::from_extension("toml"), Some(Language::Toml));
     assert_eq!(Language::from_extension("java"), Some(Language::Java));
     assert_eq!(Language::from_extension("py"), Some(Language::Python));
     assert_eq!(Language::from_extension("js"), Some(Language::JavaScript));
+    assert_eq!(Language::from_extension("jsx"), Some(Language::JavaScript));
     assert_eq!(Language::from_extension("ts"), Some(Language::TypeScript));
     assert_eq!(Language::from_extension("tsx"), Some(Language::Tsx));
     assert_eq!(Language::from_extension("cpp"), Some(Language::Cpp));
@@ -28,6 +32,39 @@ fn language_from_extension() {
     assert_eq!(Language::from_extension("sh"), Some(Language::Shell));
     assert_eq!(Language::from_extension("bash"), Some(Language::Shell));
     assert_eq!(Language::from_extension("zsh"), Some(Language::Shell));
+}
+
+#[test]
+fn highlights_jsx_tags_and_attributes_in_javascript() {
+    let source = "const a = <Card title=\"x\">hi</Card>;";
+    let spans = Highlighter::new().highlight(Language::JavaScript, source);
+    let kind_of = |text: &str| spans.iter().find(|s| &source[s.start..s.end] == text).map(|s| s.kind);
+    assert_eq!(kind_of("title"), Some(HighlightKind::Attribute));
+    let tsx = Highlighter::new().highlight(Language::Tsx, source);
+    assert_eq!(kind_of("Card"), tsx.iter().find(|s| &source[s.start..s.end] == "Card").map(|s| s.kind));
+}
+
+#[test]
+fn highlights_html_with_its_scripts_and_styles() {
+    let source = "<p class=\"a\">x</p><style>b { color: red; }</style><script>const c = 1;</script><!-- d -->";
+    let spans = Highlighter::new().highlight(Language::Html, source);
+    let kind_of = |text: &str| spans.iter().find(|s| source[s.start..s.end].contains(text)).map(|s| s.kind);
+    assert_eq!(kind_of("class"), Some(HighlightKind::Attribute));
+    assert_eq!(kind_of("const"), Some(HighlightKind::Keyword));
+    assert_eq!(kind_of("<!-- d"), Some(HighlightKind::Comment));
+    assert_ne!(kind_of("color"), Some(HighlightKind::Default));
+}
+
+#[test]
+fn highlights_css_and_scss() {
+    for (language, source) in [
+        (Language::Css, "/* c */ a { color: #fff; width: 10px; }"),
+        (Language::Scss, "// c\n$x: 10px;\n.a { &:hover { width: $x; } }"),
+    ] {
+        let spans = Highlighter::new().highlight(language, source);
+        let kinds: std::collections::HashSet<_> = spans.iter().map(|s| format!("{:?}", s.kind)).collect();
+        assert!(kinds.contains("Comment") && kinds.contains("Number") && kinds.len() > 3, "{language:?}: {kinds:?}");
+    }
 }
 
 #[test]
@@ -313,4 +350,92 @@ fn overlay_spans_replace_what_they_cover_and_keep_the_rest() {
         ]
     );
     assert_eq!(overlay_spans(&base, &[]), base);
+}
+
+#[test]
+fn language_from_path_uses_the_name_the_folder_and_the_first_line() {
+    let of = |path: &str, line: &str| Language::from_path(std::path::Path::new(path), line);
+    for (path, line, expected) in [
+        ("a/Bar.qml", "", Some(Language::Qml)),
+        ("hyprland.lua", "", Some(Language::Lua)),
+        ("x/hyprlock.conf", "", Some(Language::Hyprlang)),
+        ("hypr/colors.conf", "", Some(Language::Hyprlang)),
+        ("kitty/kitty.conf", "", Some(Language::Ini)),
+        ("a.service", "", Some(Language::Ini)),
+        ("a.desktop", "", Some(Language::Ini)),
+        (".qmlls.ini", "", Some(Language::Ini)),
+        ("CMakeLists.txt", "", Some(Language::CMake)),
+        ("notes.txt", "#!/bin/sh", None),
+        ("PKGBUILD", "", Some(Language::Shell)),
+        (".zshrc", "", Some(Language::Shell)),
+        ("bin/run", "#!/usr/bin/env -S bash -e\n", Some(Language::Shell)),
+        ("bin/run", "#!/usr/bin/python3.13\n", Some(Language::Python)),
+        ("bin/run", "#!", None),
+        ("LICENSE", "MIT", None),
+    ] {
+        assert_eq!(of(path, line), expected, "{path} {line}");
+    }
+}
+
+/// Every `text` is colored as `kind` in `source`.
+fn assert_kinds(language: Language, source: &str, expected: &[(&str, HighlightKind)]) {
+    let spans = Highlighter::new().highlight(language, source);
+    assert_eq!(spans.last().map(|span| span.end), Some(source.len()));
+    for (text, kind) in expected {
+        let at = source.find(text).unwrap();
+        let span = spans.iter().find(|span| span.start <= at && at < span.end).unwrap();
+        assert_eq!(span.kind, *kind, "{text} in {language:?}");
+    }
+}
+
+#[test]
+fn highlights_desktop_languages() {
+    use HighlightKind::*;
+    assert_kinds(
+        Language::Qml,
+        "import QtQuick\n// note\nItem {\n    id: root\n    property int size: 12\n    signal picked(string name)\n    Text { text: \"hi\" }\n    function go(a) {\n        if (a) return null;\n    }\n}\n",
+        &[
+            ("import", Keyword),
+            ("// note", Comment),
+            ("Item", Type),
+            ("id:", Attribute),
+            ("property", Keyword),
+            ("size", Attribute),
+            ("12", Number),
+            ("signal", Keyword),
+            ("picked", Function),
+            ("\"hi\"", String),
+            ("function", Keyword),
+            ("go(", Function),
+            ("if", Keyword),
+            ("return", Keyword),
+        ],
+    );
+    assert_kinds(
+        Language::Lua,
+        "-- note\nlocal gap = 5\nfunction M.go(x)\n  if x then hl.bind(\"SUPER\") end\n  for i = 1, 2 do end\n  return true\nend\n",
+        &[
+            ("-- note", Comment),
+            ("local", Keyword),
+            ("5", Number),
+            ("function", Keyword),
+            ("go", Function),
+            ("if", Keyword),
+            ("bind", Function),
+            ("\"SUPER\"", String),
+            ("for", Keyword),
+            ("true", Constant),
+        ],
+    );
+    assert_kinds(
+        Language::CMake,
+        "# note\nif(WIN32)\n  add_library(foo \"a.cpp\" ${SRC})\nendif()\n",
+        &[("# note", Comment), ("if", Keyword), ("add_library", Function), ("\"a.cpp\"", String), ("SRC", Constant), ("endif", Keyword)],
+    );
+    assert_kinds(Language::Hyprlang, "# note\ngeneral {\n  a = 1\n}\n", &[("# note", Comment), ("general", Type), ("1", Number)]);
+    assert_kinds(
+        Language::Ini,
+        "[Unit]\n# note\nDescription=A thing\n\n[Service]\nExecStart=/usr/bin/x --a=b\nExecStart=\nName[de]=Ding\n",
+        &[("# note", Comment)],
+    );
 }

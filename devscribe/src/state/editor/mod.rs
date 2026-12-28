@@ -141,6 +141,8 @@ pub enum LspStatus {
     /// distinct from `Unavailable` (a failed spawn/handshake) so the status
     /// bar doesn't imply something went wrong when the user asked for this.
     Disabled,
+    /// The active file's type has no language server, or no file is open.
+    NotNeeded,
 }
 
 /// One in-flight `$/progress` operation — see `State::lsp_progress`'s own
@@ -164,6 +166,7 @@ impl LspStatus {
             LspStatus::Unavailable(reason) => (p.status_warning, format!("{server_name} unavailable ({reason})")),
             LspStatus::Crashed(_) => (p.status_danger, format!("{server_name} crashed")),
             LspStatus::Disabled => (p.text_muted, format!("{server_name} disabled")),
+            LspStatus::NotNeeded => (p.text_muted, "no language server".to_string()),
         }
     }
 }
@@ -289,7 +292,10 @@ pub struct CodeActionMenu {
     pub character: u32,
     /// The caret position, as char columns, to anchor the popup at.
     pub at: CursorPos,
-    pub actions: Option<Vec<lsp::CodeActionOrCommand>>,
+    /// With the server each came from, which is the one that can run it.
+    pub actions: Option<Vec<(lsp::LspLanguage, lsp::CodeActionOrCommand)>>,
+    /// How many servers haven't answered yet.
+    pub waiting: usize,
     pub selected: usize,
 }
 
@@ -429,10 +435,16 @@ pub struct EditorState {
     /// A smooth mouse-wheel scroll in progress — see `ScrollAnimation`.
     pub scroll_anim: Option<ScrollAnimation>,
     pub diagnostics: Rc<Vec<EditorDiagnostic>>,
-    /// `diagnostics` exactly as the server sent them: a code-action request
+    /// `diagnostics` exactly as each server sent them: a code-action request
     /// passes the ones at the caret back, and servers key their quick fixes
     /// on fields (`code`, `data`) the converted list drops.
-    pub lsp_diagnostics: Vec<lsp::Diagnostic>,
+    pub lsp_diagnostics: std::collections::BTreeMap<lsp::LspLanguage, Vec<lsp::Diagnostic>>,
+    /// What the file's own checker said (`file_check`).
+    pub check_diagnostics: Vec<lsp::Diagnostic>,
+    /// The file on disk hasn't been through its checker yet.
+    pub needs_check: bool,
+    /// Saved since `after_save_tasks` last looked.
+    pub just_saved: bool,
     /// Roadmap item 13 — see `EditorInlayHint`. Empty until the server's
     /// first `textDocument/inlayHint` reply lands (`request_inlay_hints_for`),
     /// same "starts empty, filled asynchronously" lifecycle as `diagnostics`.
@@ -508,13 +520,21 @@ pub struct EditorState {
     /// prefix matches nothing — that keeps `completions` closed while still
     /// letting a `Backspace` bring matches back without a fresh request.
     completions_all: Option<Vec<CompletionItem>>,
+    /// What each server asked had to offer; `completions_all` is all of it.
+    completion_sources: std::collections::BTreeMap<lsp::LspLanguage, Vec<CompletionItem>>,
+    /// Where the cursor was when completions were last asked for.
+    pub completion_requested: CursorPos,
     /// Keyboard-navigation index into `completions`.
     pub completion_selected: usize,
     /// When `completion_selected` last changed (or the list last opened) —
     /// the docs panel waits `COMPLETION_DOCS_DELAY` after it, so arrowing
     /// quickly through the list doesn't flash a panel per row.
     pub completion_selected_at: Instant,
+    /// Where the text being completed starts, for an entry that doesn't say
+    /// itself what it replaces.
     pub completion_anchor: CursorPos,
+    /// The tag names being edited together — see `EditorState::linked_tag`.
+    tag_link: Option<editing::TagLink>,
     pub ghost_completion: Option<GhostCompletion>,
     /// Active `textDocument/signatureHelp` popup, shown while typing a
     /// call's argument list — independent of `completions`/`ghost_completion`

@@ -1,6 +1,21 @@
 //! Typing, undo/redo, indentation, comments and import organization.
 
 use super::*;
+use devscribe_core::tags;
+
+enum CommentStyle {
+    Line(&'static str),
+    Block(&'static str, &'static str),
+}
+
+/// A tag name and the same name in its other half, as char ranges in the
+/// buffer as it was at `edit_seq`.
+#[derive(Debug, Clone)]
+pub(super) struct TagLink {
+    name: std::ops::Range<usize>,
+    other: std::ops::Range<usize>,
+    edit_seq: u64,
+}
 
 impl EditorState {
     /// Pushes a fresh undo snapshot unless this edit is the same `kind` as
@@ -102,8 +117,14 @@ impl EditorState {
             EditKind::Other
         };
         if self.extra_cursors.is_empty() {
+            let link = self.linked_tag();
+            let len = self.document.text().len_chars();
             self.record_undo_boundary(kind);
             self.insert_text_body(text);
+            self.update_linked_tag(link, len);
+            if text == ">" {
+                self.close_tag();
+            }
         } else {
             self.for_each_cursor(kind, |e| {
                 e.insert_text_body(text);
@@ -162,6 +183,123 @@ impl EditorState {
         }
     }
 
+    /// What the buffer's tags look like, if its language has them.
+    fn tag_syntax(&self) -> Option<tags::Syntax> {
+        let too_long = self.document.text().len_chars() > tags::MAX_SCAN_CHARS;
+        match self.language? {
+            _ if too_long => None,
+            syntax::Language::Html => Some(tags::Syntax::Html),
+            syntax::Language::Xml => Some(tags::Syntax::Xml),
+            syntax::Language::Tsx | syntax::Language::JavaScript => Some(tags::Syntax::Jsx),
+            _ => None,
+        }
+    }
+
+    /// Adds the closing tag of the opening tag whose `>` was just typed,
+    /// leaving the cursor between them.
+    fn close_tag(&mut self) {
+        let Some(syntax) = self.tag_syntax() else {
+            return;
+        };
+        let at = self.document.char_index(self.cursor.line, self.cursor.col);
+        if let Some(closing) = tags::closing_tag(&self.document.text().to_string(), at, syntax) {
+            self.edit_insert(at, &closing);
+            self.resync_after_edit();
+        }
+    }
+
+    /// The tag name the next edit is about to change, with its other half.
+    /// Called before the edit, while the two names are still the same.
+    fn linked_tag(&self) -> Option<TagLink> {
+        let syntax = self.tag_syntax()?;
+        let at = self.document.char_index(self.cursor.line, self.cursor.col);
+        // The link from the edit before this one: the names aren't the same
+        // while one of them is empty.
+        let kept = self.tag_link.clone().filter(|link| link.edit_seq == self.edit_seq && (link.name.start..=link.name.end).contains(&at));
+        let link = kept.or_else(|| {
+            // Most edits aren't in a tag name, which is cheap to see.
+            let rope = self.document.text();
+            let start = (0..at).rev().take(200).find(|&i| !tags::is_name_char(rope.char(i)))?;
+            let in_name = rope.char(start) == '<' || (rope.char(start) == '/' && start > 0 && rope.char(start - 1) == '<');
+            let (name, other) = in_name.then(|| tags::linked_names(&rope.to_string(), at, syntax)).flatten()?;
+            Some(TagLink { name, other, edit_seq: self.edit_seq })
+        })?;
+        let inside = self.selection().is_none_or(|(start, end)| link.name.start <= start && end <= link.name.end);
+        inside.then_some(link)
+    }
+
+    /// Repeats the edit that was just made to `link`'s name in its other
+    /// half. `len_before` is how long the buffer was before that edit.
+    fn update_linked_tag(&mut self, link: Option<TagLink>, len_before: usize) {
+        let Some(TagLink { mut name, mut other, .. }) = link else {
+            return;
+        };
+        let shift = |range: &mut std::ops::Range<usize>, by: isize| {
+            *range = range.start.saturating_add_signed(by)..range.end.saturating_add_signed(by);
+        };
+        let grown = self.document.text().len_chars() as isize - len_before as isize;
+        name.end = name.end.saturating_add_signed(grown);
+        if other.start > name.start {
+            shift(&mut other, grown);
+        }
+        let at = self.document.char_index(self.cursor.line, self.cursor.col);
+        // Deleting past either end of the name, or typing a space after it.
+        if name.end < name.start || !(name.start..=name.end).contains(&at) {
+            return;
+        }
+        let new_name = self.document.text().slice(name.clone()).to_string();
+        if !new_name.chars().all(tags::is_name_char) {
+            return;
+        }
+        // While the name is empty the other half keeps the old one, as
+        // `</>` would no longer say what it belongs to.
+        if !new_name.is_empty() && self.document.text().slice(other.clone()) != new_name.as_str() {
+            let grown = new_name.chars().count() as isize - other.len() as isize;
+            self.edit_remove(other.clone());
+            self.edit_insert(other.start, &new_name);
+            other.end = other.end.saturating_add_signed(grown);
+            if other.start < name.start {
+                shift(&mut name, grown);
+                self.cursor = self.document.line_col(at.saturating_add_signed(grown)).into();
+            }
+            self.resync_after_edit();
+        }
+        self.tag_link = Some(TagLink { name, other, edit_seq: self.edit_seq });
+    }
+
+    /// Whether the cursor is somewhere a tag could go: anywhere in HTML and
+    /// CSS (where Emmet has its own rules), and between tags in JSX.
+    pub fn cursor_in_markup(&self) -> bool {
+        match self.language {
+            Some(syntax::Language::Html | syntax::Language::Css | syntax::Language::Scss) => true,
+            Some(syntax::Language::Tsx | syntax::Language::JavaScript) => {
+                self.jsx_content_at(self.document.char_index(self.cursor.line, self.cursor.col).saturating_sub(1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether what starts at `idx` is content of a JSX element.
+    fn jsx_content_at(&self, idx: usize) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        let at = self.document.text().char_to_byte(idx);
+        let mut node = tree.root_node().descendant_for_byte_range(at, at);
+        while let Some(current) = node {
+            // Whatever starts right here is the thing itself, not what it's in.
+            if current.start_byte() < at {
+                match current.kind() {
+                    "jsx_element" | "jsx_fragment" | "jsx_text" => return true,
+                    kind if kind.starts_with("jsx_") || kind.ends_with("statement") || kind.ends_with("_block") => return false,
+                    _ => {}
+                }
+            }
+            node = current.parent();
+        }
+        false
+    }
+
     /// `insert_newline_smart`'s actual work — see `insert_text_body`/
     /// `for_each_cursor` for why this is split out the same way.
     fn insert_newline_smart_body(&mut self, tab_size: u8) {
@@ -173,7 +311,10 @@ impl EditorState {
         let opens_deeper =
             opens_bracket || (opener == Some(':') && self.language == Some(syntax::Language::Python));
         let next_char = self.document.line_char(self.cursor.line, self.cursor.col);
-        let pair_split = opens_bracket && next_char.is_some() && next_char == opener.and_then(closer_for);
+        let between_tags = opener == Some('>')
+            && self.tag_syntax().is_some()
+            && self.line_starts_with_at(self.cursor.line, self.cursor.col, "</");
+        let pair_split = between_tags || (opens_bracket && next_char.is_some() && next_char == opener.and_then(closer_for));
 
         let idx = self.document.char_index(self.cursor.line, self.cursor.col);
         let (text, cursor_offset) = if pair_split {
@@ -260,7 +401,13 @@ impl EditorState {
     /// 3. Anything else: ordinary typing.
     pub fn type_char(&mut self, ch: char) {
         if self.extra_cursors.is_empty() {
+            let link = self.linked_tag();
+            let len = self.document.text().len_chars();
             self.type_char_body(ch);
+            self.update_linked_tag(link, len);
+            if ch == '>' {
+                self.close_tag();
+            }
         } else {
             self.for_each_cursor(EditKind::Insert, |e| {
                 e.type_char_body(ch);
@@ -462,13 +609,87 @@ impl EditorState {
         true
     }
 
+    /// How to comment out the lines the cursor or selection is on.
+    fn comment_style(&self) -> Option<CommentStyle> {
+        let language = self.language?;
+        let line = self.selection_line_range().0;
+        let start = self.document.char_index(line, self.line_indent_col(line));
+        match language {
+            syntax::Language::Html => {
+                let before = self.document.text().slice(..start).to_string().to_ascii_lowercase();
+                let inside = |tag: &str| before.rfind(&format!("<{tag}")) > before.rfind(&format!("</{tag}"));
+                if inside("script") {
+                    return Some(CommentStyle::Line("//"));
+                }
+                if inside("style") {
+                    return Some(CommentStyle::Block("/*", "*/"));
+                }
+            }
+            syntax::Language::Tsx | syntax::Language::JavaScript if self.jsx_content_at(start) => {
+                return Some(CommentStyle::Block("{/*", "*/}"));
+            }
+            _ => {}
+        }
+        language
+            .line_comment()
+            .map(CommentStyle::Line)
+            .or_else(|| language.block_comment().map(|(open, close)| CommentStyle::Block(open, close)))
+    }
+
+    /// `toggle_comment` for a language that only has `open` and `close`: puts
+    /// them around all of the lines, or takes them away again.
+    fn toggle_block_comment(&mut self, open: &str, close: &str) -> bool {
+        let (first, last) = self.selection_line_range();
+        let start = self.document.char_index(first, self.line_indent_col(first));
+        let end = self.document.char_index(last, self.document.line_len_chars(last));
+        if start >= end {
+            return false;
+        }
+        let text = self.document.text().slice(start..end).to_string();
+        let end = start + text.trim_end().chars().count();
+        let text = text.trim_end();
+        if text.is_empty() {
+            return false;
+        }
+        // (position, chars to remove, text to insert), last one first.
+        let edits = match text.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)) {
+            Some(inner) => {
+                let (open_len, close_len) = (open.chars().count(), close.chars().count());
+                let (before, after) = (inner.starts_with(' '), inner.len() > 1 && inner.ends_with(' '));
+                let close_len = close_len + usize::from(after);
+                [(end - close_len, close_len, String::new()), (start, open_len + usize::from(before), String::new())]
+            }
+            None => [(end, 0, format!(" {close}")), (start, 0, format!("{open} "))],
+        };
+        self.record_undo_boundary(EditKind::Other);
+        let mut cursor = self.document.char_index(self.cursor.line, self.cursor.col);
+        let mut anchor = self.selection_anchor.map(|a| self.document.char_index(a.line, a.col));
+        for (at, removed, inserted) in edits {
+            self.edit_remove(at..at + removed);
+            self.edit_insert(at, &inserted);
+            let added = inserted.chars().count();
+            // The closing marker goes after a cursor at the end of the line.
+            for idx in std::iter::once(&mut cursor).chain(anchor.as_mut()) {
+                if *idx > at || (*idx == at && at != end) {
+                    *idx = idx.saturating_sub(removed).max(at) + added;
+                }
+            }
+        }
+        self.cursor = self.document.line_col(cursor).into();
+        self.selection_anchor = anchor.map(|idx| self.document.line_col(idx).into());
+        self.resync_after_edit();
+        self.note_line_length(first);
+        self.note_line_length(last);
+        true
+    }
+
     /// `Ctrl+/`. Toggles a line comment on every line the selection spans (or
     /// just the cursor's line with no selection): uncomments every targeted
     /// line if all of them (ignoring blanks) are already commented; otherwise
     /// comments whichever targeted lines aren't already, leaving any that
     /// are alone (so a block with mixed comment state converges to fully
     /// commented in one step, rather than double-commenting a line that
-    /// already had a marker). `false` if the language has no line-comment
+    /// already had a marker). `false` if the language has no comment
     /// syntax, or every targeted line is blank, in which case nothing
     /// happened.
     ///
@@ -478,8 +699,10 @@ impl EditorState {
     /// hunting for the block's minimum indent, at the cost of the comments
     /// not lining up visually the way some editors' does.
     pub fn toggle_comment(&mut self) -> bool {
-        let Some(token) = self.language.and_then(syntax::Language::line_comment) else {
-            return false;
+        let token = match self.comment_style() {
+            Some(CommentStyle::Line(token)) => token,
+            Some(CommentStyle::Block(open, close)) => return self.toggle_block_comment(open, close),
+            None => return false,
         };
         let (start_line, end_line) = self.selection_line_range();
         let mut any_content = false;
@@ -651,8 +874,12 @@ impl EditorState {
         if idx == 0 && self.selection().is_none() {
             return false;
         }
+        let link = self.linked_tag();
+        let len = self.document.text().len_chars();
         self.record_undo_boundary(EditKind::Delete);
-        self.backspace_body()
+        let changed = self.backspace_body();
+        self.update_linked_tag(link, len);
+        changed
     }
 
     /// `backspace`'s actual work, undo-boundary-free and re-checking the
@@ -687,8 +914,12 @@ impl EditorState {
         if idx >= self.document.text().len_chars() && self.selection().is_none() {
             return false;
         }
+        let link = self.linked_tag();
+        let len = self.document.text().len_chars();
         self.record_undo_boundary(EditKind::Delete);
-        self.delete_forward_body()
+        let changed = self.delete_forward_body();
+        self.update_linked_tag(link, len);
+        changed
     }
 
     /// `delete_forward`'s actual work — see `backspace_body`.
@@ -793,6 +1024,8 @@ impl EditorState {
         self.saved_revision = self.revision;
         self.disk = super::disk::DiskBase::current(&self.document);
         self.disk_conflict_notified = false;
+        self.needs_check = true;
+        self.just_saved = true;
         Ok(())
     }
 }

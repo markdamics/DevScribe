@@ -44,6 +44,8 @@ pub struct TaskRun {
     pub dropped: usize,
     pub status: TaskStatus,
     pub stopping: bool,
+    /// Where the server it started can be reached, once it said so.
+    pub url: Option<String>,
     started: Instant,
     stopper: Stopper,
 }
@@ -69,6 +71,7 @@ pub enum TaskMsg {
     Event(u64, TaskEvent),
     Scrolled { offset: f32, at_end: bool },
     Open(Location),
+    OpenUrl(String),
     CopyOutput,
     /// Runs the test the cursor is in.
     RunTestAtCursor,
@@ -153,6 +156,7 @@ pub fn update_tasks(state: &mut State, message: TaskMsg) -> iced::Task<Message> 
         TaskMsg::Open(Location { path, line, col }) => {
             return jump_to_location(state, path, CursorPos { line, col });
         }
+        TaskMsg::OpenUrl(url) => return sidebar::open_externally(state, PathBuf::from(url), "Couldn't open the browser"),
         TaskMsg::CopyOutput => {
             if let Some(run) = &state.tasks.run {
                 let text: String = run.lines.iter().flat_map(|l| [l.text.as_str(), "\n"]).collect();
@@ -221,6 +225,7 @@ fn start_task(state: &mut State, task: Task) -> iced::Task<Message> {
         dropped: 0,
         status: TaskStatus::Running,
         stopping: false,
+        url: None,
         started: Instant::now(),
         stopper: stopper.clone(),
     });
@@ -247,6 +252,9 @@ fn task_event(state: &mut State, id: u64, event: TaskEvent) -> iced::Task<Messag
     };
     match event {
         TaskEvent::Output(lines) => {
+            if run.url.is_none() {
+                run.url = lines.iter().find_map(|line| line.url.clone());
+            }
             run.lines.extend(lines);
             let extra = run.lines.len().saturating_sub(MAX_OUTPUT_LINES);
             run.lines.drain(..extra);

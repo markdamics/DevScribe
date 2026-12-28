@@ -12,6 +12,8 @@ pub struct OutputLine {
     pub text: String,
     pub kind: LineKind,
     pub location: Option<Location>,
+    /// A server on this computer that it mentions.
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,7 +157,7 @@ fn read_lines(source: Box<dyn Read + Send>, task: &Task, root: &Path, out: &mpsc
             Ok(_) => {}
         }
         let text = tasks::clean_line(&String::from_utf8_lossy(&raw));
-        let line = OutputLine { kind: tasks::classify(&text), location: tasks::find_location(&text, &task.dir, root), text };
+        let line = OutputLine { kind: tasks::classify(&text), location: tasks::find_location(&text, &task.dir, root), url: tasks::local_url(&text), text };
         if out.send(line).is_err() {
             return;
         }

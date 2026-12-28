@@ -99,6 +99,9 @@ pub struct Settings {
     pub semantic_highlighting: bool,
     /// Run the language server's formatter before each explicit save (`Ctrl+S`). Off by default: it rewrites the file.
     pub format_on_save: bool,
+    /// Have DMS reload a plugin when one of its files is saved. Off by
+    /// default: it acts on the running desktop.
+    pub reload_dms_plugins: bool,
     /// `0` disables the timer entirely (the default); otherwise the number
     /// of seconds between auto-saves of every dirty open file — see
     /// `State::autosave_interval_secs`'s own doc comment.
@@ -131,6 +134,8 @@ pub struct Settings {
     /// without needing an entry here, and a language added later doesn't
     /// need this updated to also default on.
     pub inlay_hints_disabled_languages: std::collections::BTreeSet<String>,
+    /// Quickshell configs the user has been told need a `.qmlls.ini`.
+    pub qmlls_ini_offered: std::collections::BTreeSet<PathBuf>,
     /// The shortcuts the user changed, see `Keymap::to_settings`.
     pub shortcuts: std::collections::BTreeMap<String, String>,
 }
@@ -174,6 +179,7 @@ impl Default for Settings {
             smooth_scrolling: true,
             semantic_highlighting: true,
             format_on_save: false,
+            reload_dms_plugins: false,
             autosave_interval_secs: 0,
             tab_limit: 0,
             lsp_enabled: true,
@@ -198,6 +204,7 @@ impl Default for Settings {
             word_wrap: false,
             bracket_pair_colorization: true,
             inlay_hints_disabled_languages: std::collections::BTreeSet::new(),
+            qmlls_ini_offered: std::collections::BTreeSet::new(),
             shortcuts: std::collections::BTreeMap::new(),
         }
     }
@@ -281,6 +288,8 @@ struct SettingsFile {
     #[serde(default)]
     format_on_save: bool,
     #[serde(default)]
+    reload_dms_plugins: bool,
+    #[serde(default)]
     autosave_interval_secs: u32,
     #[serde(default)]
     tab_limit: u32,
@@ -310,6 +319,8 @@ struct SettingsFile {
     bracket_pair_colorization: bool,
     #[serde(default)]
     inlay_hints_disabled_languages: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    qmlls_ini_offered: std::collections::BTreeSet<PathBuf>,
     #[serde(default)]
     shortcuts: std::collections::BTreeMap<String, String>,
 }
@@ -502,6 +513,7 @@ fn load_from(path: &Path) -> Result<Option<Settings>, String> {
         smooth_scrolling: file.smooth_scrolling,
         semantic_highlighting: file.semantic_highlighting,
         format_on_save: file.format_on_save,
+        reload_dms_plugins: file.reload_dms_plugins,
         autosave_interval_secs: file.autosave_interval_secs,
         tab_limit: file.tab_limit,
         lsp_enabled: file.lsp_enabled,
@@ -517,6 +529,7 @@ fn load_from(path: &Path) -> Result<Option<Settings>, String> {
         word_wrap: file.word_wrap,
         bracket_pair_colorization: file.bracket_pair_colorization,
         inlay_hints_disabled_languages: file.inlay_hints_disabled_languages,
+        qmlls_ini_offered: file.qmlls_ini_offered,
         shortcuts: file.shortcuts,
     }))
 }
@@ -589,6 +602,7 @@ fn save_to(path: &Path, settings: &Settings) {
         smooth_scrolling: settings.smooth_scrolling,
         semantic_highlighting: settings.semantic_highlighting,
         format_on_save: settings.format_on_save,
+        reload_dms_plugins: settings.reload_dms_plugins,
         autosave_interval_secs: settings.autosave_interval_secs,
         tab_limit: settings.tab_limit,
         lsp_enabled: settings.lsp_enabled,
@@ -604,6 +618,7 @@ fn save_to(path: &Path, settings: &Settings) {
         word_wrap: settings.word_wrap,
         bracket_pair_colorization: settings.bracket_pair_colorization,
         inlay_hints_disabled_languages: settings.inlay_hints_disabled_languages.clone(),
+        qmlls_ini_offered: settings.qmlls_ini_offered.clone(),
         shortcuts: settings.shortcuts.clone(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&file) {

@@ -846,6 +846,8 @@ pub struct State {
     pub semantic_highlighting: bool,
     /// Run the language server's formatter before each explicit save (`Ctrl+S`). Off by default: it rewrites the file.
     pub format_on_save: bool,
+    /// See `settings::Settings::reload_dms_plugins`.
+    pub reload_dms_plugins: bool,
     /// Auto-saves every dirty open file on a fixed timer (roadmap item 20's
     /// "or on timer") — `0` (the default) disables it entirely, otherwise
     /// the number of seconds between ticks (`Message::AutosaveTick`, gated
@@ -952,6 +954,8 @@ pub struct State {
     /// see `settings::Settings::inlay_hints_disabled_languages`'s own doc
     /// comment for why this is a blocklist.
     pub inlay_hints_disabled_languages: std::collections::BTreeSet<String>,
+    /// See `settings::Settings::qmlls_ini_offered`.
+    pub qmlls_ini_offered: std::collections::BTreeSet<PathBuf>,
     pub toasts: Vec<Toast>,
     /// The settings file couldn't be used and the user hasn't been told yet
     /// — see `show_settings_problem`.
@@ -1011,6 +1015,10 @@ pub struct State {
     pub rename_prompt: Option<RenamePrompt>,
     /// The quick-fix menu, while a request is out or its list is showing.
     pub code_actions: Option<CodeActionMenu>,
+    /// Which web tools the project uses — see `lsp_pool::lsp_keys_for`.
+    pub web_project: devscribe_core::web_project::WebProject,
+    /// The Quickshell, DMS and Hyprland configs in the project.
+    pub desktop_project: devscribe_core::desktop_project::DesktopProject,
     /// The inline "Peek Definition" editor, while open — see `PeekEditor`.
     pub peek: Option<PeekEditor>,
     /// A "Peek Definition" request in flight: the file and LSP position
@@ -1320,6 +1328,7 @@ impl Default for State {
             smooth_scrolling: settings.smooth_scrolling,
             semantic_highlighting: settings.semantic_highlighting,
             format_on_save: settings.format_on_save,
+            reload_dms_plugins: settings.reload_dms_plugins,
             autosave_interval_secs: settings.autosave_interval_secs,
             tab_limit: settings.tab_limit,
             density: settings.density,
@@ -1363,6 +1372,7 @@ impl Default for State {
             word_wrap: settings.word_wrap,
             bracket_pair_colorization: settings.bracket_pair_colorization,
             inlay_hints_disabled_languages: settings.inlay_hints_disabled_languages,
+            qmlls_ini_offered: settings.qmlls_ini_offered,
             settings_problem,
             check_for_updates: settings.check_for_updates,
             checking_for_updates: false,
@@ -1388,6 +1398,8 @@ impl Default for State {
             editor_ctx_menu: None,
             rename_prompt: None,
             code_actions: None,
+            web_project: Default::default(),
+            desktop_project: Default::default(),
             peek: None,
             peek_definition_request: None,
             flash: None,
@@ -1468,6 +1480,9 @@ pub fn update(state: &mut State, message: Message) -> iced::Task<Message> {
         task = iced::Task::batch([task, auto_reveal(state, &path)]);
     }
     touch_active_lsp(state);
+    if let Some(checks) = after_save_tasks(state) {
+        task = iced::Task::batch([task, checks]);
+    }
     close_stale_peek(state);
     // The caret never sits on a folded-away line: whatever put it there
     // (a jump, a multi-cursor match) opens the fold.
@@ -2432,7 +2447,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     // Anything else (space, punctuation, a pasted chunk with
                     // any of those in it, ...) closes it: none of that can
                     // ever be part of an identifier the popup would match.
-                    if editor.completions_active() && !is_word_text(&text) && !continues_wikilink_completion(editor, &text) {
+                    if editor.completions_active() && !continues_completion(editor, &text) {
                         editor.close_completions();
                     }
                     editor.clear_hover();
@@ -2467,7 +2482,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 if let Some(editor) = find_editor_mut(state, &path) {
                     // Same stale-popup-closing rule as `EditorInsertText`.
                     let text = ch.to_string();
-                    if editor.completions_active() && !is_word_text(&text) && !continues_wikilink_completion(editor, &text) {
+                    if editor.completions_active() && !continues_completion(editor, &text) {
                         editor.close_completions();
                     }
                     editor.clear_hover();
@@ -2606,7 +2621,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             let Some(menu) = state.code_actions.take() else {
                 return iced::Task::none();
             };
-            let Some(action) = menu.actions.and_then(|mut actions| (index < actions.len()).then(|| actions.swap_remove(index)))
+            let Some((server, action)) = menu.actions.and_then(|mut actions| (index < actions.len()).then(|| actions.swap_remove(index)))
             else {
                 return iced::Task::none();
             };
@@ -2614,13 +2629,15 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 push_toast(state, ToastKind::Warning, disabled.reason.clone());
                 return iced::Task::none();
             }
-            match lsp_sender_for(state, &menu.path) {
+            let key = (state.root.clone(), server);
+            match lsp_sender(state, &key) {
                 Some(sender) => {
                     let _ = sender.try_send(LspCommand::RunCodeAction { action });
                 }
                 None => push_toast(state, ToastKind::Warning, "The language server stopped before the fix could run"),
             }
         }
+        Message::FormatterFinished { path, name, result } => formatter_finished(state, &path, name, result),
         Message::FormatSaveTimeout { path, edit_seq } => format_save_timed_out(state, &path, edit_seq),
         Message::ToggleFold { line, pane } => {
             if let Some(path) = pane_file_path(state, pane)
@@ -2682,6 +2699,20 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.format_on_save = !state.format_on_save;
             persist_settings(state);
         }
+        Message::ToggleReloadDmsPlugins => {
+            state.reload_dms_plugins = !state.reload_dms_plugins;
+            persist_settings(state);
+        }
+        Message::FileChecked(path, problems) => {
+            if let Some(editor) = find_editor_mut(state, &path) {
+                editor.set_check_diagnostics(problems);
+            }
+        }
+        Message::PluginReloaded(id, result) => match result {
+            Ok(true) => push_flash(state, format!("RELOADED IN DMS // {id}")),
+            Ok(false) => push_flash(state, format!("NOT LOADED IN DMS // {id}")),
+            Err(err) => push_toast(state, ToastKind::Warning, format!("DMS didn't reload {id}: {err}")),
+        },
         Message::RemoveUnusedImports => {
             if let Some(path) = active_file_path(state) {
                 if !find_editor_mut(state, &path).is_some_and(|e| e.remove_unused_imports()) {
@@ -2983,9 +3014,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     if let Some(path) = uri.to_file_path().ok()
                         && let Some(editor) = find_editor_mut(state, &path)
                     {
-                        editor.lsp_diagnostics = diagnostics.clone();
-                        editor.diagnostics =
-                            Rc::new(convert_diagnostics(&editor.document, diagnostics));
+                        editor.set_server_diagnostics(key.1, diagnostics);
                     }
                 }
                 LspEvent::InlayHints { uri, hints } => {
@@ -3001,17 +3030,17 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     {
                         // Discard stale results: only apply if the anchor the
                         // request was sent for is still the one in effect.
-                        let anchor = editor.completion_anchor;
+                        let anchor = editor.completion_requested;
                         if anchor.line == line as usize {
                             let line_text = editor.document.line_text(anchor.line);
                             let anchor_utf16 = char_col_to_utf16_col(&line_text, anchor.col);
                             if anchor_utf16 == character {
-                                // `set_completions` re-filters against whatever's
+                                // `add_completions` re-filters against whatever's
                                 // been typed since (`editor.cursor`, live) rather
                                 // than showing the raw response — the user may
                                 // have kept typing past the trigger while this
                                 // was in flight.
-                                editor.set_completions(items);
+                                editor.add_completions(key.1, items);
                             }
                         }
                     }
@@ -3078,19 +3107,12 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     let Ok(path) = uri.to_file_path() else {
                         return iced::Task::none();
                     };
-                    if let Some(menu) = state.code_actions.as_mut()
+                    if let Some(menu) = state.code_actions.as_ref()
                         && menu.path == path
                         && (menu.line, menu.character) == (line, character)
-                        && menu.actions.is_none()
+                        && menu.waiting > 0
                     {
-                        let actions = sort_code_actions(actions);
-                        if actions.is_empty() {
-                            state.code_actions = None;
-                            push_toast(state, ToastKind::Warning, "No quick fixes here");
-                        } else {
-                            menu.actions = Some(actions);
-                            menu.selected = 0;
-                        }
+                        add_code_actions(state, key.1, actions);
                     }
                 }
                 LspEvent::SemanticTokens { uri, tokens } => {
@@ -3189,6 +3211,11 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 WatchEvent::Changed(p) | WatchEvent::Created(p) | WatchEvent::Removed(p) => is_rules(p),
             }) {
                 refresh_editor_configs(state);
+            }
+            if events.iter().any(|e| match e {
+                WatchEvent::Changed(p) | WatchEvent::Created(p) | WatchEvent::Removed(p) => devscribe_core::web_project::is_project_file(p),
+            }) {
+                refresh_project_tools(state);
             }
             for event in &events {
                 if let WatchEvent::Changed(path) | WatchEvent::Created(path) = event {
@@ -3458,7 +3485,7 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 stop_all_lsp_servers(state);
                 for tab in &mut state.open_tabs {
                     if let OpenTab::File(editor) = tab {
-                        editor.diagnostics = Rc::new(Vec::new());
+                        editor.clear_server_diagnostics();
                     }
                 }
             }
@@ -3509,6 +3536,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             persist_session(state);
         }
         Message::WindowFocused => {
+            // Quickshell or DMS may have been started meanwhile.
+            refresh_server_folders(state);
             state.window_focused = true;
             check_open_files_on_disk(state);
             if !state.welcome_open {
@@ -4032,6 +4061,22 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             }
             return iced::Task::perform(pick_folder(), |path| Message::FolderDialogResult(path, true));
         }
+        Message::NewFromTemplate(template) => {
+            if state.loading_project.is_some() {
+                return iced::Task::none();
+            }
+            return iced::Task::perform(pick_folder(), move |path| Message::TemplateFolderPicked(template, path));
+        }
+        Message::TemplateFolderPicked(template, path) => {
+            let Some(path) = path else {
+                return iced::Task::none();
+            };
+            match template.create(&path) {
+                Ok(()) => return update_impl(state, Message::FolderDialogResult(Some(path), true)),
+                Err(err) => push_toast(state, ToastKind::Error, format!("Nothing was created: {err}")),
+            }
+        }
+        Message::CreateQmllsIni(config) => create_qmlls_ini(state, &config),
         Message::FolderDialogResult(path, init_git) => {
             if let Some(path) = path {
                 if state.welcome_open {
@@ -4198,8 +4243,12 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             // token, so its subscription key changes and iced respawns it to
             // find the installed binary.
             finish_lsp_install(state, language, &result);
-            let name = language.command();
+            // One install has all of the web servers, and one file can ask for
+            // several of them, so they say it once.
+            let name = if language.is_web() { "Web language servers" } else { language.command() };
+            let told = state.toasts.iter().any(|toast| toast.message.starts_with(name));
             match result {
+                _ if told && language.is_web() => {}
                 Ok(()) => push_toast(state, ToastKind::Success, format!("{name} installed")),
                 Err(reason) => push_toast(state, ToastKind::Error, format!("{name} install failed: {reason}")),
             }
@@ -4222,47 +4271,12 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     let items = editor.completions.as_ref()?;
                     let sel = editor.completion_selected.min(items.len().saturating_sub(1));
                     let item = items.get(sel)?.clone();
-                    Some((item, editor.completion_anchor, editor.cursor))
+                    Some(item)
                 });
-                if let Some((item, anchor, cursor)) = selected {
+                if let Some(item) = selected {
+                    let tab_size = state.tab_size;
                     if let Some(editor) = find_editor_mut(state, &path) {
-                        editor.close_completions();
-                        // Replace text typed since the trigger with the completion.
-                        let start = editor.document.char_index(anchor.line, anchor.col);
-                        let end = editor.document.char_index(cursor.line, cursor.col);
-                        if start <= end {
-                            // `edit_remove`, not `document.remove`: accepting a
-                            // completion is an edit like any other, and its
-                            // highlight spans have to slide with it.
-                            editor.edit_remove(start..end);
-                            editor.cursor = editor.document.line_col(start).into();
-                        }
-                        let raw = item.insert_text.as_deref().unwrap_or(item.label.as_str());
-                        // Snippets (`fn ${1:name}(${2:args}) {\n    $0\n}` and
-                        // the like) need their `$`-placeholder syntax parsed
-                        // out before insertion — inserting `raw` verbatim
-                        // would put the literal dollar-sign syntax in the
-                        // buffer. Plain-text items (`insert_text_format`
-                        // unset or `PlainText`) just insert as-is, same as
-                        // before.
-                        if item.insert_text_format == Some(lsp::InsertTextFormat::SNIPPET) {
-                            let parsed = crate::snippet::parse(raw);
-                            editor.insert_text(&parsed.text);
-                            let stops = parsed
-                                .tab_stops
-                                .into_iter()
-                                .map(|s| (start + s.range.0, start + s.range.1))
-                                .collect();
-                            editor.begin_snippet(stops);
-                        } else if completion_wants_parens(&item, raw, editor) {
-                            // blink.cmp's `auto_brackets`: a function or
-                            // method lands as `name()` with the cursor
-                            // between the parens, ready for arguments.
-                            editor.insert_text(&format!("{raw}()"));
-                            editor.cursor.col -= 1;
-                        } else {
-                            editor.insert_text(raw);
-                        }
+                        editor.accept_completion(&item, tab_size);
                     }
                     mark_edited(state, &path);
                     return scroll_cursor_into_view(state, Pane::Primary);
@@ -4307,7 +4321,12 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                     // request rides the identical `LspCommand`/`LspEvent`
                     // shape; `peek_requested_at` is how the `Definition`
                     // handler tells the two apart.
-                    let _ = sender.try_send(LspCommand::GotoDefinition { uri, line: pos.line as u32, character: utf16_char });
+                    let _ = sender.try_send(LspCommand::GotoDefinition { uri: uri.clone(), line: pos.line as u32, character: utf16_char });
+                }
+                // Tailwind's has the CSS a class stands for.
+                let tailwind = lsp_keys_with_open(state, &path).into_iter().find(|(_, lang)| *lang == LspLanguage::Tailwind);
+                if let Some(sender) = tailwind.and_then(|key| lsp_sender(state, &key)) {
+                    let _ = sender.try_send(LspCommand::Hover { uri, line: pos.line as u32, character: utf16_char });
                 }
                 if let Some(editor) = find_editor_mut(state, &path) {
                     editor.mark_hover_requested(pos);

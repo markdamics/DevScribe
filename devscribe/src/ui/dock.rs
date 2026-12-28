@@ -82,6 +82,10 @@ fn tasks_header<'a>(state: &'a State, mut header: Header<'a>, p: Palette) -> Hea
     header = header
         .push(container(label(format!("{} \u{2014} {status}", run.task.label), tint)).width(Length::Fill).clip(true));
     if run.status == TaskStatus::Running {
+        if let Some(url) = &run.url {
+            let open = Message::Task(TaskMsg::OpenUrl(url.clone()));
+            header = header.push(widgets::small_button("Open in browser", Some(open), p));
+        }
         let stop = if run.stopping { "Force stop" } else { "Stop" };
         header = header.push(widgets::small_button(stop, Some(Message::Task(TaskMsg::Stop)), p));
     } else {
@@ -214,10 +218,11 @@ fn output_view<'a>(state: &'a State, run: &'a TaskRun, p: Palette) -> Element<'a
                     LineKind::Error => p.status_danger,
                     LineKind::Warning => p.status_warning,
                     LineKind::Success => p.status_success,
-                    LineKind::Plain if line.location.is_some() => p.text_accent,
+                    LineKind::Plain if line.location.is_some() || line.url.is_some() => p.text_accent,
                     LineKind::Plain => p.text_body,
                 };
-                let open = line.location.clone().map(|l| Message::Task(TaskMsg::Open(l)));
+                let open = line.location.clone().map(TaskMsg::Open).or_else(|| line.url.clone().map(TaskMsg::OpenUrl));
+                let open = open.map(Message::Task);
                 Line { text: line.text.clone(), tint, background: None, open }
             },
             p,

@@ -5,10 +5,61 @@ use async_lsp::lsp_types::InlayHintLabelPart;
 fn language_from_extension() {
     assert_eq!(LspLanguage::from_extension("rs"), Some(LspLanguage::Rust));
     assert_eq!(LspLanguage::from_extension("RS"), Some(LspLanguage::Rust));
-    assert_eq!(LspLanguage::from_extension("json"), None);
+    assert_eq!(LspLanguage::from_extension("json"), Some(LspLanguage::Json));
+    assert_eq!(LspLanguage::from_extension("less"), Some(LspLanguage::Css));
+    assert_eq!(LspLanguage::from_extension("txt"), None);
+    assert_eq!(LspLanguage::from_extension("qml"), Some(LspLanguage::Qml));
+    assert_eq!(LspLanguage::from_extension("zsh"), None, "its server can't read zsh");
+    assert_eq!(LspLanguage::from_path(std::path::Path::new("/home/a/.bashrc")), Some(LspLanguage::Shell));
+    assert_eq!(LspLanguage::from_path(std::path::Path::new("/home/a/.zshrc")), None);
     assert_eq!(LspLanguage::from_extension("kt"), Some(LspLanguage::Kotlin));
     assert_eq!(LspLanguage::from_extension("kts"), Some(LspLanguage::Kotlin));
     assert_eq!(LspLanguage::from_extension("swift"), Some(LspLanguage::Swift));
+}
+
+#[test]
+fn react_files_are_opened_with_their_react_language_id() {
+    let id = |name: &str, server| document_language_id(&Url::parse(&format!("file:///p.x/{name}")).unwrap(), server);
+    assert_eq!(id("App.tsx", LspLanguage::TypeScript), "typescriptreact");
+    assert_eq!(id("App.jsx", LspLanguage::TypeScript), "javascriptreact");
+    assert_eq!(id("a.ts", LspLanguage::TypeScript), "typescript");
+    assert_eq!(id("a.mjs", LspLanguage::TypeScript), "javascript");
+    assert_eq!(id("a.scss", LspLanguage::Tailwind), "scss");
+    assert_eq!(id("tsconfig.app.json", LspLanguage::Json), "jsonc");
+    assert_eq!(id("package.json", LspLanguage::Json), "json");
+    assert_eq!(id("main.rs", LspLanguage::Rust), "rust");
+    assert_eq!(LspLanguage::from_extension("jsx"), Some(LspLanguage::JavaScript));
+}
+
+#[test]
+fn a_server_gets_the_settings_it_asks_for() {
+    let settings = serde_json::json!({ "css": { "lint": { "x": 1 } } });
+    assert_eq!(settings_section(&settings, "css.lint"), serde_json::json!({ "x": 1 }));
+    assert_eq!(settings_section(&settings, ""), settings);
+    assert_eq!(settings_section(&settings, "html"), serde_json::Value::Null);
+}
+
+#[test]
+fn completions_are_narrowed_down_to_what_is_typed() {
+    let item = |label: &str, start: Option<u32>| CompletionItem {
+        label: label.into(),
+        text_edit: start.map(|start| {
+            CompletionTextEdit::Edit(TextEdit {
+                range: Range { start: Position { line: 0, character: start }, end: Position { line: 0, character: 9 } },
+                new_text: label.into(),
+            })
+        }),
+        ..CompletionItem::default()
+    };
+    let labels = |items: Vec<CompletionItem>, prefix: &str| -> Vec<String> {
+        fitting_completions(items, prefix).into_iter().map(|i| i.label).collect()
+    };
+    let mut css: Vec<CompletionItem> = (0..900).map(|i| item(&format!("a{i}"), Some(2))).collect();
+    css.extend([item("grid-display", Some(2)), item("display", Some(2)), item("drop-its", None)]);
+    assert_eq!(labels(css, "  Dis"), ["display", "grid-display", "drop-its"]);
+    // Emmet replaces more than the last word.
+    assert_eq!(labels(vec![item("ul>li*2", Some(0))], "ul>li*2"), ["ul>li*2"]);
+    assert_eq!(labels((0..900).map(|i| item(&format!("a{i}"), None)).collect(), "").len(), 50);
 }
 
 fn sample_hint(label: InlayHintLabel, kind: Option<InlayHintKind>) -> InlayHint {
@@ -211,4 +262,113 @@ fn exit_notice_does_not_panic_when_the_app_is_gone() {
     let (tx, rx) = mpsc::channel(1);
     drop(rx);
     drop(ExitNotice { output: tx, log_path: PathBuf::from("/tmp/x.log"), armed: true });
+}
+
+/// Talks to the real web servers. Needs a `node_modules/.bin` with them and
+/// a sample project using ESLint and Tailwind:
+/// `WEB_SERVERS=… WEB_PROJECT=… cargo test -p devscribe-core -- --ignored --nocapture real_web_servers`
+#[test]
+#[ignore = "needs the web servers and a sample project"]
+fn real_web_servers_answer() {
+    let bin = PathBuf::from(std::env::var("WEB_SERVERS").unwrap());
+    let root = PathBuf::from(std::env::var("WEB_PROJECT").unwrap());
+    // (server, file, its text, line, column to complete at, a label expected)
+    let cases = [
+        (LspLanguage::Html, "t.html", "<p>\n<di\n</p>", 1, 3, "div"),
+        (LspLanguage::Css, "t.css", "a {\n  dis\n}", 1, 5, "display"),
+        (LspLanguage::Json, "tsconfig.json", "{\n  \"comp\"\n}", 1, 7, "compilerOptions"),
+        (LspLanguage::Emmet, "t.html", "ul>li*2", 0, 7, "ul>li*2"),
+        (LspLanguage::Emmet, "t.css", "a {\n  m10\n}", 1, 5, "margin: 10px;"),
+        (LspLanguage::Tailwind, "t.html", "<p class=\"fle\"></p>", 0, 13, "flex"),
+        (LspLanguage::Eslint, "t.js", "export var a = 1;\n", 0, 0, ""),
+    ];
+    let checks = cases.map(|(server, file, text, line, col, label)| {
+        check_server(bin.join(server.command()), root.clone(), Vec::new(), (server, file, text, line, col, label))
+    });
+    for check in checks {
+        check.join().unwrap();
+    }
+}
+
+/// Talks to the real QML, Lua and shell servers, about copies of a Quickshell
+/// config, a DMS plugin or a Hyprland config in `DESKTOP_PROJECT`:
+/// `QMLLS=… LUALS=… BASHLS=… DESKTOP_PROJECT=… cargo test -p devscribe-core -- --ignored --nocapture real_desktop_servers`
+#[test]
+#[ignore = "needs the servers and a sample project"]
+fn real_desktop_servers_answer() {
+    let root = PathBuf::from(std::env::var("DESKTOP_PROJECT").unwrap());
+    let project = crate::desktop_project::DesktopProject::detect(&root);
+    let (qml, lua) = (project.qml_folders(), project.lua_folders());
+    println!("{project:?}\nQML: {qml:?}\nLua: {lua:?}");
+    let cases = [
+        ("QMLLS", qml.clone(), (LspLanguage::Qml, "plugin/T.qml", "import QtQuick\nimport Quickshell\nPanelWindow {\n    exclu\n}\n", 3, 9, "exclusiveZone")),
+        ("QMLLS", qml, (LspLanguage::Qml, "plugin/T.qml", "import QtQuick\nimport qs.Common\nItem {\n    property color c: Theme.surfaceT\n}\n", 3, 36, "surfaceText")),
+        ("LUALS", lua, (LspLanguage::Lua, "hypr/t.lua", "hl.bin\n", 0, 6, "bind")),
+        ("BASHLS", Vec::new(), (LspLanguage::Shell, "hypr/t.sh", "#!/bin/bash\nmy_function() { :; }\nmy_f\n", 2, 4, "my_function")),
+    ];
+    let checks = cases.map(|(bin, folders, case)| check_server(std::env::var(bin).unwrap().into(), root.clone(), folders, case));
+    for check in checks {
+        check.join().unwrap();
+    }
+}
+
+/// A server, a file and its text, the line and column to complete at, and a
+/// label expected there.
+type ServerCase = (LspLanguage, &'static str, &'static str, usize, usize, &'static str);
+
+fn check_server(bin: PathBuf, root: PathBuf, folders: Vec<PathBuf>, (server, file, text, line, col, label): ServerCase) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            futures::executor::block_on(async move {
+                let (tx, mut rx) = mpsc::channel(32);
+                let uri = Url::from_file_path(root.join(file)).unwrap();
+                let worker = run(root, server, bin, initialization_options(server, false), folders, tx).fuse();
+                futures::pin_mut!(worker);
+                let mut commands = None;
+                let ask = |commands: &mut Option<mpsc::Sender<LspCommand>>| {
+                    let command = if server == LspLanguage::Eslint {
+                        LspCommand::PullDiagnostics { uri: uri.clone() }
+                    } else {
+                        let line_prefix = text.lines().nth(line).unwrap()[..col].to_string();
+                        LspCommand::Completion { uri: uri.clone(), line: line as u32, character: col as u32, line_prefix }
+                    };
+                    commands.as_mut().unwrap().try_send(command).unwrap();
+                    std::time::Instant::now()
+                };
+                let (mut asked, mut tries) = (std::time::Instant::now(), 0);
+                loop {
+                    let event = futures::select! { event = rx.next() => event, () = worker => panic!("{server:?} ended") };
+                    match event.unwrap() {
+                        LspEvent::Ready(sender) => {
+                            commands = Some(sender);
+                            commands.as_mut().unwrap().try_send(LspCommand::DidOpen { uri: uri.clone(), text: text.into() }).unwrap();
+                            asked = ask(&mut commands);
+                        }
+                        LspEvent::Completions { items, .. } => {
+                            println!("{server:?} {file}: {} items in {:?}", items.len(), asked.elapsed());
+                            if items.iter().any(|item| item.label == label || item.label.starts_with(&format!("{label}("))) {
+                                assert!(items.len() <= 50);
+                                return;
+                            }
+                            // Tailwind answers with nothing until it has read the project.
+                            tries += 1;
+                            assert!(tries < 40, "{server:?}: no {label} in {:?}", items.iter().map(|i| &i.label).take(5).collect::<Vec<_>>());
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            asked = ask(&mut commands);
+                        }
+                        LspEvent::Diagnostics { diagnostics, .. } if server == LspLanguage::Eslint => {
+                            assert!(diagnostics.iter().any(|d| d.message.contains("var")), "{diagnostics:?}");
+                            let range = diagnostics[0].range;
+                            commands.as_mut().unwrap().try_send(LspCommand::CodeAction { uri: uri.clone(), range, diagnostics }).unwrap();
+                        }
+                        LspEvent::CodeActions { actions, .. } => {
+                            println!("ESLint: {} actions", actions.len());
+                            assert!(!actions.is_empty());
+                            return commands.as_mut().unwrap().try_send(LspCommand::RunCodeAction { action: actions[0].clone() }).unwrap();
+                        }
+                        LspEvent::Unavailable(why) | LspEvent::Exited(why) => panic!("{server:?}: {why}"),
+                        _ => {}
+                    }
+                }
+            })
+        })
 }

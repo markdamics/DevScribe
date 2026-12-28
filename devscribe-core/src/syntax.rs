@@ -6,6 +6,7 @@
 // Unused only in a build with every `lang-*` grammar feature turned off.
 #[allow(unused_imports)]
 use std::sync::OnceLock;
+use std::path::Path;
 
 use tree_sitter_highlight::{
     Highlight, HighlightConfiguration, HighlightEvent, Highlighter as TsHighlighter,
@@ -47,8 +48,17 @@ pub enum Language {
     Markdown,
     Kotlin,
     Swift,
+    Html,
+    Css,
+    /// SCSS, and Less, which is close enough for its grammar.
+    Scss,
     /// sh/bash/zsh, all read with the Bash grammar.
     Shell,
+    Qml,
+    Lua,
+    /// hyprlock's, hypridle's and hyprpaper's config files.
+    Hyprlang,
+    CMake,
 }
 
 impl Language {
@@ -56,7 +66,7 @@ impl Language {
     /// status bar's "Language Mode" picker (roadmap item 9), which lets
     /// this be overridden for syntax highlighting alone (see
     /// `EditorState::set_language`'s own doc comment).
-    pub const ALL: [Language; 16] = [
+    pub const ALL: [Language; 23] = [
         Language::Rust,
         Language::Json,
         Language::Toml,
@@ -72,35 +82,88 @@ impl Language {
         Language::Markdown,
         Language::Kotlin,
         Language::Swift,
+        Language::Html,
+        Language::Css,
+        Language::Scss,
         Language::Shell,
+        Language::Qml,
+        Language::Lua,
+        Language::Hyprlang,
+        Language::CMake,
     ];
 
     pub fn from_extension(ext: &str) -> Option<Self> {
         match ext.to_ascii_lowercase().as_str() {
             "rs" => Some(Language::Rust),
-            "json" => Some(Language::Json),
+            "json" | "jsonc" => Some(Language::Json),
             "toml" => Some(Language::Toml),
             "java" => Some(Language::Java),
             "py" | "pyi" => Some(Language::Python),
-            "js" | "mjs" | "cjs" => Some(Language::JavaScript),
+            "js" | "mjs" | "cjs" | "jsx" => Some(Language::JavaScript),
             "ts" | "mts" | "cts" => Some(Language::TypeScript),
             "tsx" => Some(Language::Tsx),
             "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" | "hxx" => Some(Language::Cpp),
             "yml" | "yaml" => Some(Language::Yaml),
-            "xml" | "svg" | "xsd" | "xsl" | "xslt" | "plist" => Some(Language::Xml),
-            "ini" | "cfg" | "properties" => Some(Language::Ini),
+            "xml" | "svg" | "xsd" | "xsl" | "xslt" | "plist" | "qrc" | "ui" => Some(Language::Xml),
+            "ini" | "cfg" | "properties" | "conf" => Some(Language::Ini),
+            // systemd units and desktop entries.
+            "service" | "socket" | "timer" | "target" | "swap" | "mount" | "automount" | "path" | "slice" | "network" | "netdev" | "desktop" => {
+                Some(Language::Ini)
+            }
             "md" | "markdown" => Some(Language::Markdown),
             "kt" | "kts" => Some(Language::Kotlin),
             "swift" => Some(Language::Swift),
-            "sh" | "bash" | "zsh" => Some(Language::Shell),
+            "html" | "htm" | "xhtml" => Some(Language::Html),
+            "css" => Some(Language::Css),
+            "scss" | "less" => Some(Language::Scss),
+            // An RPM spec's sections are shell scripts.
+            "sh" | "bash" | "zsh" | "spec" => Some(Language::Shell),
+            "qml" => Some(Language::Qml),
+            "lua" => Some(Language::Lua),
+            "cmake" => Some(Language::CMake),
+            _ => None,
+        }
+    }
+
+    /// The language of the file `path`: from its name, its extension, or the
+    /// `#!` line of one that has neither.
+    pub fn from_path(path: &Path, first_line: &str) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
+        match name {
+            "CMakeLists.txt" => return Some(Language::CMake),
+            "PKGBUILD" | "APKBUILD" | ".bashrc" | ".bash_profile" | ".bash_aliases" | ".bash_logout" | ".profile" | ".zshrc" | ".zshenv"
+            | ".zprofile" | ".zlogin" | ".zlogout" => return Some(Language::Shell),
+            ".qmlls.ini" | ".qmlformat.ini" | ".qmllint.ini" => return Some(Language::Ini),
+            _ => {}
+        }
+        let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+            return Self::from_shebang(first_line);
+        };
+        let in_hypr = || path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "hypr");
+        if ext == "conf" && (name.starts_with("hypr") || in_hypr()) {
+            return Some(Language::Hyprlang);
+        }
+        Self::from_extension(ext)
+    }
+
+    fn from_shebang(line: &str) -> Option<Self> {
+        let mut words = line.strip_prefix("#!")?.split_whitespace();
+        let mut program = words.next()?.rsplit('/').next()?;
+        if program == "env" {
+            program = words.find(|word| !word.starts_with('-'))?;
+        }
+        match program.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => Some(Language::Shell),
+            "python" => Some(Language::Python),
+            "node" => Some(Language::JavaScript),
+            "lua" | "luajit" => Some(Language::Lua),
             _ => None,
         }
     }
 
     /// This language's single-line comment token, for `Ctrl+/` toggle-comment
-    /// — `None` for a language with no such thing (`Json` has no comment
-    /// syntax at all; `Xml`/`Markdown` only have block comments, which toggle
-    /// differently and aren't wired up).
+    /// — `None` for a language with no such thing: `Json` has no comment
+    /// syntax at all, and the rest use `block_comment`.
     pub fn line_comment(self) -> Option<&'static str> {
         match self {
             Language::Rust
@@ -110,9 +173,23 @@ impl Language {
             | Language::Tsx
             | Language::Cpp
             | Language::Kotlin
+            | Language::Scss
+            | Language::Qml
             | Language::Swift => Some("//"),
+            Language::Lua => Some("--"),
+            Language::Hyprlang | Language::CMake => Some("#"),
             Language::Python | Language::Toml | Language::Yaml | Language::Ini | Language::Shell => Some("#"),
-            Language::Json | Language::Xml | Language::Markdown => None,
+            Language::Json | Language::Xml | Language::Markdown | Language::Html | Language::Css => None,
+        }
+    }
+
+    /// What `Ctrl+/` puts around the lines of a language without line
+    /// comments.
+    pub fn block_comment(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Language::Html | Language::Xml | Language::Markdown => Some(("<!--", "-->")),
+            Language::Css => Some(("/*", "*/")),
+            _ => None,
         }
     }
 
@@ -134,7 +211,14 @@ impl Language {
             Language::Markdown => "Markdown",
             Language::Kotlin => "Kotlin",
             Language::Swift => "Swift",
+            Language::Html => "HTML",
+            Language::Css => "CSS",
+            Language::Scss => "SCSS",
             Language::Shell => "Shell",
+            Language::Qml => "QML",
+            Language::Lua => "Lua",
+            Language::Hyprlang => "Hyprlang",
+            Language::CMake => "CMake",
         }
     }
 }
@@ -333,7 +417,7 @@ fn javascript_config() -> &'static HighlightConfiguration {
         let mut config = HighlightConfiguration::new(
             tree_sitter_javascript::LANGUAGE.into(),
             "javascript",
-            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            &format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, JSX_HIGHLIGHTS_QUERY),
             tree_sitter_javascript::INJECTIONS_QUERY,
             tree_sitter_javascript::LOCALS_QUERY,
         )
@@ -361,10 +445,10 @@ fn ts_base_highlights_query() -> String {
 
 /// Tag/attribute captures for JSX nodes. Neither the JavaScript nor the
 /// TypeScript crate ships a JSX-aware `highlights.scm` (JSX support is
-/// purely grammar-level for them), so `.tsx` needs its own query on top of
-/// `ts_base_highlights_query` to get tag names and prop names colored
+/// purely grammar-level for them), so JavaScript and `.tsx` need this query on
+/// top of their base one to get tag names and prop names colored
 /// instead of falling through to plain text.
-#[cfg(feature = "lang-typescript")]
+#[cfg(any(feature = "lang-javascript", feature = "lang-typescript"))]
 const JSX_HIGHLIGHTS_QUERY: &str = r#"
 (jsx_opening_element name: [(identifier) (member_expression)] @tag)
 (jsx_closing_element name: [(identifier) (member_expression)] @tag)
@@ -453,6 +537,76 @@ fn xml_config() -> &'static HighlightConfiguration {
             "",
         )
         .expect("tree-sitter-xml ships a valid highlights.scm");
+        config.configure(HIGHLIGHT_NAMES);
+        config
+    })
+}
+
+#[cfg(feature = "lang-html")]
+fn html_config() -> &'static HighlightConfiguration {
+    static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut config = HighlightConfiguration::new(
+            tree_sitter_html::LANGUAGE.into(),
+            "html",
+            tree_sitter_html::HIGHLIGHTS_QUERY,
+            // `<script>` and `<style>` contents — see `injection_config`.
+            tree_sitter_html::INJECTIONS_QUERY,
+            "",
+        )
+        .expect("tree-sitter-html ships a valid highlights.scm");
+        config.configure(HIGHLIGHT_NAMES);
+        config
+    })
+}
+
+/// The CSS grammar's own query, with colors for the selectors and property
+/// names it lumps together as `@property`, which are most of a stylesheet.
+/// The SCSS grammar extends the CSS one, so this fits it too.
+#[cfg(feature = "lang-css")]
+fn css_highlights_query() -> String {
+    tree_sitter_css::HIGHLIGHTS_QUERY
+        .replace("(class_name) @property", "(class_name) @type")
+        .replace("(id_name) @property", "(id_name) @type")
+        .replace("(property_name) @property", "(property_name) @attribute")
+        .replace("(feature_name) @property", "(feature_name) @attribute")
+}
+
+/// What SCSS adds to CSS. The query the grammar ships is neither complete
+/// without the CSS one nor meant for this crate's precedence.
+#[cfg(feature = "lang-css")]
+const SCSS_HIGHLIGHTS_QUERY: &str = r#"
+(js_comment) @comment
+(variable) @constant
+[
+  "@at-root" "@debug" "@error" "@extend" "@forward" "@mixin" "@use" "@warn"
+  "@function" "@return" "@include" "@while" "@each" "@for" "from" "through" "in"
+] @keyword
+(mixin_statement name: (identifier) @function)
+(function_statement name: (identifier) @function)
+(include_statement (identifier) @function)
+"#;
+
+#[cfg(feature = "lang-css")]
+fn css_config() -> &'static HighlightConfiguration {
+    static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut config =
+            HighlightConfiguration::new(tree_sitter_css::LANGUAGE.into(), "css", &css_highlights_query(), "", "")
+                .expect("tree-sitter-css ships a valid highlights.scm");
+        config.configure(HIGHLIGHT_NAMES);
+        config
+    })
+}
+
+#[cfg(feature = "lang-css")]
+fn scss_config() -> &'static HighlightConfiguration {
+    static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let query = format!("{}\n{SCSS_HIGHLIGHTS_QUERY}", css_highlights_query());
+        let mut config =
+            HighlightConfiguration::new(tree_sitter_scss::language(), "scss", &query, "", "")
+                .expect("the CSS and SCSS queries fit tree-sitter-scss");
         config.configure(HIGHLIGHT_NAMES);
         config
     })
@@ -679,6 +833,77 @@ fn shell_config() -> &'static HighlightConfiguration {
     })
 }
 
+/// The QML grammar extends TypeScript's, and its own query only has what QML
+/// adds to it.
+#[cfg(feature = "lang-qml")]
+fn qml_config() -> &'static HighlightConfiguration {
+    static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut config = HighlightConfiguration::new(
+            tree_sitter_qmljs::LANGUAGE.into(),
+            "qml",
+            &format!("{}\n{}\n{}", ts_base_highlights_query(), tree_sitter_qmljs::HIGHLIGHTS_QUERY, QML_EXTRA_HIGHLIGHTS_QUERY),
+            "",
+            "",
+        )
+        .expect("the QML highlight queries are valid for tree-sitter-qmljs's grammar");
+        config.configure(HIGHLIGHT_NAMES);
+        config
+    })
+}
+
+/// The names of objects, and of the properties set on them.
+#[cfg(feature = "lang-qml")]
+const QML_EXTRA_HIGHLIGHTS_QUERY: &str = r#"
+(ui_object_definition type_name: [(identifier) (nested_identifier)] @type)
+(ui_object_definition_binding type_name: [(identifier) (nested_identifier)] @type)
+(ui_inline_component name: (identifier) @type)
+(ui_binding name: [(identifier) (nested_identifier)] @attribute)
+(ui_property name: (identifier) @attribute)
+(ui_signal name: (identifier) @function)
+"#;
+
+#[cfg(feature = "lang-lua")]
+fn lua_config() -> &'static HighlightConfiguration {
+    static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        // Names from another editor's list, for what has one in ours.
+        let query = tree_sitter_lua::HIGHLIGHTS_QUERY
+            .replace("@keyword.function", "@keyword")
+            .replace("@keyword.operator", "@keyword")
+            .replace("@repeat", "@keyword")
+            .replace("@conditional", "@keyword")
+            .replace("@method", "@function")
+            .replace("@preproc", "@comment");
+        let mut config = HighlightConfiguration::new(tree_sitter_lua::LANGUAGE.into(), "lua", &query, "", "")
+            .expect("tree-sitter-lua ships a valid highlights.scm");
+        config.configure(HIGHLIGHT_NAMES);
+        config
+    })
+}
+
+/// The grammar's own query needs an editor that has Lua patterns.
+#[cfg(feature = "lang-cmake")]
+const CMAKE_HIGHLIGHTS_QUERY: &str = r#"
+[(bracket_comment) (line_comment)] @comment
+[(quoted_argument) (bracket_argument)] @string
+(variable) @constant
+(normal_command (identifier) @function)
+[(function) (endfunction) (macro) (endmacro) (if) (elseif) (else) (endif) (foreach) (endforeach) (while) (endwhile) (block) (endblock)] @keyword
+["(" ")"] @punctuation
+"#;
+
+#[cfg(feature = "lang-cmake")]
+fn cmake_config() -> &'static HighlightConfiguration {
+    static CONFIG: OnceLock<HighlightConfiguration> = OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let mut config = HighlightConfiguration::new(tree_sitter_cmake::LANGUAGE.into(), "cmake", CMAKE_HIGHLIGHTS_QUERY, "", "")
+            .expect("the CMake highlight query is valid for tree-sitter-cmake's grammar");
+        config.configure(HIGHLIGHT_NAMES);
+        config
+    })
+}
+
 /// `None` when `language`'s grammar was left out of this build (see the
 /// `lang-*` features in devscribe-core's Cargo.toml): the file then shows as
 /// plain text.
@@ -709,6 +934,12 @@ fn config_for(language: Language) -> Option<&'static HighlightConfiguration> {
         Language::Yaml => Some(yaml_config()),
         #[cfg(feature = "lang-xml")]
         Language::Xml => Some(xml_config()),
+        #[cfg(feature = "lang-html")]
+        Language::Html => Some(html_config()),
+        #[cfg(feature = "lang-css")]
+        Language::Css => Some(css_config()),
+        #[cfg(feature = "lang-css")]
+        Language::Scss => Some(scss_config()),
         #[cfg(feature = "lang-ini")]
         Language::Ini => Some(ini_config()),
         #[cfg(feature = "lang-markdown")]
@@ -719,16 +950,30 @@ fn config_for(language: Language) -> Option<&'static HighlightConfiguration> {
         Language::Swift => Some(swift_config()),
         #[cfg(feature = "lang-shell")]
         Language::Shell => Some(shell_config()),
+        #[cfg(feature = "lang-qml")]
+        Language::Qml => Some(qml_config()),
+        #[cfg(feature = "lang-lua")]
+        Language::Lua => Some(lua_config()),
+        #[cfg(feature = "lang-cmake")]
+        Language::CMake => Some(cmake_config()),
         _ => None,
     }
 }
 
-/// Resolves a language injection by name. Only Markdown uses one, to hand
-/// inline spans to its separate inline grammar.
+/// Resolves a language injection by name: Markdown hands inline spans to its
+/// separate inline grammar, and HTML its scripts and styles to theirs.
 fn injection_config(name: &str) -> Option<&'static HighlightConfiguration> {
     #[cfg(feature = "lang-markdown")]
     if name == "markdown_inline" {
         return Some(markdown_inline_config());
+    }
+    #[cfg(feature = "lang-javascript")]
+    if name == "javascript" {
+        return Some(javascript_config());
+    }
+    #[cfg(feature = "lang-css")]
+    if name == "css" {
+        return Some(css_config());
     }
     let _ = name;
     None
@@ -765,6 +1010,9 @@ impl Highlighter {
     /// document-ordered spans. Returns an empty vec if the source has a
     /// parse/query error tree-sitter can't recover from.
     pub fn highlight(&mut self, language: Language, source: &str) -> Vec<Span> {
+        if language == Language::Hyprlang {
+            return crate::hyprlang::highlight(source);
+        }
         let Some(config) = config_for(language) else {
             return Vec::new();
         };

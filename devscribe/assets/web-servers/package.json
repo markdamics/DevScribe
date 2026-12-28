@@ -1,0 +1,11 @@
+{
+  "name": "devscribe-web-servers",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The web language servers DevScribe installs. package-lock.json pins every package with its hash.",
+  "dependencies": {
+    "@olrtg/emmet-language-server": "2.8.1",
+    "@tailwindcss/language-server": "0.16.0",
+    "vscode-langservers-extracted": "4.10.0"
+  }
+}

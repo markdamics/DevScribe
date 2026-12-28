@@ -75,6 +75,11 @@ pub enum InstallMethod {
     /// `-g`) on these package tarballs. They must have no dependencies, as
     /// npm would fetch those unpinned.
     Npm { packages: &'static [Download] },
+    /// Servers with dependencies. `npm ci` installs exactly what the bundle's
+    /// `package-lock.json` lists and checks each package against its hash
+    /// there; `--ignore-scripts` keeps them from running anything. One
+    /// install has all of the bundle's servers.
+    NpmLock(&'static NpmBundle),
     /// Download a zip from a GitHub release and take the one binary out of
     /// it. Linux x86_64 only.
     GithubRelease {
@@ -95,6 +100,9 @@ pub enum InstallMethod {
     TarGzDirectory {
         download: Download,
         binary_relative: &'static str,
+        /// The executable is a program for Linux x86_64, to be run directly.
+        /// Otherwise `lsp.rs` gets the folder and starts what's in it.
+        native: bool,
     },
     /// Download a `.zip` and unpack the entire archive into a managed
     /// subdirectory — same shape as `TarGzDirectory` but for servers
@@ -117,17 +125,54 @@ pub enum InstallMethod {
 pub struct ServerSpec {
     /// Bare binary name used for PATH lookup (e.g. `"clangd"`).
     pub binary_name: &'static str,
+    /// What else it's called, or full paths where it can be, tried in order.
+    pub other_names: &'static [&'static str],
     pub method: InstallMethod,
+}
+
+impl ServerSpec {
+    fn find_name(&self, exists: impl Fn(&str) -> bool) -> Option<&'static str> {
+        std::iter::once(&self.binary_name).chain(self.other_names).copied().find(|name| exists(name))
+    }
+}
+
+/// npm packages installed together, from `assets/<name>-servers`.
+pub struct NpmBundle {
+    name: &'static str,
+    package: &'static str,
+    lock: &'static str,
+}
+
+static WEB_SERVERS: NpmBundle = NpmBundle {
+    name: "web",
+    package: include_str!("../assets/web-servers/package.json"),
+    lock: include_str!("../assets/web-servers/package-lock.json"),
+};
+static SHELL_SERVERS: NpmBundle = NpmBundle {
+    name: "shell",
+    package: include_str!("../assets/shell-servers/package.json"),
+    lock: include_str!("../assets/shell-servers/package-lock.json"),
+};
+
+impl NpmBundle {
+    /// Named after the lock file, so a DevScribe with newer servers installs
+    /// them instead of finding the old ones.
+    fn dir(&self) -> Option<PathBuf> {
+        let hash = format!("{:x}", Sha256::digest(self.lock));
+        Some(dirs::data_dir()?.join("devscribe").join("servers").join(format!("{}-{}", self.name, &hash[..12])))
+    }
 }
 
 pub fn spec_for(language: LspLanguage) -> ServerSpec {
     match language {
         LspLanguage::Rust => ServerSpec {
             binary_name: "rust-analyzer",
+            other_names: &[],
             method: InstallMethod::Rustup,
         },
         LspLanguage::Java => ServerSpec {
             binary_name: "jdtls",
+            other_names: &[],
             // A milestone: unlike the snapshots, these stay available. The
             // hash is also published next to the archive (`.sha256`).
             // The archive extracts flat (no top-level wrapper dir) so bin/jdtls
@@ -138,10 +183,12 @@ pub fn spec_for(language: LspLanguage) -> ServerSpec {
                     sha256: "3621cbc4649c676873676bfde8bcf07bf3ed08da19e04bd98ab8aff5debdf6fd",
                 },
                 binary_relative: "bin/jdtls",
+                native: false,
             },
         },
         LspLanguage::Python => ServerSpec {
             binary_name: "pyright-langserver",
+            other_names: &[],
             method: InstallMethod::Pip {
                 package: "pyright",
                 requirements: "\
@@ -153,6 +200,7 @@ typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539
         },
         LspLanguage::JavaScript | LspLanguage::TypeScript => ServerSpec {
             binary_name: "typescript-language-server",
+            other_names: &[],
             method: InstallMethod::Npm {
                 packages: &[
                     Download {
@@ -170,6 +218,7 @@ typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539
         },
         LspLanguage::Cpp => ServerSpec {
             binary_name: "clangd",
+            other_names: &[],
             method: InstallMethod::GithubRelease {
                 download: Download {
                     url: "https://github.com/clangd/clangd/releases/download/18.1.3/clangd-linux-18.1.3.zip",
@@ -180,6 +229,7 @@ typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539
         },
         LspLanguage::Kotlin => ServerSpec {
             binary_name: "kotlin-language-server",
+            other_names: &[],
             // Asset is always `server.zip` (no per-platform or per-version
             // name changes); unpacks to a top-level `server/` dir.
             method: InstallMethod::ZipDirectory {
@@ -192,6 +242,7 @@ typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539
         },
         LspLanguage::Swift => ServerSpec {
             binary_name: "sourcekit-lsp",
+            other_names: &[],
             // sourcekit-lsp ships inside the Swift toolchain (swift.org
             // install, swiftly, or Xcode on macOS) rather than as a
             // standalone release — nothing sensible for this app to
@@ -201,6 +252,36 @@ typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539
                     from https://swift.org/install (or Xcode on macOS) so it's on PATH",
             },
         },
+        LspLanguage::Html
+        | LspLanguage::Css
+        | LspLanguage::Json
+        | LspLanguage::Eslint
+        | LspLanguage::Tailwind
+        | LspLanguage::Emmet => ServerSpec { binary_name: language.command(), other_names: &[], method: InstallMethod::NpmLock(&WEB_SERVERS) },
+        LspLanguage::Shell => ServerSpec { binary_name: language.command(), other_names: &[], method: InstallMethod::NpmLock(&SHELL_SERVERS) },
+        LspLanguage::Qml => ServerSpec {
+            // Distributions with Qt 5 too add the 6, and some keep Qt's tools
+            // off PATH.
+            binary_name: "qmlls6",
+            other_names: &["qmlls", "/usr/lib64/qt6/bin/qmlls", "/usr/lib/qt6/bin/qmlls"],
+            // It has to be the version of the Qt that's installed.
+            method: InstallMethod::Manual {
+                instructions: "qmlls not found — install Qt's QML tools (qt6-declarative-tools on openSUSE, \
+                    qt6-declarative on Arch, qt6-qtdeclarative-devel on Fedora)",
+            },
+        },
+        LspLanguage::Lua => ServerSpec {
+            binary_name: "lua-language-server",
+            other_names: &[],
+            method: InstallMethod::TarGzDirectory {
+                download: Download {
+                    url: "https://github.com/LuaLS/lua-language-server/releases/download/3.19.4/lua-language-server-3.19.4-linux-x64.tar.gz",
+                    sha256: "a43117ea088ff99c5b312e57c2d491d5fe4d31c9014550778d95aee1e356a558",
+                },
+                binary_relative: "bin/lua-language-server",
+                native: true,
+            },
+        },
     }
 }
 
@@ -208,6 +289,7 @@ typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539
 /// without a data directory. Paths differ per install method:
 /// - Pip    → `~/.local/share/devscribe/venvs/<package>/bin/<binary>`
 /// - Npm    → `~/.local/share/devscribe/servers/npm/bin/<binary>`
+/// - NpmLock → `~/.local/share/devscribe/servers/<bundle>-<hash>/node_modules/.bin/<binary>`
 /// - Rustup → `~/.cargo/bin/<binary>` (rustup's own proxy location, not a
 ///   DevScribe-managed dir — there is nothing for us to manage, this is just
 ///   where to look for what rustup already installed)
@@ -230,7 +312,11 @@ pub fn managed_binary_path(spec: &ServerSpec) -> Option<PathBuf> {
                 .join("bin")
                 .join(spec.binary_name),
         ),
+        InstallMethod::NpmLock(bundle) => Some(bundle.dir()?.join("node_modules").join(".bin").join(spec.binary_name)),
         InstallMethod::Rustup => Some(dirs::home_dir()?.join(".cargo").join("bin").join(spec.binary_name)),
+        InstallMethod::TarGzDirectory { binary_relative, native: true, .. } => {
+            Some(dirs::data_dir()?.join("devscribe").join("servers").join(spec.binary_name).join(binary_relative))
+        }
         // The entire archive is extracted into this directory; lsp.rs receives
         // the directory path and builds the java -jar command from it.
         InstallMethod::TarGzDirectory { .. } => {
@@ -257,8 +343,8 @@ pub fn managed_binary_path(spec: &ServerSpec) -> Option<PathBuf> {
 /// Returns `None` when neither location has the binary.
 pub fn resolve_binary(spec: &ServerSpec) -> Option<PathBuf> {
     // 1. System PATH — user's own install always wins.
-    if which_binary(spec.binary_name) {
-        return Some(PathBuf::from(spec.binary_name));
+    if let Some(name) = spec.find_name(which_binary) {
+        return Some(PathBuf::from(name));
     }
     // 2. DevScribe-managed install location.
     let managed = managed_binary_path(spec)?;
@@ -281,11 +367,16 @@ pub fn which_binary(name: &str) -> bool {
 pub fn install(spec: &ServerSpec) -> Result<(), String> {
     match &spec.method {
         InstallMethod::Rustup => install_via_rustup(),
-        InstallMethod::TarGzDirectory { download, binary_relative } => {
+        InstallMethod::TarGzDirectory { native: true, .. } if !cfg!(all(target_os = "linux", target_arch = "x86_64")) => Err(format!(
+            "DevScribe can't install {0} on this system. Install it with your package manager so that it's on your PATH",
+            spec.binary_name
+        )),
+        InstallMethod::TarGzDirectory { download, binary_relative, .. } => {
             install_directory(spec, download, binary_relative, unpack_tar_gz)
         }
         InstallMethod::Pip { package, requirements } => install_via_pip(package, requirements),
         InstallMethod::Npm { packages } => install_via_npm(packages),
+        InstallMethod::NpmLock(bundle) => install_bundle(bundle),
         InstallMethod::GithubRelease { download, binary_in_archive } => {
             install_binary_release(spec, download, binary_in_archive)
         }
@@ -412,6 +503,44 @@ fn install_via_npm(packages: &[Download]) -> Result<(), String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).into_owned())
     }
+}
+
+fn install_bundle(bundle: &NpmBundle) -> Result<(), String> {
+    // Opening an HTML file asks for several of them at once.
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+
+    let dest = bundle.dir().ok_or_else(|| "no data directory available".to_string())?;
+    if dest.exists() {
+        return Ok(());
+    }
+    let npm = find_on_path(&["npm"]).ok_or_else(|| {
+        "npm not found — install Node.js first: https://nodejs.org".to_string()
+    })?;
+    let partial = partial_path(&dest);
+    let _ = std::fs::remove_dir_all(&partial);
+    std::fs::create_dir_all(&partial).map_err(|e| format!("cannot create install dir: {e}"))?;
+    let installed = std::fs::write(partial.join("package.json"), bundle.package)
+        .and_then(|()| std::fs::write(partial.join("package-lock.json"), bundle.lock))
+        .and_then(|()| {
+            Command::new(&npm).args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]).current_dir(&partial).output()
+        })
+        .map_err(|e| format!("failed to run npm: {e}"))
+        .and_then(|out| {
+            if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) }
+        })
+        .and_then(|()| std::fs::rename(&partial, &dest).map_err(|e| format!("cannot move into place: {e}")));
+    if installed.is_err() {
+        let _ = std::fs::remove_dir_all(&partial);
+        return installed;
+    }
+    // What an older DevScribe installed.
+    let others = dest.parent().and_then(|servers| std::fs::read_dir(servers).ok()).into_iter().flatten().flatten();
+    let prefix = format!("{}-", bundle.name);
+    for other in others.filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix) && entry.path() != dest) {
+        let _ = std::fs::remove_dir_all(other.path());
+    }
+    Ok(())
 }
 
 fn install_binary_release(

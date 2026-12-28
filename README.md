@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.10.5-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.11.2-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -44,7 +44,7 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - Custom canvas-drawn text surface
 - Multiple tabs and split panes
 - Find & replace, go to line
-- Block indent, comment toggling
+- Block indent, comment toggling, paired HTML/JSX tags
 - Word wrap, density and text scaling
 - Breadcrumbs and a code outline
 
@@ -56,6 +56,8 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - Hover, dot-completion, inline type hints
 - Go to definition, find references
 - Rename symbol, project symbol search
+- ESLint, Tailwind CSS, Emmet, Prettier and Biome
+- Quickshell, DMS and Hyprland projects
 - Language servers installed automatically
 
 </td>
@@ -81,7 +83,7 @@ DevScribe is a native desktop editor built on [iced](https://github.com/iced-rs/
 - Diff view: unified or side-by-side, word-level
 - Commit, file history and merge-conflict buttons
 - Project-wide search and replace, with regex
-- Run tasks and tests, with clickable errors
+- Run tasks and tests, with clickable errors and dev server links
 - Fuzzy file and command matching
 
 </td>
@@ -217,9 +219,21 @@ All of these have syntax highlighting.
 | Java | jdtls |
 | Kotlin | kotlin-language-server |
 | Swift | sourcekit-lsp |
-| JavaScript · TypeScript · TSX | typescript-language-server |
+| JavaScript · TypeScript · JSX · TSX | typescript-language-server, ESLint |
+| HTML | vscode-html-language-server |
+| CSS · SCSS · Less | vscode-css-language-server |
+| JSON | vscode-json-language-server (web projects) |
 | C++ | clangd |
-| JSON · TOML · YAML · XML · INI · Markdown · Shell | — |
+| QML | qmlls (part of Qt) |
+| Lua | lua-language-server |
+| Shell | bash-language-server (sh and bash) |
+| TOML · YAML · XML · INI · Markdown · CMake · Hyprlang | — |
+
+HTML, CSS, JSX and TSX files also get Emmet, and Tailwind CSS in projects that use it.
+
+systemd units, `.desktop` files and other `.conf` files are read as INI.
+
+**Linux desktop projects.** DevScribe recognises Quickshell configs, DMS plugins and Hyprland configs. It tells the language servers where Quickshell's and DMS's QML modules and Hyprland's Lua API are, and the task panel offers the commands to run, check and reload them. "New Quickshell Config" and "New DMS Plugin" in the command palette create a starter project.
 
 > The complete list of features is in [docs/features.md](docs/features.md).
 > How the code is put together is in [docs/architecture.md](docs/architecture.md).

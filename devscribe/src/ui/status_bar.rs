@@ -465,7 +465,7 @@ fn task_row_with_action(
 /// log). Always offers Restart — useful for a wedged server, not only a
 /// crashed one.
 fn lsp_server_row(summary: &state::LspServerSummary, p: Palette) -> Element<'static, Message> {
-    let (dot, mut label) = summary.status.describe(summary.key.1.command(), p);
+    let (dot, mut label) = summary.status.describe(summary.key.1.server_name(), p);
     if summary.other_project {
         let project = summary.key.0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         label = format!("{label} \u{00b7} {project}");

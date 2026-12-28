@@ -395,6 +395,7 @@ pub fn code_fence_language(info: &str) -> Option<syntax::Language> {
         "kotlin" => Some(L::Kotlin),
         "shell" => Some(L::Shell),
         "markdown" => Some(L::Markdown),
+        "hyprlang" => Some(L::Hyprlang),
         "jsonc" | "json5" => Some(L::Json),
         "html" | "svg" => Some(L::Xml),
         other => L::from_extension(other),

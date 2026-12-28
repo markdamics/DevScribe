@@ -4,12 +4,13 @@
 - Canvas-based text editor (custom-drawn, not a native textarea)
 - Multi-tab editing
 - Large files stay responsive while typing: syntax highlighting runs in the background and the syntax tree is re-parsed incrementally
-- Multi-language syntax highlighting (Rust, JSON, TOML, Java, Python, JavaScript, TypeScript, C++, shell scripts and more)
+- Multi-language syntax highlighting (Rust, JSON, TOML, Java, Python, JavaScript, TypeScript, C++, HTML, CSS, SCSS, shell scripts and more)
 - Line numbers
 - Code folding: gutter chevrons, `Ctrl+Shift+[` / `Ctrl+Shift+]`, Fold All / Unfold All in the command palette; jumping into a fold opens it
 - Smooth mouse-wheel scrolling and a gliding caret (both switchable in Settings)
 - Block indent / dedent
-- Toggle line comment
+- Toggle comment, with the kind the place needs: `<!-- -->` in HTML, `/* */` in CSS, `{/* */}` between JSX tags
+- HTML, XML and JSX tags: typing `>` adds the closing tag, and renaming a tag renames its other half
 - `.editorconfig`: indentation, line endings, encoding, trailing spaces and final newline are followed per file
 - Opens and saves files that aren't UTF-8 (UTF-16, Windows and other older encodings); click the encoding in the status bar to reopen or save with another one
 - Find in file
@@ -44,6 +45,13 @@
 
 ## Language Intelligence (LSP)
 - rust-analyzer, jdtls, pyright, typescript-language-server, clangd support
+- HTML, CSS, SCSS, Less and JSON support (in web projects), with suggestions while you type
+- ESLint problems and fixes, Tailwind CSS classes and Emmet abbreviations, next to the file's own language server; ESLint and Tailwind start by themselves in projects that use them
+- QML support through Qt's own qmlls, which has to be installed; it finds Quickshell's modules, and those of the running DMS shell for its plugins
+- Lua support, with Hyprland's `hl` API in projects that have a `hyprland.lua`
+- Shell script support for sh and bash, with ShellCheck's problems and shfmt's formatting when those are installed
+- Offers to create the `.qmlls.ini` a Quickshell config needs before its own `qs.*` modules can be found (once per config, and in the command palette)
+- Problems in systemd units and `.desktop` files from `systemd-analyze` and `desktop-file-validate`, when you open or save one
 - Inline diagnostics (errors/warnings)
 - Problem lens (inline diagnostic messages)
 - Hover popups
@@ -57,7 +65,7 @@
 - Language servers stay running per project and language while you switch tabs; one unused for 10 minutes is stopped
 - Rename Symbol (editor right-click menu)
 - Search Symbol in Project (editor right-click menu, or `#query` in the command palette)
-- Format Document (`Shift+Alt+F`, right-click menu, command palette) and optional format on save
+- Format Document (`Shift+Alt+F`, right-click menu, command palette) and optional format on save; uses the project's own Prettier or Biome when it has one
 - Quick fixes and refactors (`Ctrl+.`, the gutter lightbulb on a line with a problem, or right-click → Quick Fix)
 - Semantic highlighting from the language server (macros, traits, constants; mutable variables underlined), switchable in Settings
 
@@ -80,6 +88,7 @@
 ## Project & File Management
 - Sidebar file tree
 - Open folder / New project / Close project
+- "New Quickshell Config" and "New DMS Plugin" in the command palette write a starter project into a folder you pick, never over existing files
 - Open file… (single file via native dialog, without replacing current project)
 - Recent projects
 - New file / New folder
@@ -107,6 +116,10 @@
 
 ## Tasks & Tests
 - Task panel (`Ctrl+J`): runs the project's usual commands (Cargo, npm scripts, Make, CMake, Gradle and more) or any you type
+- Quickshell configs (run, log, lint), DMS plugins (reload, enable, status, lint) and Hyprland configs (verify, reload, errors), for the tools that are installed
+- DMS can reload a plugin whenever you save one of its files (off by default, in Settings); a plugin that isn't loaded is left alone
+- Finds the commands of every app and package in a monorepo and runs each in its own folder
+- `Open in browser` for a dev server's local address, which is also clickable in the output
 - Errors in the output are clickable and open the file at that line
 - Run button in the gutter next to each test; `Ctrl+Shift+B` runs the last task again
 

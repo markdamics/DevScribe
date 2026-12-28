@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use async_lsp::lsp_types::{
-    ClientCapabilities, CompletionClientCapabilities, CompletionParams, CompletionResponse,
+    ClientCapabilities, CompletionClientCapabilities, CompletionItemCapability, ConfigurationParams,
+    DidChangeConfigurationParams, DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult, RegistrationParams, CompletionParams, CompletionResponse,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DocumentFormattingParams, FormattingOptions, ApplyWorkspaceEditParams, ApplyWorkspaceEditResponse,
     CodeActionCapabilityResolveSupport, CodeActionClientCapabilities, CodeActionContext,
@@ -39,13 +40,15 @@ use futures::channel::mpsc;
 use futures::{FutureExt, SinkExt, StreamExt};
 
 pub use async_lsp::lsp_types::{
-    CodeAction, CodeActionKind, CodeActionOrCommand, CompletionItem, CompletionItemKind, Diagnostic, DiagnosticSeverity, Documentation,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CompletionItem, CompletionItemKind, CompletionTextEdit, Diagnostic, DiagnosticSeverity, Documentation,
     InsertTextFormat, Location, MarkupContent, ParameterInformation, ParameterLabel, Position,
     Range, SignatureInformation, SymbolKind, TextEdit, Url,
 };
 
-/// A language DevScribe knows how to talk to a language server for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A language DevScribe knows how to talk to a language server for. The last
+/// three aren't languages of their own: their servers work on files that also
+/// have another server (`is_companion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LspLanguage {
     Rust,
     Java,
@@ -55,13 +58,22 @@ pub enum LspLanguage {
     Cpp,
     Kotlin,
     Swift,
+    Html,
+    /// CSS, SCSS and Less.
+    Css,
+    Json,
+    Qml,
+    Lua,
+    /// sh and bash, but not zsh, which its server can't read.
+    Shell,
+    Eslint,
+    Tailwind,
+    Emmet,
 }
 
 impl LspLanguage {
-    /// Every language this crate talks to a server for — for the settings
-    /// panel's per-language inline-type-hints toggles (roadmap item 13).
-    /// Mirrors `syntax::Language::ALL`.
-    pub const ALL: [LspLanguage; 8] = [
+    /// Every language this crate talks to a server for.
+    pub const ALL: [LspLanguage; 17] = [
         LspLanguage::Rust,
         LspLanguage::Java,
         LspLanguage::Python,
@@ -70,6 +82,15 @@ impl LspLanguage {
         LspLanguage::Cpp,
         LspLanguage::Kotlin,
         LspLanguage::Swift,
+        LspLanguage::Html,
+        LspLanguage::Css,
+        LspLanguage::Json,
+        LspLanguage::Qml,
+        LspLanguage::Lua,
+        LspLanguage::Shell,
+        LspLanguage::Eslint,
+        LspLanguage::Tailwind,
+        LspLanguage::Emmet,
     ];
 
     /// Display name for the settings panel's per-language toggles.
@@ -83,6 +104,15 @@ impl LspLanguage {
             Self::Cpp => "C/C++",
             Self::Kotlin => "Kotlin",
             Self::Swift => "Swift",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Json => "JSON",
+            Self::Qml => "QML",
+            Self::Lua => "Lua",
+            Self::Shell => "Shell",
+            Self::Eslint => "ESLint",
+            Self::Tailwind => "Tailwind CSS",
+            Self::Emmet => "Emmet",
         }
     }
 
@@ -91,13 +121,71 @@ impl LspLanguage {
             "rs" => Some(Self::Rust),
             "java" => Some(Self::Java),
             "py" | "pyi" => Some(Self::Python),
-            "js" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "js" | "mjs" | "cjs" | "jsx" => Some(Self::JavaScript),
             "ts" | "mts" | "cts" | "tsx" => Some(Self::TypeScript),
             "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" | "hxx" => Some(Self::Cpp),
             "kt" | "kts" => Some(Self::Kotlin),
             "swift" => Some(Self::Swift),
+            "html" | "htm" => Some(Self::Html),
+            "css" | "scss" | "less" => Some(Self::Css),
+            "json" | "jsonc" => Some(Self::Json),
+            "qml" => Some(Self::Qml),
+            "lua" => Some(Self::Lua),
+            "sh" | "bash" => Some(Self::Shell),
             _ => None,
         }
+    }
+
+    /// `from_extension`, and bash's own config files.
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        match path.file_name()?.to_str()? {
+            ".bashrc" | ".bash_profile" | ".bash_aliases" | ".bash_logout" | ".profile" => Some(Self::Shell),
+            _ => Self::from_extension(path.extension()?.to_str()?),
+        }
+    }
+
+    /// The language whose server handles this one. JavaScript shares
+    /// TypeScript's, so a mixed project runs one server that sees every
+    /// open file.
+    pub fn server(self) -> Self {
+        match self {
+            Self::JavaScript => Self::TypeScript,
+            other => other,
+        }
+    }
+
+    /// Whether this server only adds to what a file's own server does.
+    pub fn is_companion(self) -> bool {
+        matches!(self, Self::Eslint | Self::Tailwind | Self::Emmet)
+    }
+
+    /// Whether this is one of the web servers, which complete while typing
+    /// words rather than only after a `.`, and are asked again at every
+    /// letter.
+    pub fn is_web(self) -> bool {
+        matches!(self, Self::Html | Self::Css | Self::Json) || self.is_companion()
+    }
+
+    /// Whether the server is asked for completions while typing a word, not
+    /// only after a `.`. Their answers are narrowed down here.
+    pub fn completes_words(self) -> bool {
+        self.is_web() || matches!(self, Self::Qml | Self::Lua | Self::Shell)
+    }
+
+    /// Whether the server asks for its settings (`server_settings`).
+    fn reads_settings(self) -> bool {
+        self.is_web() || matches!(self, Self::Lua | Self::Shell)
+    }
+
+    /// What to call the server where there's little room. The web servers'
+    /// own names are long and say no more than this.
+    pub fn server_name(self) -> &'static str {
+        if self.is_web() { self.label() } else { self.command() }
+    }
+
+    /// Whether the server can have types to show inline.
+    pub fn has_type_hints(self) -> bool {
+        !self.is_web() && !matches!(self, Self::Qml | Self::Lua | Self::Shell)
     }
 
     pub fn command(self) -> &'static str {
@@ -109,6 +197,15 @@ impl LspLanguage {
             Self::Cpp => "clangd",
             Self::Kotlin => "kotlin-language-server",
             Self::Swift => "sourcekit-lsp",
+            Self::Html => "vscode-html-language-server",
+            Self::Css => "vscode-css-language-server",
+            Self::Json => "vscode-json-language-server",
+            Self::Qml => "qmlls",
+            Self::Lua => "lua-language-server",
+            Self::Shell => "bash-language-server",
+            Self::Eslint => "vscode-eslint-language-server",
+            Self::Tailwind => "tailwindcss-language-server",
+            Self::Emmet => "emmet-language-server",
         }
     }
 
@@ -118,6 +215,8 @@ impl LspLanguage {
         match self {
             Self::Python => &["--stdio"],
             Self::JavaScript | Self::TypeScript => &["--stdio"],
+            _ if self.is_web() => &["--stdio"],
+            Self::Shell => &["start"],
             _ => &[],
         }
     }
@@ -132,8 +231,40 @@ impl LspLanguage {
             Self::Cpp => "cpp",
             Self::Kotlin => "kotlin",
             Self::Swift => "swift",
+            Self::Html => "html",
+            Self::Css => "css",
+            Self::Json => "json",
+            Self::Qml => "qml",
+            Self::Lua => "lua",
+            Self::Shell => "shellscript",
+            Self::Eslint => "eslint",
+            Self::Tailwind => "tailwindcss",
+            Self::Emmet => "emmet",
         }
     }
+}
+
+/// The LSP `languageId` for the document `uri` on `server`'s connection. It
+/// can differ from the server's own language: typescript-language-server also
+/// serves JavaScript, and only parses JSX in a `.tsx` file when told it's
+/// `typescriptreact`.
+fn document_language_id(uri: &Url, server: LspLanguage) -> &'static str {
+    let ext = uri.path().rsplit_once('.').map_or(String::new(), |(_, ext)| ext.to_ascii_lowercase());
+    match ext.as_str() {
+        "tsx" => "typescriptreact",
+        "jsx" => "javascriptreact",
+        "scss" => "scss",
+        "less" => "less",
+        "json" if allows_json_comments(uri) => "jsonc",
+        "jsonc" => "jsonc",
+        ext => LspLanguage::from_extension(ext).unwrap_or(server).language_id(),
+    }
+}
+
+/// Config files that are read with comments and trailing commas allowed.
+fn allows_json_comments(uri: &Url) -> bool {
+    let name = uri.path().rsplit('/').next().unwrap_or_default();
+    name.starts_with("tsconfig") || name.starts_with("jsconfig") || name == ".eslintrc.json" || uri.path().contains("/.vscode/")
 }
 
 /// A command the app sends into a running worker (see `run`).
@@ -142,7 +273,14 @@ pub enum LspCommand {
     DidOpen { uri: Url, text: String },
     DidChange { uri: Url, text: String },
     DidClose { uri: Url },
-    Completion { uri: Url, line: u32, character: u32 },
+    /// `line_prefix` is the line up to the caret. Web servers answer with
+    /// everything they know, thousands of entries for CSS and Tailwind, so
+    /// the reply is narrowed down to what fits it.
+    Completion { uri: Url, line: u32, character: u32, line_prefix: String },
+    /// `textDocument/diagnostic`, for a server that reports problems when
+    /// asked instead of by itself (ESLint). Answered with
+    /// `LspEvent::Diagnostics`.
+    PullDiagnostics { uri: Url },
     Hover { uri: Url, line: u32, character: u32 },
     /// `textDocument/signatureHelp` — requested on `(`/`,` while typing a
     /// call, mirroring `Completion`'s "one request per trigger keystroke"
@@ -424,6 +562,9 @@ struct ClientState {
     diagnostics_tx: mpsc::UnboundedSender<PublishDiagnosticsParams>,
     progress_tx: mpsc::UnboundedSender<ProgressParams>,
     apply_edit_tx: mpsc::UnboundedSender<ApplyWorkspaceEditParams>,
+    refresh_tx: mpsc::UnboundedSender<()>,
+    /// What `workspace/configuration` is answered from.
+    settings: serde_json::Value,
 }
 
 impl LanguageClient for ClientState {
@@ -454,12 +595,138 @@ impl LanguageClient for ClientState {
         })
     }
 
+    fn configuration(
+        &mut self,
+        params: ConfigurationParams,
+    ) -> futures::future::BoxFuture<'static, Result<Vec<serde_json::Value>, Self::Error>> {
+        let values = params.items.iter().map(|item| settings_section(&self.settings, item.section.as_deref().unwrap_or(""))).collect();
+        Box::pin(async move { Ok(values) })
+    }
+
+    /// Accepted without doing anything, as Tailwind's server gives up when
+    /// it's refused.
+    fn register_capability(&mut self, _params: RegistrationParams) -> futures::future::BoxFuture<'static, Result<(), Self::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Asks for the problems of every open file again.
+    fn workspace_diagnostic_refresh(&mut self, _params: ()) -> futures::future::BoxFuture<'static, Result<(), Self::Error>> {
+        let _ = self.refresh_tx.unbounded_send(());
+        Box::pin(async { Ok(()) })
+    }
+
     fn show_message(&mut self, _params: ShowMessageParams) -> Self::NotifyResult {
         ControlFlow::Continue(())
     }
 
     fn log_message(&mut self, _params: LogMessageParams) -> Self::NotifyResult {
         ControlFlow::Continue(())
+    }
+}
+
+/// The part of `settings` a server asks for by its dotted name. An empty name
+/// is all of it.
+fn settings_section(settings: &serde_json::Value, name: &str) -> serde_json::Value {
+    name.split('.').filter(|part| !part.is_empty()).try_fold(settings, |value, part| value.get(part)).cloned().unwrap_or_default()
+}
+
+/// The settings of a server that expects an editor to have some.
+fn server_settings(language: LspLanguage, root: &Url, folders: &[PathBuf]) -> serde_json::Value {
+    use serde_json::json;
+    match language {
+        LspLanguage::Css => {
+            // `@tailwind`, `@apply` and the like aren't mistakes.
+            let lint = json!({ "validate": true, "lint": { "unknownAtRules": "ignore" } });
+            json!({ "css": lint, "scss": lint, "less": lint })
+        }
+        LspLanguage::Json => {
+            let schema = |files: &[&str], name: &str| json!({ "fileMatch": files, "url": format!("https://www.schemastore.org/{name}.json") });
+            json!({ "json": {
+                "validate": { "enable": true },
+                "format": { "enable": true },
+                "schemas": [
+                    schema(&["package.json"], "package"),
+                    schema(&["tsconfig.json", "tsconfig.*.json"], "tsconfig"),
+                    schema(&["jsconfig.json", "jsconfig.*.json"], "jsconfig"),
+                    schema(&[".eslintrc.json"], "eslintrc"),
+                    schema(&[".prettierrc.json"], "prettierrc"),
+                ],
+            }})
+        }
+        LspLanguage::Eslint => json!({
+            "validate": "on",
+            "run": "onType",
+            "quiet": false,
+            "format": false,
+            "onIgnoredFiles": "off",
+            "options": {},
+            "rulesCustomizations": [],
+            "problems": { "shortenToSingleLine": false },
+            "experimental": { "useFlatConfig": false },
+            "nodePath": null,
+            "useESLintClass": false,
+            "codeActionOnSave": { "enable": false, "mode": "all" },
+            "codeAction": {
+                "disableRuleComment": { "enable": true, "location": "separateLine" },
+                "showDocumentation": { "enable": false },
+            },
+            "workingDirectory": { "mode": "auto" },
+            "workspaceFolder": { "uri": root, "name": "root" },
+        }),
+        LspLanguage::Lua => json!({ "Lua": {
+            // It would ask whether to set itself up for libraries it knows.
+            "workspace": { "library": folders, "checkThirdParty": false },
+            "telemetry": { "enable": false },
+        }}),
+        LspLanguage::Shell => json!({ "bashIde": {} }),
+        LspLanguage::Tailwind => json!({ "tailwindCSS": {}, "editor": {} }),
+        _ => json!({}),
+    }
+}
+
+/// How well `candidate` fits what's typed, lower being better: starting with
+/// it, containing it, or having its letters in order.
+fn completion_rank(typed: &str, candidate: &str) -> Option<u8> {
+    let candidate = candidate.to_lowercase();
+    if candidate.starts_with(typed) {
+        return Some(0);
+    }
+    if candidate.contains(typed) {
+        return Some(1);
+    }
+    let mut rest = candidate.chars();
+    typed.chars().all(|c| rest.any(|other| other == c)).then_some(2)
+}
+
+/// The entries that fit the text before the caret, best first.
+fn fitting_completions(items: Vec<CompletionItem>, line_prefix: &str) -> Vec<CompletionItem> {
+    let units: Vec<u16> = line_prefix.encode_utf16().collect();
+    let word = line_prefix.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).count();
+    let word: String = line_prefix.chars().skip(line_prefix.chars().count() - word).collect();
+    let mut ranked: Vec<(u8, CompletionItem)> = items
+        .into_iter()
+        .filter_map(|item| {
+            // An entry says itself which text it replaces.
+            let typed = match completion_edit(&item) {
+                Some((range, _)) => String::from_utf16_lossy(units.get(range.start.character as usize..)?),
+                None => word.clone(),
+            };
+            let rank = completion_rank(&typed.to_lowercase(), item.filter_text.as_deref().unwrap_or(&item.label))?;
+            Some((rank, item))
+        })
+        .collect();
+    ranked.sort_by(|(a_rank, a), (b_rank, b)| {
+        let key = |item: &CompletionItem| item.sort_text.clone().unwrap_or_else(|| item.label.clone());
+        a_rank.cmp(b_rank).then_with(|| key(a).cmp(&key(b)))
+    });
+    ranked.into_iter().take(50).map(|(_, item)| item).collect()
+}
+
+/// The text a completion replaces and what it puts there, if it says so.
+pub fn completion_edit(item: &CompletionItem) -> Option<(Range, &str)> {
+    match item.text_edit.as_ref()? {
+        CompletionTextEdit::Edit(edit) => Some((edit.range, &edit.new_text)),
+        CompletionTextEdit::InsertAndReplace(edit) => Some((edit.insert, &edit.new_text)),
     }
 }
 
@@ -500,6 +767,11 @@ pub fn initialization_options(language: LspLanguage, low_memory: bool) -> Option
             let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
             Some(rust_analyzer_options(low_memory, cpus))
         }
+        LspLanguage::Html => Some(serde_json::json!({
+            "provideFormatter": true,
+            "embeddedLanguages": { "css": true, "javascript": true },
+        })),
+        LspLanguage::Css | LspLanguage::Json => Some(serde_json::json!({ "provideFormatter": true })),
         _ => None,
     }
 }
@@ -560,12 +832,14 @@ impl Drop for ExitNotice {
 /// name) of the server executable — callers (see `devscribe`'s `lsp_worker`)
 /// are responsible for locating it first and emitting `NeedsInstall` if it
 /// isn't found. `init_options` is passed through verbatim as
-/// `initializationOptions` — see `initialization_options`.
+/// `initializationOptions` — see `initialization_options`. `folders` is where
+/// QML modules or Lua definitions are (`DesktopProject`).
 pub async fn run(
     root: PathBuf,
     language: LspLanguage,
     binary: PathBuf,
     init_options: Option<serde_json::Value>,
+    folders: Vec<PathBuf>,
     mut output: mpsc::Sender<LspEvent>,
 ) {
     // Redirect stderr to a per-language log file so startup errors are
@@ -601,6 +875,11 @@ pub async fn run(
         let mut cmd = async_process::Command::new(&binary);
         for arg in language.args() {
             cmd.arg(arg);
+        }
+        if language == LspLanguage::Qml {
+            for folder in &folders {
+                cmd.arg("-I").arg(folder);
+            }
         }
         // For managed JS/TS installs, set NODE_PATH so Node can find the
         // typescript peer package. npm -g --prefix puts modules in either
@@ -645,8 +924,23 @@ pub async fn run(
     let (diagnostics_tx, mut diagnostics_rx) = mpsc::unbounded();
     let (progress_tx, mut progress_rx) = mpsc::unbounded();
     let (apply_edit_tx, mut apply_edit_rx) = mpsc::unbounded();
+    let (refresh_tx, mut refresh_rx) = mpsc::unbounded();
+    let Some(root_uri) = Url::from_file_path(&root).ok() else {
+        let _ = output
+            .send(LspEvent::Unavailable("project root has no file:// URI".into()))
+            .await;
+        return;
+    };
+    let settings = server_settings(language, &root_uri, &folders);
+    let client_settings = settings.clone();
     let (mainloop, mut server) = MainLoop::new_client(|_server| {
-        let mut router = Router::from_language_client(ClientState { diagnostics_tx, progress_tx, apply_edit_tx });
+        let mut router = Router::from_language_client(ClientState {
+            diagnostics_tx,
+            progress_tx,
+            apply_edit_tx,
+            refresh_tx,
+            settings: client_settings,
+        });
         // Ignore any server notifications we don't explicitly handle (e.g.
         // jdtls sends language/status, language/actionableNotification, etc.).
         router.unhandled_notification(|_, _| ControlFlow::Continue(()));
@@ -659,13 +953,6 @@ pub async fn run(
     // futures::select! to drive the mainloop concurrently with server calls.
     let mainloop_fut = mainloop.run_buffered(child_stdout, child_stdin).fuse();
     futures::pin_mut!(mainloop_fut);
-
-    let Some(root_uri) = Url::from_file_path(&root).ok() else {
-        let _ = output
-            .send(LspEvent::Unavailable("project root has no file:// URI".into()))
-            .await;
-        return;
-    };
 
     // Poll mainloop alongside initialize so it can process server messages
     // during the handshake. root_uri is deprecated in favour of
@@ -682,6 +969,10 @@ pub async fn run(
                 capabilities: ClientCapabilities {
                     text_document: Some(TextDocumentClientCapabilities {
                         completion: Some(CompletionClientCapabilities {
+                            completion_item: language.is_web().then(|| CompletionItemCapability {
+                                snippet_support: Some(true),
+                                ..Default::default()
+                            }),
                             ..Default::default()
                         }),
                         hover: Some(HoverClientCapabilities {
@@ -788,6 +1079,7 @@ pub async fn run(
                     }),
                     workspace: Some(WorkspaceClientCapabilities {
                         apply_edit: Some(true),
+                        configuration: language.reads_settings().then_some(true),
                         workspace_edit: Some(WorkspaceEditClientCapabilities {
                             document_changes: Some(true),
                             ..Default::default()
@@ -861,6 +1153,10 @@ pub async fn run(
         return;
     }
 
+    if language.reads_settings() {
+        let _ = server.did_change_configuration(DidChangeConfigurationParams { settings });
+    }
+
     let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
     if output.send(LspEvent::Ready(cmd_tx)).await.is_err() {
         return;
@@ -932,6 +1228,17 @@ pub async fn run(
                     break;
                 }
             }
+            refresh = refresh_rx.next() => {
+                if refresh.is_none() {
+                    break;
+                }
+                for uri in doc_versions.keys().cloned().collect::<Vec<_>>() {
+                    let result = request!(server.document_diagnostic(document_diagnostic_params(uri.clone())));
+                    if let Some(diagnostics) = result.ok().and_then(reported_diagnostics) {
+                        let _ = output.send(LspEvent::Diagnostics { uri, diagnostics }).await;
+                    }
+                }
+            }
             progress = progress_rx.next() => {
                 let Some(params) = progress else { break };
                 if output.send(progress_params_to_event(params)).await.is_err() {
@@ -948,10 +1255,11 @@ pub async fn run(
                 match cmd {
                     LspCommand::DidOpen { uri, text } => {
                         doc_versions.insert(uri.clone(), 0);
+                        let language_id = document_language_id(&uri, language).into();
                         let _ = server.did_open(DidOpenTextDocumentParams {
                             text_document: TextDocumentItem {
                                 uri,
-                                language_id: language.language_id().into(),
+                                language_id,
                                 version: 0,
                                 text,
                             },
@@ -975,7 +1283,13 @@ pub async fn run(
                             text_document: TextDocumentIdentifier { uri },
                         });
                     }
-                    LspCommand::Completion { uri, line, character } => {
+                    LspCommand::PullDiagnostics { uri } => {
+                        let result = request!(server.document_diagnostic(document_diagnostic_params(uri.clone())));
+                        if let Some(diagnostics) = result.ok().and_then(reported_diagnostics) {
+                            let _ = output.send(LspEvent::Diagnostics { uri, diagnostics }).await;
+                        }
+                    }
+                    LspCommand::Completion { uri, line, character, line_prefix } => {
                         // Drive mainloop alongside the completion request so
                         // the server can process our request and send a reply.
                         let comp_fut = server
@@ -1004,12 +1318,17 @@ pub async fn run(
                             }
                         };
                         let Some(result) = result else { return; };
-                        if let Ok(Some(response)) = result {
+                        if let Ok(response) = result {
                             let items = match response {
-                                CompletionResponse::Array(v) => v,
-                                CompletionResponse::List(l) => l.items,
+                                Some(CompletionResponse::Array(v)) => v,
+                                Some(CompletionResponse::List(l)) => l.items,
+                                None => Vec::new(),
                             };
-                            let capped: Vec<_> = items.into_iter().take(50).collect();
+                            let capped: Vec<_> = if language.completes_words() {
+                                fitting_completions(items, &line_prefix)
+                            } else {
+                                items.into_iter().take(50).collect()
+                            };
                             let _ = output
                                 .send(LspEvent::Completions {
                                     uri,
@@ -1339,6 +1658,26 @@ pub async fn run(
                 }
             }
         }
+    }
+}
+
+fn document_diagnostic_params(uri: Url) -> DocumentDiagnosticParams {
+    DocumentDiagnosticParams {
+        text_document: TextDocumentIdentifier { uri },
+        identifier: None,
+        previous_result_id: None,
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    }
+}
+
+/// `None` if nothing changed since the last report.
+fn reported_diagnostics(result: DocumentDiagnosticReportResult) -> Option<Vec<Diagnostic>> {
+    match result {
+        DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(report)) => {
+            Some(report.full_document_diagnostic_report.items)
+        }
+        _ => None,
     }
 }
 

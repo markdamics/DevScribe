@@ -20,7 +20,7 @@ flowchart TB
     subgraph OS["Operating system / external tools"]
         direction LR
         FS[(Files on disk)]
-        LSPBIN["Language servers<br/>rust-analyzer · pyright · jdtls<br/>tsserver · clangd"]
+        LSPBIN["Language servers<br/>rust-analyzer · pyright · jdtls<br/>tsserver · clangd · qmlls · lua · bash<br/>web servers"]
         CLAUDE["claude CLI<br/>(Claude Code)"]
         COPILOT["copilot-language-server"]
         GIT["git CLI / repo"]
@@ -44,12 +44,12 @@ flowchart TB
     subgraph CORE["devscribe-core (library crate)"]
         direction LR
         DOC["document · encoding<br/>atomic_write · editorconfig"]
-        SYN["syntax (tree-sitter)<br/>outline · bracket"]
+        SYN["syntax (tree-sitter) · hyprlang<br/>outline · bracket"]
         LSP["lsp (async-lsp)"]
         VCS["git (gix) · git_cli<br/>diff (similar) · conflict"]
         SRCH["search · project_walk<br/>(ignore / regex / globset)"]
         AI["claude_agent<br/>copilot_agent · copilot_completion"]
-        RUN["tasks · task_runner<br/>test_targets"]
+        RUN["tasks · task_runner<br/>web_project · desktop_project<br/>templates · test_targets"]
         LOOK["theme · wallpaper · watcher (notify)"]
     end
 
@@ -144,7 +144,7 @@ flowchart TB
             MD["markdown · md_live · md_format"]
         end
         PROJ["tree · sidebar · project_search<br/>git_panel · file_history · diagnostics"]
-        LSPP["lsp_pool<br/>servers per (root, language), 10 min idle"]
+        LSPP["lsp_pool<br/>servers per (root, language), 10 min idle<br/>several per file (ESLint, Tailwind, Emmet)"]
         AIS["chat · ai_changes · inline_edit"]
         NOTESS["notes · notes_index · notes_tools · spell"]
         CMD["palette · shortcuts · leader · dock"]

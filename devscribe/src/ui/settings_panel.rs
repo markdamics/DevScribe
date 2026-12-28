@@ -932,6 +932,13 @@ fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
                 Message::ToggleFormatOnSave,
                 p
             ),
+            toggle_row(
+                "Reload DMS plugins on save",
+                "Have the running DMS reload a plugin when you save one of its files",
+                state.reload_dms_plugins,
+                Message::ToggleReloadDmsPlugins,
+                p
+            ),
             autosave_row(state, p),
         ]
         .spacing(8.0),
@@ -957,7 +964,7 @@ fn editor_content(state: &State, p: Palette) -> Element<'static, Message> {
 /// `State::inlay_hints_disabled_languages` (a blocklist, so a checked row
 /// means hints are *on*; see that field's own doc comment).
 fn inlay_hints_rows(state: &State, p: Palette) -> Element<'static, Message> {
-    column(LspLanguage::ALL.into_iter().map(|language| {
+    column(LspLanguage::ALL.into_iter().filter(|language| language.has_type_hints()).map(|language| {
         toggle_row(
             language.label(),
             "Show inferred types for variables",
@@ -1007,7 +1014,7 @@ fn status_row(name: &'static str, status_color: Color, status_label: String, p: 
 /// One row per supported language server — shows live status for the active
 /// server and "INSTALLED" / "NOT INSTALLED" for all others.
 fn toolchains_content(state: &State, p: Palette) -> Element<'static, Message> {
-    let active_lang = state::active_lsp_language(state);
+    let active_lang = state::active_lsp_language(state).map(LspLanguage::server);
 
     let all_langs = [
         (LspLanguage::Rust,       "RUST-ANALYZER",              "rust"),
@@ -1017,6 +1024,15 @@ fn toolchains_content(state: &State, p: Palette) -> Element<'static, Message> {
         (LspLanguage::Cpp,        "CLANGD",                     "c/c++"),
         (LspLanguage::Kotlin,     "KOTLIN-LANGUAGE-SERVER",     "kotlin"),
         (LspLanguage::Swift,      "SOURCEKIT-LSP",              "swift"),
+        (LspLanguage::Html,       "HTML",                       "html"),
+        (LspLanguage::Css,        "CSS",                        "css/scss"),
+        (LspLanguage::Json,       "JSON",                       "json"),
+        (LspLanguage::Qml,        "QMLLS",                      "qml"),
+        (LspLanguage::Lua,        "LUA-LANGUAGE-SERVER",        "lua"),
+        (LspLanguage::Shell,      "BASH-LANGUAGE-SERVER",       "sh/bash"),
+        (LspLanguage::Eslint,     "ESLINT",                     "js/ts"),
+        (LspLanguage::Tailwind,   "TAILWIND CSS",               "html/css/jsx"),
+        (LspLanguage::Emmet,      "EMMET",                      "html/css/jsx"),
     ];
 
     let rows: Vec<Element<'static, Message>> = all_langs

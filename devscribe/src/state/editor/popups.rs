@@ -19,6 +19,7 @@ impl EditorState {
     pub fn close_completions(&mut self) {
         self.completions = None;
         self.completions_all = None;
+        self.completion_sources.clear();
         self.completion_selected = 0;
         self.completion_selected_at = Instant::now();
     }
@@ -42,6 +43,122 @@ impl EditorState {
         }
         self.completions_all = Some(items);
         self.refilter_completions();
+    }
+
+    /// Completions were asked for from these servers. What the others had is
+    /// for an earlier position.
+    pub fn expect_completions_from(&mut self, servers: Vec<lsp::LspLanguage>) {
+        self.completion_sources.retain(|server, _| servers.contains(server));
+    }
+
+    /// `set_completions` for one of several servers.
+    pub fn add_completions(&mut self, server: lsp::LspLanguage, items: Vec<CompletionItem>) {
+        let picked = (self.completion_selected > 0)
+            .then(|| Some(self.completions.as_ref()?.get(self.completion_selected)?.label.clone()))
+            .flatten();
+        self.completion_sources.insert(server, items);
+        let all: Vec<CompletionItem> = self.completion_sources.values().flatten().cloned().collect();
+        let sources = std::mem::take(&mut self.completion_sources);
+        self.set_completions(all);
+        self.completion_sources = sources;
+        // An entry the user already moved to stays selected.
+        if let Some(picked) = picked
+            && let Some(at) = self.completions.as_ref().and_then(|items| items.iter().position(|item| item.label == picked))
+        {
+            self.completion_selected = at;
+        }
+    }
+
+    /// The column where the text `item` replaces starts, if that's before
+    /// the cursor on its line.
+    fn completion_start(&self, item: &CompletionItem) -> Option<usize> {
+        let start = match lsp::completion_edit(item) {
+            Some((range, _)) if range.start.line as usize == self.cursor.line => {
+                utf16_col_to_char_col(&self.document.line_text(self.cursor.line), range.start.character as usize)
+            }
+            _ => self.completion_anchor.col,
+        };
+        (start <= self.cursor.col).then_some(start)
+    }
+
+    /// Replaces what's been typed with `item`.
+    pub fn accept_completion(&mut self, item: &CompletionItem, tab_size: u8) {
+        use lsp::InsertTextFormat;
+        let requested = self.completion_requested;
+        let line = self.cursor.line;
+        let line_text = self.document.line_text(line);
+        let edit = lsp::completion_edit(item);
+        // An entry can also replace text after the cursor, like the closing
+        // quote that was added with the opening one.
+        let after = edit
+            .filter(|(range, _)| range.end.line as usize == line && requested.line == line)
+            .map_or(0, |(range, _)| utf16_col_to_char_col(&line_text, range.end.character as usize).saturating_sub(requested.col));
+        let end = (self.cursor.col + after).min(self.document.line_len_chars(line));
+        let start_col = self.completion_start(item);
+        self.close_completions();
+        // One undo step brings back what was typed.
+        self.record_undo_boundary(EditKind::Other);
+        self.suppress_undo_boundary = true;
+        if let Some(col) = start_col {
+            let start = self.document.char_index(line, col);
+            // `edit_remove`, not `document.remove`: accepting a completion is
+            // an edit like any other, and its highlight spans have to slide
+            // with it.
+            let end = self.document.char_index(line, end);
+            self.edit_remove(start..end);
+            self.cursor = self.document.line_col(start).into();
+        }
+        let start = self.document.char_index(self.cursor.line, self.cursor.col);
+        let raw = edit.map(|(_, text)| text).or(item.insert_text.as_deref()).unwrap_or(item.label.as_str());
+        // Snippets (`fn ${1:name}(${2:args}) {\n    $0\n}` and the like) need
+        // their `$`-placeholder syntax parsed out before insertion —
+        // inserting `raw` verbatim would put the literal dollar-sign syntax
+        // in the buffer. Plain-text items (`insert_text_format` unset or
+        // `PlainText`) just insert as-is.
+        if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
+            // Its lines are indented with tabs, from the first column.
+            let indent: String = line_text.chars().take(self.cursor.col).take_while(|c| matches!(c, ' ' | '\t')).collect();
+            let raw = raw.replace('\n', &format!("\n{indent}")).replace('\t', &self.indent_unit(tab_size));
+            let parsed = crate::snippet::parse(&raw);
+            self.insert_text(&parsed.text);
+            let stops = parsed.tab_stops.into_iter().map(|s| (start + s.range.0, start + s.range.1)).collect();
+            self.begin_snippet(stops);
+        } else if completion_wants_parens(item, raw, self) {
+            // blink.cmp's `auto_brackets`: a function or method lands as
+            // `name()` with the cursor between the parens, ready for
+            // arguments.
+            self.insert_text(&format!("{raw}()"));
+            self.cursor.col -= 1;
+        } else {
+            self.insert_text(raw);
+        }
+        self.suppress_undo_boundary = false;
+    }
+
+    /// Replaces the problems `server` reported, leaving other servers' alone.
+    pub fn set_server_diagnostics(&mut self, server: lsp::LspLanguage, diagnostics: Vec<lsp::Diagnostic>) {
+        if diagnostics.is_empty() {
+            self.lsp_diagnostics.remove(&server);
+        } else {
+            self.lsp_diagnostics.insert(server, diagnostics);
+        }
+        self.merge_diagnostics();
+    }
+
+    /// Replaces the problems the file's own checker found.
+    pub fn set_check_diagnostics(&mut self, diagnostics: Vec<lsp::Diagnostic>) {
+        self.check_diagnostics = diagnostics;
+        self.merge_diagnostics();
+    }
+
+    pub fn clear_server_diagnostics(&mut self) {
+        self.lsp_diagnostics.clear();
+        self.merge_diagnostics();
+    }
+
+    fn merge_diagnostics(&mut self) {
+        let all = self.lsp_diagnostics.values().flatten().chain(&self.check_diagnostics).cloned().collect();
+        self.diagnostics = Rc::new(convert_diagnostics(&self.document, all));
     }
 
     /// Re-scores `completions_all` against whatever's been typed since
@@ -80,11 +197,12 @@ impl EditorState {
             return;
         }
         let line_text = self.document.line_text(anchor.line);
-        let prefix: String = line_text.chars().skip(anchor.col).take(cursor.col - anchor.col).collect();
+        let line_text: Vec<char> = line_text.chars().take(cursor.col).collect();
         let mut scored: Vec<(i32, &CompletionItem)> = all
             .iter()
             .filter_map(|item| {
                 let text = item.filter_text.as_deref().unwrap_or(item.label.as_str());
+                let prefix: String = line_text.get(self.completion_start(item)?..)?.iter().collect();
                 crate::fuzzy::score(&prefix, text).map(|s| (s, item))
             })
             .collect();
@@ -266,7 +384,13 @@ impl EditorState {
         if char_col_to_utf16_col(&line_text, requested.col) != character {
             return;
         }
-        self.hover = text.map(|t| (requested, t));
+        // More than one server can have something to say.
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            self.hover = Some(match self.hover.take() {
+                Some((at, shown)) if at == requested => (at, format!("{shown}\n\n{text}")),
+                _ => (requested, text),
+            });
+        }
     }
 
     /// Marks `pos` as the position a peek's `LspCommand::GotoDefinition`

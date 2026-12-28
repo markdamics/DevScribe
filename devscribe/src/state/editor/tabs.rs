@@ -31,7 +31,7 @@ pub fn complete_save_as(state: &mut State, old_path: PathBuf, new_path: PathBuf)
         editor.document.set_encoding(charset);
     }
     editor.apply_save_rules(false);
-    editor.language = new_path.extension().and_then(|e| e.to_str()).and_then(syntax::Language::from_extension);
+    editor.language = syntax::Language::from_path(&new_path, &editor.document.line_text(0));
     editor.resync_after_edit();
 
     let name = new_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

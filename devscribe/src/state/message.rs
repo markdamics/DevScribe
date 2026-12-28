@@ -300,6 +300,11 @@ pub enum Message {
     /// `format_save_timed_out`.
     FormatSaveTimeout { path: PathBuf, edit_seq: u64 },
     ToggleFormatOnSave,
+    ToggleReloadDmsPlugins,
+    /// What a file's own checker found in it.
+    FileChecked(PathBuf, Vec<lsp::Diagnostic>),
+    /// A DMS plugin was reloaded after a save. `false`: it isn't loaded.
+    PluginReloaded(String, Result<bool, String>),
     ToggleSemanticHighlighting,
     ToggleSmoothScrolling,
     /// `Alt+F12` or the context menu's "Peek Definition": the definition
@@ -332,6 +337,9 @@ pub enum Message {
     /// asks the server for code actions at `line`/`col` of the active file
     /// (or for the selection, if there is one). See `request_code_actions`.
     ShowCodeActions { line: usize, col: usize },
+    /// The project's Prettier or Biome (`name`) finished, with its edits or
+    /// what went wrong.
+    FormatterFinished { path: PathBuf, name: &'static str, result: Result<Vec<lsp::TextEdit>, String> },
     /// Runs the code action at this index of `State::code_actions`' list
     /// (Enter, or a click on its row).
     RunCodeAction(usize),
@@ -860,6 +868,11 @@ pub enum Message {
     /// gets `git init`ed first if it isn't already a repo (see
     /// `FolderDialogResult`'s second field).
     NewProjectDialog,
+    /// Asks for a folder to write a starter project into.
+    NewFromTemplate(devscribe_core::templates::Template),
+    TemplateFolderPicked(devscribe_core::templates::Template, Option<PathBuf>),
+    /// Creates the `.qmlls.ini` this Quickshell config needs.
+    CreateQmllsIni(PathBuf),
     /// The async folder-picker dialog finished. `None` means the user
     /// cancelled it. The `bool` is `OpenFolderDialog` (`false`) vs.
     /// `NewProjectDialog` (`true`) — whether to `git init` the result.

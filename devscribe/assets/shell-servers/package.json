@@ -1,0 +1,9 @@
+{
+  "name": "devscribe-shell-servers",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The shell language server DevScribe installs. package-lock.json pins every package with its hash.",
+  "dependencies": {
+    "bash-language-server": "5.8.1"
+  }
+}

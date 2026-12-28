@@ -139,6 +139,8 @@ fn languages_without_a_landmark_table_produce_no_crumbs() {
         Language::Ini,
         Language::Markdown,
         Language::Shell,
+        Language::Hyprlang,
+        Language::CMake,
     ] {
         assert!(parse(lang, "irrelevant").is_none(), "{lang:?} must not parse for breadcrumbs");
     }
@@ -239,4 +241,15 @@ fn indentation_folds_skip_blank_lines() {
 fn python_else_bodies_fold_on_their_own() {
     let src = "if a:\n    x = 1\n    y = 2\nelse:\n    x = 3\n    y = 4\n";
     assert_eq!(folds(Language::Python, src), vec![(0, 2), (3, 5)]);
+}
+
+#[test]
+fn qml_and_lua_crumbs() {
+    let src = "import QtQuick\nItem {\n  component Row: Rectangle { x: 1 }\n  Timer {\n    onTriggered: { if (a) { b() } }\n  }\n  function go() {\n    return 1\n  }\n}\n";
+    assert_eq!(labels(&crumbs_for(Language::Qml, src, src.find("b()").unwrap())), ["Item", "Timer", "if (a)"]);
+    assert_eq!(labels(&crumbs_for(Language::Qml, src, src.find("return").unwrap())), ["Item", "go"]);
+    assert_eq!(labels(&crumbs_for(Language::Qml, src, src.find("x: 1").unwrap())), ["Item", "Row", "Rectangle"]);
+
+    let src = "function M.go(a)\n  for i = 1, 2 do\n    print(i)\n  end\nend\n";
+    assert_eq!(labels(&crumbs_for(Language::Lua, src, src.find("print").unwrap())), ["M.go", "for i = 1, 2 do"]);
 }

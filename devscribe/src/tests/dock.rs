@@ -8,7 +8,7 @@ fn running(command: &str) -> State {
 }
 
 fn lines(n: usize) -> TaskEvent {
-    let line = |i: usize| OutputLine { text: i.to_string(), kind: LineKind::Plain, location: None };
+    let line = |i: usize| OutputLine { text: i.to_string(), kind: LineKind::Plain, location: None, url: None };
     TaskEvent::Output((0..n).map(line).collect())
 }
 

@@ -2421,7 +2421,8 @@ pub(crate) fn scan_todo_keywords(text: &str) -> Vec<(usize, usize, usize)> {
 /// (not glued to a preceding word char, so `a#b12` or an HTML entity
 /// `&#123;` isn't one; not followed by another word char, so `#deadbeef1`
 /// isn't either), and CSS `rgb(r, g, b)` / `rgba(r, g, b, a)` with 0–255
-/// channels, comma- or space-separated.
+/// channels, comma- or space-separated. Also Hyprland's `rgb(rrggbb)` and
+/// `rgba(rrggbbaa)`.
 pub(crate) fn scan_color_literals(text: &str) -> Vec<(usize, usize, Rgba)> {
     let bytes = text.as_bytes();
     let mut hits = Vec::new();
@@ -2452,6 +2453,17 @@ pub(crate) fn scan_color_literals(text: &str) -> Vec<(usize, usize, Rgba)> {
             let open = text[i..].find('(').unwrap_or(0);
             let args: Vec<&str> =
                 text[i + open + 1..i + close].split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|a| !a.is_empty()).collect();
+            let digits = if bytes[i + 3] == b'a' { 8 } else { 6 };
+            if let [hex] = args[..]
+                && hex.len() == digits
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(value) = u32::from_str_radix(hex, 16)
+            {
+                let (rgb, alpha) = if digits == 8 { (value >> 8, (value & 0xff) as f32 / 255.0) } else { (value, 1.0) };
+                hits.push((i, i + close + 1, Rgba::hex_a(rgb, alpha)));
+                i += close + 1;
+                continue;
+            }
             let channels: Vec<u8> = args.iter().take(3).filter_map(|a| a.parse::<u8>().ok()).collect();
             if channels.len() == 3 && (args.len() == 3 || args.len() == 4) {
                 let alpha = args.get(3).and_then(|a| a.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.0, 1.0);
@@ -3014,8 +3026,17 @@ mod tests {
     }
 
     #[test]
+    fn color_literals_cover_hyprlands_forms() {
+        let text = "$frost = rgba(88c0d080), rgb(2e3440)";
+        let hits = scan_color_literals(text);
+        assert_eq!(hits.iter().map(|&(a, b, _)| &text[a..b]).collect::<Vec<_>>(), ["rgba(88c0d080)", "rgb(2e3440)"]);
+        assert_eq!(hits[0].2, Rgba::hex_a(0x88C0D0, 128.0 / 255.0));
+        assert_eq!(hits[1].2, Rgba::hex(0x2E3440));
+    }
+
+    #[test]
     fn color_literals_skip_lookalikes() {
-        for text in ["issue #12345", "a#fff", "&#123;", "#deadbeef1", "#ggg", "rgb(300, 0, 0)", "torgb(1, 2, 3)", "#12"] {
+        for text in ["rgb(88c0d0ff)", "rgba(88c0d0)", "rgba($frost)", "issue #12345", "a#fff", "&#123;", "#deadbeef1", "#ggg", "rgb(300, 0, 0)", "torgb(1, 2, 3)", "#12"] {
             assert!(scan_color_literals(text).is_empty(), "{text}");
         }
     }

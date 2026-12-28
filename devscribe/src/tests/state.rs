@@ -1097,7 +1097,7 @@ fn reset_project_scoped_state_clears_everything_tied_to_the_previous_project() {
     assert_eq!(state.search_elapsed, Duration::ZERO);
     assert!(state.toasts.is_empty());
     assert!(state.flash.is_none());
-    assert!(matches!(active_lsp_status(&state), LspStatus::Starting));
+    assert!(matches!(active_lsp_status(&state), LspStatus::NotNeeded));
 }
 
 #[test]
@@ -5533,6 +5533,259 @@ fn documents_are_opened_on_their_own_languages_server_once() {
     assert_eq!(py_opens, vec![py_uri]);
 }
 
+/// A web project with `name` open, and a ready server for each of `servers`.
+fn web_project(
+    tag: &str,
+    name: &str,
+    text: &str,
+    servers: &[LspLanguage],
+) -> (TempFiles, State, PathBuf, HashMap<LspLanguage, mpsc::Receiver<LspCommand>>) {
+    let files = TempFiles::new(tag);
+    std::fs::write(files.dir.join("package.json"), r#"{"devDependencies": {"tailwindcss": "4"}}"#).unwrap();
+    std::fs::write(files.dir.join("eslint.config.js"), "").unwrap();
+    let path = files.dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    let mut state = State { welcome_open: false, lsp_enabled: true, root: files.dir.clone(), ..State::default() };
+    lsp_pool::refresh_project_tools(&mut state);
+    let mut receivers = HashMap::new();
+    for &server in servers {
+        let (tx, rx) = mpsc::channel(64);
+        state.lsp_servers.insert((state.root.clone(), server), LspServer::ready_for_test().with_sender_for_test(tx));
+        receivers.insert(server, rx);
+    }
+    open_or_focus_file(&mut state, path.clone());
+    (files, state, path, receivers)
+}
+
+fn sent(rx: &mut mpsc::Receiver<LspCommand>) -> Vec<LspCommand> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn web_editor(name: &str, text: &str, line: usize, col: usize) -> EditorState {
+    let mut editor = EditorState::new(Document::from_str(text), PathBuf::from(name));
+    editor.cursor = CursorPos { line, col };
+    editor
+}
+
+fn text_of(editor: &EditorState) -> String {
+    editor.document.text().to_string()
+}
+
+#[test]
+fn a_file_goes_to_every_server_that_helps_with_it() {
+    use LspLanguage::*;
+    let (files, mut state, _path, mut rx) = web_project("web-servers", "App.tsx", "const a = 1;\n", &[TypeScript, Eslint, Tailwind]);
+    let servers = |state: &State, name: &str| -> Vec<LspLanguage> {
+        lsp_pool::lsp_keys_for(state, &files.dir.join(name)).into_iter().map(|(_, lang)| lang).collect()
+    };
+    assert_eq!(servers(&state, "App.tsx"), [TypeScript, Eslint, Tailwind, Emmet]);
+    assert_eq!(servers(&state, "a.ts"), [TypeScript, Eslint]);
+    assert_eq!(servers(&state, "a.css"), [Css, Tailwind, Emmet]);
+    assert_eq!(servers(&state, "package.json"), [Json]);
+    assert_eq!(servers(&state, "main.rs"), [Rust]);
+
+    for server in [TypeScript, Eslint, Tailwind] {
+        let commands = sent(rx.get_mut(&server).unwrap());
+        assert_eq!(commands.iter().filter(|c| matches!(c, LspCommand::DidOpen { .. })).count(), 1, "{server:?}");
+        assert_eq!(commands.iter().any(|c| matches!(c, LspCommand::PullDiagnostics { .. })), server == Eslint);
+    }
+
+    // Outside a web project a JSON file has no server.
+    std::fs::remove_file(files.dir.join("package.json")).unwrap();
+    let _ = update(&mut state, Message::FilesChanged(vec![WatchEvent::Removed(files.dir.join("package.json"))]));
+    assert_eq!(servers(&state, "other.json"), []);
+}
+
+#[test]
+fn the_web_servers_say_once_that_they_are_installed() {
+    let mut state = State::default();
+    for server in [LspLanguage::Html, LspLanguage::Tailwind, LspLanguage::Emmet] {
+        let _ = update_impl(&mut state, Message::ServerInstallComplete(server, Ok(())));
+    }
+    assert_eq!(state.toasts.len(), 1);
+}
+
+#[test]
+fn problems_from_two_servers_are_kept_apart() {
+    use LspLanguage::*;
+    let (_files, mut state, path, _rx) = web_project("web-diagnostics", "a.ts", "a\nb\nc\n", &[TypeScript, Eslint]);
+    let report = |state: &mut State, server, diagnostics| {
+        let key = (state.root.clone(), server);
+        let _ = update_impl(state, Message::Lsp(key, LspEvent::Diagnostics { uri: lsp_uri(&path).unwrap(), diagnostics }));
+    };
+    report(&mut state, TypeScript, vec![diagnostic_on(0, "type")]);
+    report(&mut state, Eslint, vec![diagnostic_on(1, "lint")]);
+    report(&mut state, TypeScript, vec![]);
+    let messages: Vec<String> = find_editor(&state, &path).unwrap().diagnostics.iter().map(|d| d.message.clone()).collect();
+    assert_eq!(messages, ["lint"]);
+
+    let key = (state.root.clone(), Eslint);
+    let _ = update_impl(&mut state, Message::Lsp(key, LspEvent::Exited("x".into())));
+    assert!(find_editor(&state, &path).unwrap().diagnostics.is_empty(), "nothing would ever clear them");
+}
+
+#[test]
+fn quick_fixes_from_two_servers_share_the_menu_and_run_where_they_came_from() {
+    use LspLanguage::*;
+    let (_files, mut state, path, mut rx) = web_project("web-actions", "a.ts", "var a = 1;\n", &[TypeScript, Eslint]);
+    let uri = lsp_uri(&path).unwrap();
+    let _ = update_impl(&mut state, Message::ShowCodeActions { line: 0, col: 0 });
+    let reply = |state: &mut State, server, actions| {
+        let key = (state.root.clone(), server);
+        let _ = update_impl(state, Message::Lsp(key, LspEvent::CodeActions { uri: uri.clone(), line: 0, character: 0, actions }));
+    };
+    reply(&mut state, TypeScript, vec![]);
+    assert!(state.code_actions.is_some(), "ESLint hasn't answered yet");
+    reply(&mut state, Eslint, vec![quick_fix("Fix no-var", lsp::CodeActionKind::QUICKFIX, true)]);
+    for receiver in rx.values_mut() {
+        sent(receiver);
+    }
+    let _ = update_impl(&mut state, Message::RunCodeAction(0));
+    assert!(sent(rx.get_mut(&TypeScript).unwrap()).is_empty());
+    assert!(matches!(sent(rx.get_mut(&Eslint).unwrap())[..], [LspCommand::RunCodeAction { .. }]));
+}
+
+fn completion_with_edit(label: &str, new_text: &str, line: u32, start: u32, end: u32, snippet: bool) -> CompletionItem {
+    CompletionItem {
+        label: label.into(),
+        insert_text_format: snippet.then_some(lsp::InsertTextFormat::SNIPPET),
+        text_edit: Some(devscribe_core::lsp::CompletionTextEdit::Edit(text_edit(line, start, end, new_text))),
+        ..CompletionItem::default()
+    }
+}
+
+#[test]
+fn web_completions_come_while_typing_from_every_server() {
+    use LspLanguage::*;
+    let (_files, mut state, path, mut rx) = web_project("web-completion", "a.html", "  ul>li*\n", &[Html, Emmet]);
+    find_editor_mut(&mut state, &path).unwrap().cursor = CursorPos { line: 0, col: 8 };
+    let _ = update_impl(&mut state, Message::EditorTypeChar { ch: '2', pane: Pane::Primary });
+    let asked = sent(rx.get_mut(&Emmet).unwrap()).into_iter().find_map(|command| match command {
+        LspCommand::Completion { character, line_prefix, .. } => Some((character, line_prefix)),
+        _ => None,
+    });
+    assert_eq!(asked, Some((9, "  ul>li*2".to_string())));
+
+    let uri = lsp_uri(&path).unwrap();
+    let reply = |state: &mut State, server, items| {
+        let key = (state.root.clone(), server);
+        let _ = update_impl(state, Message::Lsp(key, LspEvent::Completions { uri: uri.clone(), line: 0, character: 9, items }));
+    };
+    let expanded = "<ul>\n\t<li>${1}</li>\n\t<li>${0}</li>\n</ul>";
+    reply(&mut state, Emmet, vec![completion_with_edit("ul>li*2", expanded, 0, 2, 9, true)]);
+    reply(&mut state, Html, vec![]);
+    let editor = find_editor(&state, &path).unwrap();
+    assert_eq!(editor.completions.as_ref().unwrap().len(), 1, "an empty reply doesn't take away the other server's");
+
+    let _ = update_impl(&mut state, Message::CompletionSelect);
+    let editor = find_editor_mut(&mut state, &path).unwrap();
+    assert_eq!(text_of(editor), "  <ul>\n      <li></li>\n      <li></li>\n  </ul>\n");
+    assert_eq!(editor.cursor, CursorPos { line: 1, col: 10 });
+    editor.undo();
+    assert_eq!(text_of(editor), "  ul>li*2\n", "one undo step");
+}
+
+#[test]
+fn a_completion_can_replace_the_auto_closed_quote() {
+    let mut editor = web_editor("tsconfig.json", "{ \"co\" }", 0, 5);
+    editor.completion_requested = editor.cursor;
+    let item = completion_with_edit("compilerOptions", "\"compilerOptions\"", 0, 2, 6, false);
+    editor.add_completions(LspLanguage::Json, vec![CompletionItem { filter_text: Some("\"compilerOptions\"".into()), ..item }]);
+    let item = editor.completions.as_ref().unwrap()[0].clone();
+    editor.accept_completion(&item, 4);
+    assert_eq!(text_of(&editor), "{ \"compilerOptions\" }");
+}
+
+#[test]
+fn typing_a_tag_closes_it_and_enter_opens_it_up() {
+    let mut editor = web_editor("a.html", "<div", 0, 4);
+    editor.type_char('>');
+    assert_eq!((text_of(&editor).as_str(), editor.cursor.col), ("<div></div>", 5));
+    editor.insert_newline_smart(2);
+    assert_eq!(text_of(&editor), "<div>\n  \n</div>");
+    assert_eq!(editor.cursor, CursorPos { line: 1, col: 2 });
+
+    let mut editor = web_editor("a.ts", "f<string", 0, 8);
+    editor.type_char('>');
+    assert_eq!(text_of(&editor), "f<string>");
+}
+
+#[test]
+fn renaming_a_tag_renames_its_other_half() {
+    let mut editor = web_editor("a.html", "<div>\n<p>x</p></div>", 0, 4);
+    for _ in 0..3 {
+        editor.backspace();
+    }
+    assert_eq!(text_of(&editor), "<>\n<p>x</p></d>");
+    for ch in "main".chars() {
+        editor.type_char(ch);
+    }
+    assert_eq!(text_of(&editor), "<main>\n<p>x</p></main>");
+    editor.type_char(' ');
+    assert_eq!(text_of(&editor), "<main >\n<p>x</p></main>", "an attribute isn't part of the name");
+
+    // From the closing tag, on the same line, with the name selected.
+    let mut editor = web_editor("a.html", "<b>x</b>", 0, 7);
+    editor.selection_anchor = Some(CursorPos { line: 0, col: 6 });
+    editor.type_char('e');
+    editor.type_char('m');
+    assert_eq!((text_of(&editor).as_str(), editor.cursor.col), ("<em>x</em>", 9));
+}
+
+#[test]
+fn comments_fit_the_language_and_the_place() {
+    let toggled = |name: &str, text: &str, line: usize| {
+        let mut editor = web_editor(name, text, line, 0);
+        editor.reparse_deferred();
+        assert!(editor.toggle_comment(), "{name}");
+        let commented = text_of(&editor);
+        editor.reparse_deferred();
+        editor.toggle_comment();
+        assert_eq!(text_of(&editor), text, "toggles back");
+        commented
+    };
+    assert_eq!(toggled("a.html", "  <p>x</p>\n", 0), "  <!-- <p>x</p> -->\n");
+    assert_eq!(toggled("a.css", "a { color: red }", 0), "/* a { color: red } */");
+    assert_eq!(toggled("a.scss", "a {}", 0), "// a {}");
+    assert_eq!(toggled("a.html", "<script>\nlet a;\n</script>", 1), "<script>\n// let a;\n</script>");
+    assert_eq!(toggled("a.html", "<style>\nb {}\n</style>", 1), "<style>\n/* b {} */\n</style>");
+    let jsx = "const a = (\n  <div>\n    <p>x</p>\n  </div>\n);\n";
+    assert_eq!(toggled("a.tsx", jsx, 2), jsx.replace("<p>x</p>", "{/* <p>x</p> */}"));
+    assert_eq!(toggled("a.tsx", jsx, 0), format!("// {jsx}"));
+}
+
+#[test]
+fn the_projects_formatter_is_used_before_the_language_server() {
+    let (files, mut state, path, mut rx) = web_project("web-format", "a.ts", "a\nb\n", &[LspLanguage::TypeScript]);
+    std::fs::write(files.dir.join(".prettierrc"), "").unwrap();
+    std::fs::create_dir_all(files.dir.join("node_modules/.bin")).unwrap();
+    std::fs::write(files.dir.join("node_modules/.bin/prettier"), "").unwrap();
+    let _ = update_impl(&mut state, Message::FormatDocument);
+    assert!(next_formatting_request(rx.get_mut(&LspLanguage::TypeScript).unwrap()).is_none());
+
+    let result = Ok(devscribe_core::formatter::edits_between("a\nb\n", "a\nB\n"));
+    let _ = update_impl(&mut state, Message::FormatterFinished { path: path.clone(), name: "Prettier", result });
+    assert_eq!(text_of(find_editor(&state, &path).unwrap()), "a\nB\n");
+
+    // A failure while saving still saves.
+    let _ = request_format(&mut state, &path, true);
+    let _ = update_impl(&mut state, Message::FormatterFinished { path: path.clone(), name: "Prettier", result: Err("bad".into()) });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nB\n");
+}
+
+#[test]
+fn javascript_and_typescript_files_share_one_server() {
+    let mut state = State::default();
+    state.root = PathBuf::from("/web");
+    let key = (state.root.clone(), LspLanguage::TypeScript);
+    for name in ["a.js", "a.jsx", "a.ts", "a.tsx"] {
+        assert_eq!(lsp_key_for(&state, &state.root.join(name)), Some(key.clone()), "{name}");
+    }
+    state.lsp_enabled = true;
+    state.lsp_servers.insert(key, LspServer::ready_for_test());
+    assert!(matches!(lsp_status_for_language(&state, LspLanguage::JavaScript), Some(LspStatus::Ready)));
+}
+
 #[test]
 fn ready_from_a_server_no_longer_in_the_pool_is_ignored() {
     let (_files, mut state, _rs, _py) = two_language_project("lsp-pool-stale-ready");
@@ -5862,7 +6115,7 @@ fn ctrl_dot_sends_the_diagnostics_on_the_caret_line_and_shows_the_reply() {
     let _ = update_impl(&mut state, Message::Lsp(key, LspEvent::CodeActions { uri, line: 1, character: 8, actions }));
 
     let titles: Vec<&str> =
-        state.code_actions.as_ref().unwrap().actions.as_ref().unwrap().iter().map(code_action_title).collect();
+        state.code_actions.as_ref().unwrap().actions.as_ref().unwrap().iter().map(|(_, a)| code_action_title(a)).collect();
     assert_eq!(titles, vec!["Prefix with underscore", "Remove unused variable", "Extract into variable"]);
 }
 
@@ -6666,4 +6919,114 @@ fn closing_the_split_returns_focus_to_the_primary_pane() {
 
     let _ = update(&mut state, Message::TabPressed(files.key(2)));
     assert_eq!(panes(&state), (Some(files.key(2)), None));
+}
+
+#[test]
+fn a_quickshell_config_is_offered_its_settings_file_once() {
+    let files = TempFiles::new("qmlls-ini");
+    let path = files.dir.join("shell.qml");
+    std::fs::write(&path, "import QtQuick\n").unwrap();
+    let mut state = State { welcome_open: false, lsp_enabled: true, root: files.dir.clone(), ..State::default() };
+    state.qmlls_ini_offered.clear();
+    open_or_focus_file(&mut state, path);
+    touch_active_lsp(&mut state);
+    touch_active_lsp(&mut state);
+    let offers: Vec<_> = state.toasts.iter().filter_map(|toast| toast.action.as_ref()).map(|action| (*action.message).clone()).collect();
+    let [Message::CreateQmllsIni(config)] = offers.as_slice() else { panic!("{offers:?}") };
+    assert_eq!(*config, files.dir);
+    let in_palette = |state: &State| all_palette_entries(state).iter().any(|entry| entry.label.starts_with("QML: Create"));
+    assert!(in_palette(&state), "still there once the notice is gone");
+
+    let _ = update(&mut state, offers[0].clone());
+    assert_eq!(std::fs::read_to_string(files.dir.join(".qmlls.ini")).unwrap(), "");
+    assert!(!in_palette(&state));
+}
+
+#[test]
+fn other_module_folders_restart_the_qml_server() {
+    let files = TempFiles::new("qml-folders");
+    let path = files.dir.join("shell.qml");
+    std::fs::write(&path, "").unwrap();
+    let mut state = State { welcome_open: false, lsp_enabled: true, root: files.dir.clone(), ..State::default() };
+    lsp_pool::refresh_project_tools(&mut state);
+    let key = (files.dir.clone(), LspLanguage::Qml);
+    let ready = |state: &State| matches!(state.lsp_servers[&key].status, LspStatus::Ready);
+    state.lsp_servers.insert(key.clone(), LspServer::ready_for_test().with_folders_for_test(state.desktop_project.qml_folders()));
+    refresh_server_folders(&mut state);
+    assert!(ready(&state), "nothing changed");
+
+    let modules = files.dir.join("vfs/id");
+    std::fs::create_dir_all(modules.join("qs")).unwrap();
+    std::os::unix::fs::symlink(modules.join(".qmlls.ini"), files.dir.join(".qmlls.ini")).unwrap();
+    refresh_server_folders(&mut state);
+    assert!(!ready(&state), "Quickshell has generated the modules");
+}
+
+#[test]
+fn a_new_project_from_a_template_is_opened() {
+    let files = TempFiles::new("template-open");
+    let mut state = State { welcome_open: true, ..State::default() };
+    let template = devscribe_core::templates::Template::Quickshell;
+    let _ = update(&mut state, Message::TemplateFolderPicked(template, Some(files.dir.clone())));
+    assert!(files.dir.join("shell.qml").is_file());
+    assert_eq!(state.loading_project.as_ref().map(|loading| loading.path.clone()), Some(files.dir.clone()));
+
+    // A second time would overwrite it.
+    state.loading_project = None;
+    let _ = update(&mut state, Message::TemplateFolderPicked(template, Some(files.dir.clone())));
+    assert!(state.loading_project.is_none());
+    assert_eq!(state.toasts.last().unwrap().kind, ToastKind::Error);
+}
+
+#[test]
+fn a_file_without_a_language_server_says_so() {
+    let files = TempFiles::new("no-server");
+    for name in ["hyprlock.conf", "a.py"] {
+        std::fs::write(files.dir.join(name), "").unwrap();
+    }
+    let mut state = State { welcome_open: false, lsp_enabled: true, root: files.dir.clone(), ..State::default() };
+    let label = |state: &State| active_lsp_status(state).describe(active_server_name(state), active_palette(state)).1;
+    open_or_focus_file(&mut state, files.dir.join("hyprlock.conf"));
+    assert_eq!(label(&state), "no language server");
+    open_or_focus_file(&mut state, files.dir.join("a.py"));
+    assert!(label(&state).contains("starting"));
+}
+
+#[test]
+fn a_checkers_problems_stay_apart_from_the_servers() {
+    let files = TempFiles::new("file-check");
+    let path = files.dir.join("a.service");
+    std::fs::write(&path, "[Unit]\nBogus=1\n").unwrap();
+    let mut state = State { welcome_open: false, root: files.dir.clone(), ..State::default() };
+    open_or_focus_file(&mut state, path.clone());
+    assert!(after_save_tasks(&mut state).is_some(), "checked when opened");
+    assert!(after_save_tasks(&mut state).is_none(), "and only then");
+
+    let problem = |message: &str| lsp::Diagnostic { message: message.into(), ..Default::default() };
+    let _ = update(&mut state, Message::FileChecked(path.clone(), vec![problem("unit")]));
+    let editor = find_editor_mut(&mut state, &path).unwrap();
+    editor.set_server_diagnostics(LspLanguage::Shell, vec![problem("server")]);
+    assert_eq!(editor.diagnostics.len(), 2);
+    editor.clear_server_diagnostics();
+    assert_eq!(editor.diagnostics.len(), 1);
+
+    assert!(save_file_now(&mut state, &path));
+    assert!(after_save_tasks(&mut state).is_some(), "checked again after saving");
+}
+
+#[test]
+fn saving_a_plugins_file_reloads_it_only_when_asked_to() {
+    let files = TempFiles::new("dms-reload");
+    std::fs::write(files.dir.join("plugin.json"), r#"{"id": "devscribe-test", "component": "./A.qml"}"#).unwrap();
+    let path = files.dir.join("A.qml");
+    std::fs::write(&path, "").unwrap();
+    let mut state = State { welcome_open: false, root: files.dir.clone(), reload_dms_plugins: false, ..State::default() };
+    open_or_focus_file(&mut state, path.clone());
+    assert!(save_file_now(&mut state, &path));
+    assert!(after_save_tasks(&mut state).is_none());
+
+    state.reload_dms_plugins = true;
+    assert!(after_save_tasks(&mut state).is_none(), "nothing was saved since");
+    assert!(save_file_now(&mut state, &path));
+    assert!(after_save_tasks(&mut state).is_some());
 }

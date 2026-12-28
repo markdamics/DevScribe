@@ -105,6 +105,7 @@ fn sample_settings() -> Settings {
         problem_lens_enabled: false,
         save_on_focus_loss: true,
         format_on_save: true,
+        reload_dms_plugins: true,
         semantic_highlighting: false,
         smooth_scrolling: false,
         smooth_caret: false,
@@ -122,6 +123,7 @@ fn sample_settings() -> Settings {
         show_line_numbers: false,
         word_wrap: true,
         bracket_pair_colorization: false,
+        qmlls_ini_offered: [PathBuf::from("/home/me/shell")].into_iter().collect(),
         inlay_hints_disabled_languages: ["python".to_string(), "rust".to_string()].into_iter().collect(),
         shortcuts: [("save".to_string(), "Ctrl+Alt+S".to_string())].into_iter().collect(),
     }

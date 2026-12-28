@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::{desktop_project, web_project};
+
 /// A shell command to run in a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -20,35 +22,71 @@ impl Task {
     }
 }
 
-/// The usual commands for the build files in `root`.
+/// The usual commands for the build files in `root`, then those of the
+/// folders below it, labelled with their folder.
 pub fn detect(root: &Path) -> Vec<Task> {
-    let has = |name: &str| root.join(name).is_file();
+    let mut tasks = Vec::new();
+    for dir in web_project::folders(root) {
+        let folder = dir.strip_prefix(root).map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        for command in commands_in(&dir, root) {
+            let mut task = Task::new(command, &dir);
+            if !folder.is_empty() {
+                task.label = format!("{folder}: {}", task.command);
+            }
+            tasks.push(task);
+        }
+    }
+    tasks
+}
+
+fn commands_in(dir: &Path, root: &Path) -> Vec<String> {
+    let has = |name: &str| dir.join(name).is_file();
+    // A crate in a workspace or a Gradle module is already covered by the
+    // commands of the folder above it. npm scripts never are.
+    let covered = |names: &[&str]| {
+        dir.ancestors().skip(1).take_while(|above| above.starts_with(root)).any(|above| names.iter().any(|name| above.join(name).is_file()))
+    };
     let mut commands: Vec<String> = Vec::new();
-    if has("Cargo.toml") {
+    if has("Cargo.toml") && !covered(&["Cargo.toml"]) {
         commands.extend(["cargo check", "cargo build", "cargo test", "cargo clippy", "cargo run"].map(String::from));
     }
-    if let Ok(text) = std::fs::read_to_string(root.join("package.json")) {
-        let runner = [("pnpm-lock.yaml", "pnpm run"), ("yarn.lock", "yarn run"), ("bun.lock", "bun run"), ("bun.lockb", "bun run")]
-            .into_iter()
-            .find(|(lock, _)| has(lock))
+    if let Ok(text) = std::fs::read_to_string(dir.join("package.json")) {
+        // A monorepo has one lock file, at its top.
+        let runner = dir
+            .ancestors()
+            .take_while(|above| above.starts_with(root))
+            .find_map(|above| {
+                [
+                    ("pnpm-lock.yaml", "pnpm run"),
+                    ("yarn.lock", "yarn run"),
+                    ("bun.lock", "bun run"),
+                    ("bun.lockb", "bun run"),
+                    ("package-lock.json", "npm run"),
+                ]
+                .into_iter()
+                .find(|(lock, _)| above.join(lock).is_file())
+            })
             .map_or("npm run", |(_, runner)| runner);
         let json: Option<serde_json::Value> = serde_json::from_str(&text).ok();
         if let Some(scripts) = json.as_ref().and_then(|json| json.get("scripts")?.as_object()) {
             commands.extend(scripts.keys().map(|name| format!("{runner} {}", quote(name))));
         }
     }
-    if let Some(text) = ["Makefile", "makefile", "GNUmakefile"].iter().find_map(|name| std::fs::read_to_string(root.join(name)).ok()) {
+    if let Some(text) = ["Makefile", "makefile", "GNUmakefile"].iter().find_map(|name| std::fs::read_to_string(dir.join(name)).ok()) {
         commands.extend(make_targets(&text).into_iter().map(|target| format!("make {target}")));
     }
-    if has("CMakeLists.txt") {
-        commands.extend(["cmake -B build", "cmake --build build"].map(String::from));
+    if has("CMakeLists.txt") && !covered(&["CMakeLists.txt"]) {
+        // clangd reads the compile commands from there.
+        commands.extend(["cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "cmake --build build"].map(String::from));
     }
-    if has("gradlew") {
-        commands.extend(["./gradlew build", "./gradlew test"].map(String::from));
-    } else if has("build.gradle") || has("build.gradle.kts") {
-        commands.extend(["gradle build", "gradle test"].map(String::from));
+    if !covered(&["gradlew", "build.gradle", "build.gradle.kts"]) {
+        if has("gradlew") {
+            commands.extend(["./gradlew build", "./gradlew test"].map(String::from));
+        } else if has("build.gradle") || has("build.gradle.kts") {
+            commands.extend(["gradle build", "gradle test"].map(String::from));
+        }
     }
-    if has("pom.xml") {
+    if has("pom.xml") && !covered(&["pom.xml"]) {
         let maven = if has("mvnw") { "./mvnw" } else { "mvn" };
         commands.extend([format!("{maven} compile"), format!("{maven} test")]);
     }
@@ -61,7 +99,31 @@ pub fn detect(root: &Path) -> Vec<Task> {
     if has("go.mod") {
         commands.extend(["go build ./...", "go test ./..."].map(String::from));
     }
-    commands.into_iter().map(|command| Task::new(command, root)).collect()
+    commands.extend(desktop_project::commands_in(dir, desktop_project::on_path));
+    commands
+}
+
+/// The address of a server on this computer that `text` mentions, as a dev
+/// server prints it when it's ready.
+pub fn local_url(text: &str) -> Option<String> {
+    static URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::\d+)?(?:/[^\s"'<>)\]]*)?"#).unwrap()
+    });
+    if text.len() > 4096 {
+        return None;
+    }
+    let found = URL.find_iter(text).find(|m| {
+        // Not the start of a longer host name.
+        let mut rest = text[m.end()..].chars();
+        match rest.next() {
+            Some('.') => !rest.next().is_some_and(char::is_alphanumeric),
+            Some(c) => !(c.is_alphanumeric() || c == '-'),
+            None => true,
+        }
+    })?;
+    let url = found.as_str().trim_end_matches(['.', ',', ';', ':']);
+    // "Any address" is where a server listens, not a place to go to.
+    Some(url.replacen("0.0.0.0", "localhost", 1).replacen("[::]", "localhost", 1))
 }
 
 /// Explicit targets, without pattern rules, special targets and variables.
@@ -97,13 +159,16 @@ pub struct Location {
 }
 
 /// The first place `text` mentions that exists: `file:line:col` as most
-/// compilers write it, `file(line,col)`, or Python's `File "x", line 3`.
+/// compilers write it, `file(line,col)`, Python's `File "x", line 3`,
+/// Quickshell's `@file.qml[line:col]` or Hyprland's `file x at line 3`.
 /// Relative paths are tried against `dir` and then its parents up to `root`,
 /// since Cargo reports them from the workspace's root.
 pub fn find_location(text: &str, dir: &Path, root: &Path) -> Option<Location> {
-    static PLACES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+    static PLACES: LazyLock<[Regex; 5]> = LazyLock::new(|| {
         [
             Regex::new(r#"File "([^"]+)", line (\d+)()"#).unwrap(),
+            Regex::new(r#"@?([^\s:"'()<>\[\]@]+\.qml)\[(\d+):(\d+)\]"#).unwrap(),
+            Regex::new(r"file (\S+) at line (\d+)()").unwrap(),
             Regex::new(r#"([^\s:"'()<>\[\]]+)\((\d+),(\d+)\)"#).unwrap(),
             Regex::new(r#"((?:[A-Za-z]:[\\/])?[^\s:"'()<>\[\]]+):(\d+)(?::(\d+))?"#).unwrap(),
         ]

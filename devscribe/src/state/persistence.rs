@@ -42,6 +42,7 @@ pub(super) fn persist_settings(state: &State) {
         smooth_scrolling: state.smooth_scrolling,
         semantic_highlighting: state.semantic_highlighting,
         format_on_save: state.format_on_save,
+        reload_dms_plugins: state.reload_dms_plugins,
         autosave_interval_secs: state.autosave_interval_secs,
         tab_limit: state.tab_limit,
         lsp_enabled: state.lsp_enabled,
@@ -56,6 +57,7 @@ pub(super) fn persist_settings(state: &State) {
         show_line_numbers: state.show_line_numbers,
         word_wrap: state.word_wrap,
         bracket_pair_colorization: state.bracket_pair_colorization,
+        qmlls_ini_offered: state.qmlls_ini_offered.clone(),
         inlay_hints_disabled_languages: state.inlay_hints_disabled_languages.clone(),
         shortcuts: state.keymap.to_settings(),
     });

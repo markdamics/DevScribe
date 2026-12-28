@@ -82,13 +82,55 @@ pub fn write_file(state: &mut State, path: &Path) -> bool {
     }
 }
 
-/// Asks the language server to format `path` ("Format Document", or
+/// The background work for files that were just opened or saved: running
+/// their checker, and reloading the DMS plugins they're part of. Run after
+/// every `update`.
+pub(in crate::state) fn after_save_tasks(state: &mut State) -> Option<iced::Task<Message>> {
+    use devscribe_core::{desktop_project, file_check::Checker};
+    let mut tasks = Vec::new();
+    let mut plugins = std::collections::BTreeSet::new();
+    for tab in &mut state.open_tabs {
+        let OpenTab::File(editor) = tab else { continue };
+        if std::mem::take(&mut editor.just_saved) && state.reload_dms_plugins {
+            plugins.extend(desktop_project::plugin_with(&editor.path, &state.root));
+        }
+        if std::mem::take(&mut editor.needs_check)
+            && editor.document.path().is_some()
+            && let Some(checker) = Checker::find(&editor.path, &editor.document.text().to_string())
+        {
+            let path = editor.path.clone();
+            let checked = path.clone();
+            tasks.push(
+                iced_runtime::task::blocking(move |mut sender| {
+                    let _ = sender.try_send(checker.run(&path));
+                })
+                .map(move |problems| Message::FileChecked(checked.clone(), problems)),
+            );
+        }
+    }
+    for id in plugins {
+        let plugin = id.clone();
+        tasks.push(
+            iced_runtime::task::blocking(move |mut sender| {
+                let _ = sender.try_send(desktop_project::reload_plugin(&plugin));
+            })
+            .map(move |result| Message::PluginReloaded(id.clone(), result)),
+        );
+    }
+    (!tasks.is_empty()).then(|| iced::Task::batch(tasks))
+}
+
+/// Formats `path` with the project's own Prettier or Biome if it uses one,
+/// and else asks the language server to ("Format Document", or
 /// format on save when `save_after`). `None` if no server is ready for the
 /// file, so the caller can fall back (save straight away, or say why
 /// nothing happened). With `save_after`, the returned task fires
 /// `Message::FormatSaveTimeout` after `FORMAT_ON_SAVE_TIMEOUT`, so the file
 /// is still saved if the server never answers.
 pub fn request_format(state: &mut State, path: &Path, save_after: bool) -> Option<iced::Task<Message>> {
+    if let Some(formatter) = devscribe_core::formatter::Formatter::find(path, &state.root) {
+        return run_formatter(state, path, formatter, save_after);
+    }
     if !lsp_ready_for(state, path) {
         return None;
     }
@@ -109,14 +151,53 @@ pub fn request_format(state: &mut State, path: &Path, save_after: bool) -> Optio
     if !save_after {
         return Some(iced::Task::none());
     }
+    Some(format_timeout(path, edit_seq))
+}
+
+/// Saves the file without formatting if the formatter takes too long.
+fn format_timeout(path: &Path, edit_seq: u64) -> iced::Task<Message> {
     let path = path.to_path_buf();
-    Some(
-        iced_runtime::task::blocking(move |mut sender| {
-            std::thread::sleep(FORMAT_ON_SAVE_TIMEOUT);
-            let _ = sender.try_send(());
-        })
-        .map(move |()| Message::FormatSaveTimeout { path: path.clone(), edit_seq }),
-    )
+    iced_runtime::task::blocking(move |mut sender| {
+        std::thread::sleep(FORMAT_ON_SAVE_TIMEOUT);
+        let _ = sender.try_send(());
+    })
+    .map(move |()| Message::FormatSaveTimeout { path: path.clone(), edit_seq })
+}
+
+fn run_formatter(
+    state: &mut State,
+    path: &Path,
+    formatter: devscribe_core::formatter::Formatter,
+    save_after: bool,
+) -> Option<iced::Task<Message>> {
+    let editor = find_editor_mut(state, path)?;
+    let edit_seq = editor.edit_seq();
+    editor.format_request = Some(FormatRequest { edit_seq, save_after });
+    let text = editor.document.text().to_string();
+    let (path, name) = (path.to_path_buf(), formatter.name);
+    let timeout = if save_after { format_timeout(&path, edit_seq) } else { iced::Task::none() };
+    let run = iced_runtime::task::blocking(move |mut sender| {
+        let edits = formatter.run(&text).map(|formatted| devscribe_core::formatter::edits_between(&text, &formatted));
+        let _ = sender.try_send(edits);
+    })
+    .map(move |result| Message::FormatterFinished { path: path.clone(), name, result });
+    Some(iced::Task::batch([run, timeout]))
+}
+
+/// The project's formatter is done with `path`.
+pub fn formatter_finished(state: &mut State, path: &Path, name: &str, result: Result<Vec<lsp::TextEdit>, String>) {
+    match result {
+        Ok(edits) => apply_formatting(state, path, Some(edits)),
+        Err(error) => {
+            let Some(request) = find_editor_mut(state, path).and_then(|editor| editor.format_request.take()) else {
+                return;
+            };
+            push_toast(state, ToastKind::Warning, format!("{name}: {error}"));
+            if request.save_after {
+                save_file_now(state, path);
+            }
+        }
+    }
 }
 
 /// Applies a `LspEvent::Formatted` reply to the buffer that asked for it,

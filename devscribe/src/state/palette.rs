@@ -292,6 +292,12 @@ fn push_project_entries(state: &State, entries: &mut Vec<PaletteEntry>) {
             }
         }
     }
+    if let Some(config) = active_config_without_qmlls_ini(state) {
+        entries.push(PaletteEntry {
+            label: "QML: Create .qmlls.ini for This Config".into(),
+            action: PaletteAction::Send(Box::new(Message::CreateQmllsIni(config))),
+        });
+    }
     for task in state.tasks.detected.iter().cloned() {
         entries.push(PaletteEntry {
             label: format!("Run: {}", task.label),
@@ -421,7 +427,7 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
             // crashed or wedged server.
             if let Some(key) = lsp_key_for(state, &path).filter(|key| state.lsp_servers.contains_key(key)) {
                 entries.push(PaletteEntry {
-                    label: format!("Restart Language Server ({})", key.1.command()),
+                    label: format!("Restart Language Server ({})", key.1.server_name()),
                     action: PaletteAction::RestartLanguageServer(key),
                 });
             }
@@ -539,6 +545,14 @@ pub(super) fn all_palette_entries(state: &State) -> Vec<PaletteEntry> {
         label: if state.app_mode == AppMode::Markdown { "New note" } else { "New untitled file" }.to_string(),
         action: PaletteAction::NewUntitledFile,
     });
+    if state.app_mode == AppMode::Code {
+        for template in devscribe_core::templates::Template::ALL {
+            entries.push(PaletteEntry {
+                label: format!("{}\u{2026}", template.label()),
+                action: PaletteAction::Send(Box::new(Message::NewFromTemplate(template))),
+            });
+        }
+    }
     if state.app_mode == AppMode::Markdown {
         for layout in MdLayout::ALL {
             entries.push(PaletteEntry {

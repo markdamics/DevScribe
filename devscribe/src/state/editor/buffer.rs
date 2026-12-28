@@ -4,10 +4,7 @@ use super::*;
 
 impl EditorState {
     pub fn new(document: Document, path: PathBuf) -> Self {
-        let language = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(syntax::Language::from_extension);
+        let language = syntax::Language::from_path(&path, &document.line_text(0));
         let mut highlighter = syntax::Highlighter::new();
         // One materialization, shared with `reparse_json_with` below — see
         // `resync_after_edit`. Skipped entirely for files with no grammar,
@@ -51,7 +48,10 @@ impl EditorState {
             format_request: None,
             scroll_anim: None,
             diagnostics: Rc::new(Vec::new()),
-            lsp_diagnostics: Vec::new(),
+            lsp_diagnostics: Default::default(),
+            check_diagnostics: Vec::new(),
+            needs_check: true,
+            just_saved: false,
             inlay_hints: Rc::new(Vec::new()),
             json: None,
             json_collapsed: HashSet::new(),
@@ -91,6 +91,9 @@ impl EditorState {
             completion_selected: 0,
             completion_selected_at: Instant::now(),
             completion_anchor: CursorPos::default(),
+            completion_requested: CursorPos::default(),
+            completion_sources: Default::default(),
+            tag_link: None,
             ghost_completion: None,
             signature_help: None,
             signature_help_anchor: CursorPos::default(),

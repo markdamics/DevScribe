@@ -51,6 +51,7 @@ pub fn flush_pending_edits(state: &mut State) {
             state.highlight_jobs.push(job);
         }
         send_did_change_for(state, &path);
+        pull_diagnostics_for(state, &path);
         send_copilot_did_change_for(state, &path);
         request_inlay_hints_for(state, &path);
         request_semantic_tokens_for(state, &path);
@@ -114,25 +115,39 @@ pub fn lsp_uri(path: &Path) -> Option<lsp::Url> {
 }
 
 pub fn is_lsp_language(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(lsp::LspLanguage::from_extension)
-        .is_some()
+    file_lsp_language(path).is_some()
 }
 
-/// `didOpen` for `path` on the server that handles its language, once per
-/// server (see `lsp_open_document`). A no-op until that server is ready; its
+/// `didOpen` for `path` on each of its servers, once per server (see
+/// `lsp_open_document`). A server that isn't ready yet is left out; its
 /// `Ready` handler opens every matching tab then.
 pub fn send_did_open_for(state: &mut State, path: &Path) {
-    if !is_lsp_language(path) || lsp_document_open(state, path) {
+    let keys = lsp_keys_to_open(state, path);
+    if keys.is_empty() {
         return;
     }
     let Some(text) = find_editor(state, path).map(|e| e.document.text().to_string()) else {
         return;
     };
-    if lsp_open_document(state, path, text) {
-        request_inlay_hints_for(state, path);
-        request_semantic_tokens_for(state, path);
+    for key in keys {
+        lsp_open_document(state, &key, path, text.clone());
+        if !key.1.is_companion() {
+            request_inlay_hints_for(state, path);
+            request_semantic_tokens_for(state, path);
+        }
+        if key.1 == LspLanguage::Eslint {
+            pull_diagnostics_for(state, path);
+        }
+    }
+}
+
+/// Asks ESLint for `path`'s problems, which it doesn't report by itself.
+pub fn pull_diagnostics_for(state: &mut State, path: &Path) {
+    let eslint = lsp_keys_with_open(state, path).into_iter().find(|(_, lang)| *lang == LspLanguage::Eslint);
+    if let Some(uri) = lsp_uri(path)
+        && let Some(sender) = eslint.and_then(|key| lsp_sender(state, &key))
+    {
+        let _ = sender.try_send(LspCommand::PullDiagnostics { uri });
     }
 }
 
@@ -211,33 +226,57 @@ pub fn is_word_text(text: &str) -> bool {
     !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// Fires the LSP completion request that typing `.` or the second `:` of
-/// `::` triggers. Shared by `EditorInsertText` and `EditorTypeChar` — a lone
-/// `.`/`:` can arrive through either (auto-pairing never touches either
-/// char, so `EditorTypeChar` still passes them straight through to a plain
-/// insert), and the trigger condition needs to stay identical on both paths.
-pub fn maybe_trigger_completion(state: &mut State, path: &Path, text: &str) {
-    if !lsp_ready_for(state, path) || (text != "." && text != ":") {
-        return;
+/// Whether typing `text` keeps an open completion popup, narrowing it down.
+/// CSS properties and Tailwind classes have dashes in them.
+pub fn continues_completion(editor: &EditorState, text: &str) -> bool {
+    use syntax::Language as L;
+    let dashed = matches!(editor.language, Some(L::Html | L::Css | L::Scss | L::Json | L::JavaScript | L::Tsx));
+    is_word_text(text) || (text == "-" && dashed) || continues_wikilink_completion(editor, text)
+}
+
+/// Whether typing `ch` at the end of `line` should ask `server` for
+/// completions.
+fn triggers_completion(server: LspLanguage, ch: char, line: &str, editor: &EditorState) -> bool {
+    let word = ch.is_alphanumeric() || matches!(ch, '-' | '_');
+    match server {
+        // Attributes come after a space, but only inside a tag.
+        LspLanguage::Html => word || "<\"'=/:".contains(ch) || (ch == ' ' && line.rfind('<') > line.rfind('>')),
+        LspLanguage::Css => word || ":@#./".contains(ch) || (ch == ' ' && line.trim_end().ends_with(':')),
+        LspLanguage::Json => word || "\":".contains(ch),
+        LspLanguage::Tailwind => word || " \"'`:/[.!".contains(ch),
+        // It would offer to turn any JavaScript word into a tag.
+        LspLanguage::Emmet => (word || "!:>+^*).]@}/".contains(ch)) && editor.cursor_in_markup(),
+        LspLanguage::Qml => word || ch == '.',
+        LspLanguage::Lua => word || ".:".contains(ch),
+        LspLanguage::Shell => word || "$/".contains(ch),
+        _ => ch == '.' || (ch == ':' && line.ends_with("::")),
     }
-    let trigger_info = find_editor(state, path).and_then(|editor| {
-        let cursor = editor.cursor;
-        let line_text = editor.document.line_text(cursor.line);
-        let should_trigger = if text == ":" {
-            line_text.ends_with("::")
-        } else {
-            true
-        };
-        if should_trigger {
-            let utf16_char = char_col_to_utf16_col(&line_text, cursor.col);
-            Some((cursor, utf16_char))
-        } else {
-            None
-        }
-    });
-    let Some((cursor, utf16_char)) = trigger_info else {
+}
+
+/// Fires the completion requests that typing `text` triggers: for most
+/// servers a `.` or the second `:` of `::`, for others any letter too.
+/// Shared by `EditorInsertText` and `EditorTypeChar` — a lone `.`/`:` can
+/// arrive through either (auto-pairing never touches either char, so
+/// `EditorTypeChar` still passes them straight through to a plain insert),
+/// and the trigger condition needs to stay identical on both paths.
+pub fn maybe_trigger_completion(state: &mut State, path: &Path, text: &str) {
+    let mut chars = text.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
         return;
     };
+    let Some(editor) = find_editor(state, path) else {
+        return;
+    };
+    let cursor = editor.cursor;
+    let line_prefix: String = editor.document.line_text(cursor.line).chars().take(cursor.col).collect();
+    let mut keys = lsp_keys_for(state, path);
+    keys.retain(|key| {
+        state.lsp_servers.get(key).is_some_and(|server| matches!(server.status, LspStatus::Ready))
+            && triggers_completion(key.1, ch, &line_prefix, editor)
+    });
+    if keys.is_empty() {
+        return;
+    }
     // The `didChange` for the character that triggered this is still sitting
     // in the settle queue; send it before asking, or the server completes
     // against a buffer it has not seen. Only the notification — running the
@@ -248,15 +287,28 @@ pub fn maybe_trigger_completion(state: &mut State, path: &Path, text: &str) {
     let Some(uri) = lsp_uri(path) else {
         return;
     };
-    if let Some(sender) = lsp_sender_for(state, path) {
-        let _ = sender.try_send(LspCommand::Completion {
-            uri,
-            line: cursor.line as u32,
-            character: utf16_char,
-        });
+    let character = line_prefix.encode_utf16().count() as u32;
+    for key in &keys {
+        if let Some(sender) = lsp_sender(state, key) {
+            let _ = sender.try_send(LspCommand::Completion {
+                uri: uri.clone(),
+                line: cursor.line as u32,
+                character,
+                line_prefix: line_prefix.clone(),
+            });
+        }
     }
+    // The start of the word being typed, for entries that don't say
+    // themselves what they replace.
+    let typed = if keys.iter().all(|(_, lang)| lang.completes_words()) {
+        line_prefix.chars().rev().take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).count()
+    } else {
+        0
+    };
     if let Some(editor) = find_editor_mut(state, path) {
-        editor.completion_anchor = cursor;
+        editor.completion_requested = cursor;
+        editor.completion_anchor = CursorPos { line: cursor.line, col: cursor.col - typed };
+        editor.expect_completions_from(keys.into_iter().map(|(_, lang)| lang).collect());
     }
 }
 
@@ -323,13 +375,11 @@ pub fn request_signature_help(state: &mut State, path: &Path) {
 }
 
 pub fn send_did_change_for(state: &mut State, path: &Path) {
-    if !is_lsp_language(path) {
-        return;
-    }
     // A server that hasn't been sent this file yet gets the whole thing as
     // a `didOpen` instead; a `didChange` for an unknown document is an error.
-    if !lsp_document_open(state, path) {
-        send_did_open_for(state, path);
+    let open = lsp_keys_with_open(state, path);
+    send_did_open_for(state, path);
+    if open.is_empty() {
         return;
     }
     let Some(uri) = lsp_uri(path) else {
@@ -338,8 +388,10 @@ pub fn send_did_change_for(state: &mut State, path: &Path) {
     let Some(text) = find_editor(state, path).map(|e| e.document.text().to_string()) else {
         return;
     };
-    if let Some(sender) = lsp_sender_for(state, path) {
-        let _ = sender.try_send(LspCommand::DidChange { uri, text });
+    for key in open {
+        if let Some(sender) = lsp_sender(state, &key) {
+            let _ = sender.try_send(LspCommand::DidChange { uri: uri.clone(), text: text.clone() });
+        }
     }
 }
 
@@ -373,7 +425,7 @@ pub fn request_inlay_hints_for(state: &mut State, path: &Path) {
     if !is_lsp_language(path) {
         return;
     }
-    let Some(language) = path.extension().and_then(|e| e.to_str()).and_then(lsp::LspLanguage::from_extension) else {
+    let Some(language) = file_lsp_language(path) else {
         return;
     };
     if state.inlay_hints_disabled_languages.contains(language.language_id()) {
@@ -608,10 +660,7 @@ pub fn char_col_to_utf16_col(line: &str, char_col: usize) -> u32 {
 
 /// Language of the currently active file, if it maps to a known LSP language.
 pub fn active_lsp_language(state: &State) -> Option<LspLanguage> {
-    active_file_path(state)?
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(LspLanguage::from_extension)
+    served_language(state, &active_file_path(state)?)
 }
 
 /// Display name of the active language server (for status bar / toasts).
@@ -628,19 +677,23 @@ pub fn active_server_name(state: &State) -> &'static str {
 ///   respawn the worker so it picks up the newly installed binary
 /// - toggling `low_memory` (Rust only, see `State::rust_analyzer_low_memory`)
 ///   respawns rust-analyzer with the matching `initializationOptions`
+/// - so do other folders to find QML modules or Lua definitions in
 ///
 /// Binary resolution happens inside the async stream body so the main thread
 /// never blocks: if the binary isn't found, `NeedsInstall` is emitted and
 /// the worker exits cleanly.
-pub fn lsp_worker((root, language, _token, low_memory): &(PathBuf, LspLanguage, u64, bool)) -> impl iced::futures::Stream<Item = LspEvent> + use<> {
+pub fn lsp_worker(
+    (root, language, _token, low_memory, folders): &(PathBuf, LspLanguage, u64, bool, Vec<PathBuf>),
+) -> impl iced::futures::Stream<Item = LspEvent> + use<> {
     let root = root.clone();
     let language = *language;
+    let folders = folders.clone();
     let init_options = lsp::initialization_options(language, *low_memory);
     iced::stream::channel(32, async move |mut output| {
         use iced::futures::SinkExt as _;
         let spec = crate::server_install::spec_for(language);
         match crate::server_install::resolve_binary(&spec) {
-            Some(binary) => lsp::run(root, language, binary, init_options, output).await,
+            Some(binary) => lsp::run(root, language, binary, init_options, folders, output).await,
             None => { let _ = output.send(LspEvent::NeedsInstall).await; }
         }
     })
@@ -705,11 +758,21 @@ pub fn request_code_actions(state: &mut State, line: usize, col: usize) {
         character: char_col_to_utf16_col(&document.line_text(line), col),
     };
     let range = lsp::Range { start: position(start), end: position(end) };
-    let diagnostics: Vec<lsp::Diagnostic> = editor
-        .lsp_diagnostics
-        .iter()
-        .filter(|d| d.range.start.line <= range.end.line && d.range.end.line >= range.start.line)
-        .cloned()
+    let requests: Vec<(LspKey, Vec<lsp::Diagnostic>)> = lsp_keys_with_open(state, &path)
+        .into_iter()
+        .filter(|(_, lang)| *lang != LspLanguage::Emmet)
+        .map(|key| {
+            // Each server only knows its own problems.
+            let touching = editor
+                .lsp_diagnostics
+                .get(&key.1)
+                .into_iter()
+                .flatten()
+                .filter(|d| d.range.start.line <= range.end.line && d.range.end.line >= range.start.line)
+                .cloned()
+                .collect();
+            (key, touching)
+        })
         .collect();
     state.code_actions = Some(CodeActionMenu {
         path: path.clone(),
@@ -717,18 +780,43 @@ pub fn request_code_actions(state: &mut State, line: usize, col: usize) {
         character: range.start.character,
         at: CursorPos { line: start.0, col: start.1 },
         actions: None,
+        waiting: requests.len(),
         selected: 0,
     });
-    if let Some(sender) = lsp_sender_for(state, &path) {
-        let _ = sender.try_send(LspCommand::CodeAction { uri, range, diagnostics });
+    for (key, diagnostics) in requests {
+        if let Some(sender) = lsp_sender(state, &key) {
+            let _ = sender.try_send(LspCommand::CodeAction { uri: uri.clone(), range, diagnostics });
+        }
     }
+}
+
+/// Adds one server's reply to the open menu.
+pub fn add_code_actions(state: &mut State, server: LspLanguage, actions: Vec<lsp::CodeActionOrCommand>) {
+    let Some(menu) = state.code_actions.as_mut() else {
+        return;
+    };
+    menu.waiting = menu.waiting.saturating_sub(1);
+    let mut all = menu.actions.take().unwrap_or_default();
+    // Whatever the user already moved to stays selected.
+    let selected = (menu.selected > 0).then(|| all.get(menu.selected).map(|(_, action)| code_action_title(action).to_string())).flatten();
+    all.extend(actions.into_iter().map(|action| (server, action)));
+    if all.is_empty() {
+        if menu.waiting == 0 {
+            state.code_actions = None;
+            push_toast(state, ToastKind::Warning, "No quick fixes here");
+        }
+        return;
+    }
+    let all = sort_code_actions(all);
+    menu.selected = selected.and_then(|title| all.iter().position(|(_, action)| code_action_title(action) == title)).unwrap_or(0);
+    menu.actions = Some(all);
 }
 
 /// Orders a code-action reply for the menu: the server's preferred fix
 /// first, then quick fixes, then everything else (refactors, source
 /// actions), keeping the server's order within each group. Actions the
 /// server marks disabled go last; they stay listed so the reason shows.
-pub fn sort_code_actions(mut actions: Vec<lsp::CodeActionOrCommand>) -> Vec<lsp::CodeActionOrCommand> {
+pub fn sort_code_actions(mut actions: Vec<(LspLanguage, lsp::CodeActionOrCommand)>) -> Vec<(LspLanguage, lsp::CodeActionOrCommand)> {
     fn rank(action: &lsp::CodeActionOrCommand) -> u8 {
         match action {
             lsp::CodeActionOrCommand::Command(_) => 2,
@@ -742,7 +830,7 @@ pub fn sort_code_actions(mut actions: Vec<lsp::CodeActionOrCommand>) -> Vec<lsp:
             lsp::CodeActionOrCommand::CodeAction(_) => 2,
         }
     }
-    actions.sort_by_key(rank);
+    actions.sort_by_key(|(_, action)| rank(action));
     actions
 }
 

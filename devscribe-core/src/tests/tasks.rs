@@ -64,3 +64,44 @@ fn output_is_cleaned_and_classified() {
     assert_eq!(classify("test a::b ... ok"), LineKind::Success);
     assert_eq!(classify("   Compiling error-chain v0.1"), LineKind::Plain);
 }
+
+#[test]
+fn folders_of_a_monorepo_offer_their_own_commands() {
+    let dir = TempDir::new(
+        "monorepo",
+        &[
+            ("package.json", r#"{"scripts": {"lint": "x"}}"#),
+            ("pnpm-lock.yaml", ""),
+            ("Cargo.toml", ""),
+            ("apps/web/package.json", r#"{"scripts": {"dev": "vite"}}"#),
+            ("crates/a/Cargo.toml", ""),
+            ("android/gradlew", ""),
+            ("android/app/build.gradle", ""),
+        ],
+    );
+    let tasks = detect(&dir.0);
+    let labels: Vec<&str> = tasks.iter().map(|t| t.label.as_str()).filter(|l| !l.starts_with("cargo")).collect();
+    assert_eq!(labels, ["pnpm run lint", "android: ./gradlew build", "android: ./gradlew test", "apps/web: pnpm run dev"]);
+    assert_eq!(tasks.iter().filter(|t| t.command == "cargo test").count(), 1, "a workspace's crates are covered by it");
+    let dev = tasks.iter().find(|t| t.command == "pnpm run dev").unwrap();
+    assert_eq!(dev.dir, dir.0.join("apps/web"));
+}
+
+#[test]
+fn finds_a_dev_servers_address() {
+    assert_eq!(local_url("  \u{279c}  Local:   http://localhost:5173/").as_deref(), Some("http://localhost:5173/"));
+    assert_eq!(local_url("Listening on http://0.0.0.0:8000 (Press CTRL+C)").as_deref(), Some("http://localhost:8000"));
+    assert_eq!(local_url("ready at https://127.0.0.1:3000/app?x=1.").as_deref(), Some("https://127.0.0.1:3000/app?x=1"));
+    assert_eq!(local_url("see https://example.com and http://localhost.evil.com").as_deref(), None);
+}
+
+#[test]
+fn finds_places_in_desktop_messages() {
+    let dir = crate::web_project::tests::TempDir::new("desktop-places", &[("bar/Clock.qml", ""), ("hypr/hyprlock.conf", "")]);
+    let find = |text: &str| find_location(text, &dir.0, &dir.0).map(|at| (at.path.strip_prefix(&dir.0).unwrap().to_path_buf(), at.line, at.col));
+    let clock = Some((PathBuf::from("bar/Clock.qml"), 3, 6));
+    assert_eq!(find("Warning: bar/Clock.qml:4:7: Unqualified access [unqualified]"), clock);
+    assert_eq!(find("  WARN scene: @bar/Clock.qml[4:7]: TypeError"), clock);
+    assert_eq!(find("Config error in file hypr/hyprlock.conf at line 2: bad"), Some((PathBuf::from("hypr/hyprlock.conf"), 1, 0)));
+    assert_eq!(find("Warning: 4:1: Failed to import Quickshell."), None);
+}

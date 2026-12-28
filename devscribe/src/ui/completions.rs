@@ -423,7 +423,7 @@ pub fn code_actions_view(state: &State, p: Palette) -> Option<Element<'static, M
     let rows: Vec<Element<'static, Message>> = actions
         .iter()
         .enumerate()
-        .map(|(i, action)| code_action_row(i, action, i == selected, p))
+        .map(|(i, (_, action))| code_action_row(i, action, i == selected, p))
         .collect();
     let list = scrollable(column(rows))
         .direction(scrollable::Direction::Vertical(widgets::thin_scrollbar()))

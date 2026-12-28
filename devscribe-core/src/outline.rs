@@ -182,6 +182,30 @@ const CPP_LANDMARKS: &[Landmark] = landmarks! {
     "switch_statement" => Match, HeaderUpTo("body");
 };
 
+/// A QML object's crumb is its type. Its functions are JavaScript's.
+const QML_LANDMARKS: &[Landmark] = landmarks! {
+    "ui_object_definition" => Type, Field("type_name");
+    "ui_object_definition_binding" => Type, Field("type_name");
+    "ui_inline_component" => Type, Field("name");
+    "ui_signal" => Function, Field("name");
+    "function_declaration" => Function, Field("name");
+    "function_expression" => Function, Field("name");
+    "arrow_function" => Closure, HeaderUpTo("body");
+    "for_statement" => Loop, HeaderUpTo("body");
+    "for_in_statement" => Loop, HeaderUpTo("body");
+    "while_statement" => Loop, HeaderUpTo("body");
+    "if_statement" => Conditional, HeaderUpTo("consequence");
+    "switch_statement" => Match, HeaderUpTo("body");
+};
+
+const LUA_LANDMARKS: &[Landmark] = landmarks! {
+    "function_declaration" => Function, Field("name");
+    "function_definition" => Closure, HeaderUpTo("body");
+    "for_statement" => Loop, HeaderUpTo("body");
+    "while_statement" => Loop, HeaderUpTo("body");
+    "if_statement" => Conditional, HeaderUpTo("consequence");
+};
+
 /// `None` for languages with no meaningful "function/loop" concept
 /// (JSON/TOML/YAML/XML/INI/Markdown) — the same boundary `lsp::LspLanguage`
 /// already draws around "code with language intelligence" — or for a
@@ -197,7 +221,12 @@ fn landmarks_for(language: Language) -> Option<&'static [Landmark]> {
         Language::JavaScript | Language::TypeScript | Language::Tsx => Some(JS_TS_LANDMARKS),
         Language::Java => Some(JAVA_LANDMARKS),
         Language::Cpp => Some(CPP_LANDMARKS),
+        Language::Qml => Some(QML_LANDMARKS),
+        Language::Lua => Some(LUA_LANDMARKS),
         Language::Json
+        | Language::Html
+        | Language::Css
+        | Language::Scss
         | Language::Toml
         | Language::Yaml
         | Language::Xml
@@ -205,7 +234,9 @@ fn landmarks_for(language: Language) -> Option<&'static [Landmark]> {
         | Language::Markdown
         | Language::Kotlin
         | Language::Swift
-        | Language::Shell => None,
+        | Language::Shell
+        | Language::Hyprlang
+        | Language::CMake => None,
     }
 }
 
@@ -228,6 +259,10 @@ fn ts_language(language: Language) -> Option<tree_sitter::Language> {
         Language::Java => Some(tree_sitter_java::LANGUAGE.into()),
         #[cfg(feature = "lang-cpp")]
         Language::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+        #[cfg(feature = "lang-qml")]
+        Language::Qml => Some(tree_sitter_qmljs::LANGUAGE.into()),
+        #[cfg(feature = "lang-lua")]
+        Language::Lua => Some(tree_sitter_lua::LANGUAGE.into()),
         _ => None,
     }
 }

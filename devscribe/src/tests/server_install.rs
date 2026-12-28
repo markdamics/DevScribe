@@ -61,7 +61,7 @@ fn every_download_has_a_fixed_version_and_a_hash() {
                 }
                 Vec::new()
             }
-            InstallMethod::Rustup | InstallMethod::Manual { .. } => Vec::new(),
+            InstallMethod::Rustup | InstallMethod::Manual { .. } | InstallMethod::NpmLock(_) => Vec::new(),
         };
         for download in downloads {
             assert!(download.url.starts_with("https://"), "{}", download.url);
@@ -69,6 +69,36 @@ fn every_download_has_a_fixed_version_and_a_hash() {
             assert!(is_sha256(download.sha256), "{}", download.url);
         }
     }
+}
+
+#[test]
+fn every_bundled_package_is_pinned_with_a_hash() {
+    for bundle in [&WEB_SERVERS, &SHELL_SERVERS] {
+        let lock: serde_json::Value = serde_json::from_str(bundle.lock).unwrap();
+        let wanted: serde_json::Value = serde_json::from_str(bundle.package).unwrap();
+        let packages = lock["packages"].as_object().unwrap();
+        assert_eq!(packages[""]["dependencies"], wanted["dependencies"]);
+        for (name, package) in packages.iter().filter(|(name, _)| !name.is_empty()) {
+            assert!(package["resolved"].as_str().unwrap().starts_with("https://registry.npmjs.org/"), "{name}");
+            assert!(package["integrity"].as_str().unwrap().starts_with("sha512-"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_server_is_found_under_its_other_names() {
+    let spec = spec_for(LspLanguage::Qml);
+    assert_eq!(spec.find_name(|_| true), Some("qmlls6"));
+    assert_eq!(spec.find_name(|name| name == "/usr/lib/qt6/bin/qmlls"), Some("/usr/lib/qt6/bin/qmlls"));
+    assert_eq!(spec.find_name(|_| false), None);
+}
+
+#[test]
+fn a_native_server_is_started_from_its_folder() {
+    let lua = managed_binary_path(&spec_for(LspLanguage::Lua)).unwrap();
+    assert!(lua.ends_with("servers/lua-language-server/bin/lua-language-server"), "{}", lua.display());
+    // This one is started by lsp.rs, from the folder.
+    assert!(managed_binary_path(&spec_for(LspLanguage::Java)).unwrap().ends_with("servers/jdtls"));
 }
 
 #[test]
@@ -104,7 +134,7 @@ fn a_failed_unpack_keeps_the_installed_version() {
 #[ignore = "downloads the real servers"]
 fn pinned_servers_install() {
     assert!(std::env::var_os("XDG_DATA_HOME").is_some(), "set XDG_DATA_HOME to a temporary folder");
-    for language in [LspLanguage::Java, LspLanguage::Python, LspLanguage::TypeScript, LspLanguage::Cpp, LspLanguage::Kotlin] {
+    for language in [LspLanguage::Java, LspLanguage::Python, LspLanguage::TypeScript, LspLanguage::Cpp, LspLanguage::Kotlin, LspLanguage::Html, LspLanguage::Eslint, LspLanguage::Tailwind, LspLanguage::Emmet, LspLanguage::Lua, LspLanguage::Shell] {
         let spec = spec_for(language);
         install(&spec).unwrap_or_else(|err| panic!("{}: {err}", spec.binary_name));
         let binary = managed_binary_path(&spec).unwrap();
