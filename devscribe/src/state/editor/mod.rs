@@ -123,7 +123,7 @@ pub struct LocationEntry {
 
 /// Status of the language server for the currently supported language
 /// (Rust, via `rust-analyzer`). Surfaced in the status bar and the
-/// settings panel's Toolchains category.
+/// settings panel's Languages page.
 #[derive(Debug, Clone, Default)]
 pub enum LspStatus {
     #[default]
@@ -156,7 +156,7 @@ pub struct LspProgressEntry {
 
 impl LspStatus {
     /// (status-dot color, label) — the single source of truth both
-    /// `status_bar.rs` and `settings_panel.rs`'s Toolchains/About content
+    /// `status_bar.rs` and `settings_panel`'s Languages/About content
     /// render from, so the two never drift apart.
     pub fn describe(&self, server_name: &str, p: devscribe_core::theme::Palette) -> (devscribe_core::theme::Rgba, String) {
         match self {

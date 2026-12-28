@@ -515,6 +515,7 @@ pub enum Message {
     WallpaperSchemeChanged(Option<WallpaperScheme>),
     ToggleProblemLens,
     SetSettingsCategory(SettingsCategory),
+    SettingsQueryChanged(String),
     ToggleGitStatusInTree,
     ToggleShowHiddenFiles,
     ToggleSaveOnFocusLoss,

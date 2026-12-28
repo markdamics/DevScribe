@@ -24,9 +24,10 @@ pub struct ShortcutEditor {
     pub note: Option<String>,
 }
 
-/// The action waiting for a key press, as long as its page is on screen.
+/// The action waiting for a key press, as long as its page
+/// or the search results are on screen.
 pub fn recording_shortcut(state: &State) -> Option<ShortcutAction> {
-    let visible = state.settings_open && state.settings_category == SettingsCategory::Shortcuts;
+    let visible = state.settings_open && (state.settings_category == SettingsCategory::Shortcuts || settings_search(state).is_some());
     state.shortcut_editor.recording.filter(|_| visible)
 }
 

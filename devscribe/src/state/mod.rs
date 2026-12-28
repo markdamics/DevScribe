@@ -243,17 +243,16 @@ pub struct Flash {
 
 const FLASH_LIFETIME: Duration = Duration::from_millis(1800);
 
-/// The settings modal's left-nav categories. Only `Explorer` and `Editor`
-/// have real content — `Toolchains`/`Keymap`/`Advanced` are honest
-/// "not available yet" placeholders rather than settings that would do
-/// nothing (there's no toolchain installer, keymap remapping, or advanced
-/// config in DevScribe to back them).
+/// The settings panel's pages. What's on them is in `ui::settings_panel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsCategory {
     #[default]
-    Explorer,
+    Appearance,
     Editor,
-    Toolchains,
+    Files,
+    Explorer,
+    Languages,
+    Ai,
     Shortcuts,
     About,
     /// The Notes window's own page (only shown there).
@@ -261,49 +260,28 @@ pub enum SettingsCategory {
 }
 
 impl SettingsCategory {
-    /// The Notes window's categories: its own page, appearance, the editor
-    /// settings that apply to notes, shortcuts, about. No toolchains, git or
-    /// file tree.
-    pub const NOTES: [SettingsCategory; 5] = [
-        SettingsCategory::Notes,
-        SettingsCategory::Explorer,
-        SettingsCategory::Editor,
-        SettingsCategory::Shortcuts,
-        SettingsCategory::About,
-    ];
+    const CODE: [Self; 8] =
+        [Self::Appearance, Self::Editor, Self::Files, Self::Explorer, Self::Languages, Self::Ai, Self::Shortcuts, Self::About];
+    const NOTES: [Self; 5] = [Self::Notes, Self::Appearance, Self::Editor, Self::Shortcuts, Self::About];
 
-    pub fn for_mode(mode: AppMode) -> &'static [SettingsCategory] {
+    pub fn for_mode(mode: AppMode) -> &'static [Self] {
         match mode {
-            AppMode::Code => &Self::ALL,
+            AppMode::Code => &Self::CODE,
             AppMode::Markdown => &Self::NOTES,
         }
     }
 
-    /// `label`, except Explorer is "Appearance" in Notes (no explorer
-    /// there).
-    pub fn label_in(self, mode: AppMode) -> &'static str {
-        match (self, mode) {
-            (SettingsCategory::Explorer, AppMode::Markdown) => "Appearance",
-            _ => self.label(),
-        }
-    }
-
-    pub const ALL: [SettingsCategory; 5] = [
-        SettingsCategory::Explorer,
-        SettingsCategory::Editor,
-        SettingsCategory::Toolchains,
-        SettingsCategory::Shortcuts,
-        SettingsCategory::About,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
-            SettingsCategory::Explorer => "Explorer",
-            SettingsCategory::Editor => "Editor",
-            SettingsCategory::Toolchains => "Toolchains",
-            SettingsCategory::Shortcuts => "Shortcuts",
-            SettingsCategory::About => "About",
-            SettingsCategory::Notes => "Notes",
+            Self::Appearance => "Appearance",
+            Self::Editor => "Editor",
+            Self::Files => "Files & Saving",
+            Self::Explorer => "Explorer & Git",
+            Self::Languages => "Languages",
+            Self::Ai => "AI",
+            Self::Shortcuts => "Shortcuts",
+            Self::About => "About",
+            Self::Notes => "Notes",
         }
     }
 }
@@ -313,6 +291,33 @@ impl SettingsCategory {
 pub fn effective_settings_category(state: &State) -> SettingsCategory {
     let available = SettingsCategory::for_mode(state.app_mode);
     if available.contains(&state.settings_category) { state.settings_category } else { available[0] }
+}
+
+/// What's being searched for in Settings, if anything.
+pub fn settings_search(state: &State) -> Option<&str> {
+    Some(state.settings_query.trim()).filter(|query| !query.is_empty())
+}
+
+pub fn settings_query_id() -> iced::widget::Id {
+    iced::widget::Id::new("settings-query")
+}
+
+pub fn settings_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("settings-page")
+}
+
+/// Shows Settings on the page it was last on, ready to search.
+pub(super) fn open_settings(state: &mut State) -> iced::Task<Message> {
+    state.settings_open = true;
+    state.settings_query.clear();
+    state.palette_open = false;
+    state.quick_open_open = false;
+    state.theme_preview = None;
+    iced::widget::operation::focus(settings_query_id())
+}
+
+fn scroll_settings_to_top() -> iced::Task<Message> {
+    iced::widget::operation::snap_to(settings_scroll_id(), iced::widget::scrollable::RelativeOffset::START)
 }
 
 /// See `State::quick_open_scope`.
@@ -802,6 +807,8 @@ pub struct State {
     pub last_find_query: String,
     pub settings_open: bool,
     pub settings_category: SettingsCategory,
+    /// Settings' search box; replaces the page with what it finds.
+    pub settings_query: String,
     pub density: Density,
     pub problem_lens_enabled: bool,
     /// Whitespace-only line changes count as `Equal` (git `-w` semantics)
@@ -1319,6 +1326,7 @@ impl Default for State {
             last_find_query: String::new(),
             settings_open: false,
             settings_category: SettingsCategory::default(),
+            settings_query: String::new(),
             git_status_in_tree: settings.git_status_in_tree,
             show_hidden_files: settings.show_hidden_files,
             compact_folders: settings.compact_folders,
@@ -3389,11 +3397,10 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             return run_palette_action(state, action);
         }
         Message::ToggleSettings => {
-            state.settings_open = !state.settings_open;
-            if state.settings_open {
-                state.palette_open = false;
-                state.quick_open_open = false;
+            if !state.settings_open {
+                return open_settings(state);
             }
+            state.settings_open = false;
             state.theme_preview = None;
         }
         Message::CloseSettings => {
@@ -3445,7 +3452,16 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             state.problem_lens_enabled = !state.problem_lens_enabled;
             persist_settings(state);
         }
-        Message::SetSettingsCategory(category) => state.settings_category = category,
+        Message::SetSettingsCategory(category) => {
+            state.settings_category = category;
+            state.settings_query.clear();
+            return scroll_settings_to_top();
+        }
+        Message::SettingsQueryChanged(query) => {
+            state.settings_query = query;
+            state.shortcut_editor.recording = None;
+            return scroll_settings_to_top();
+        }
         Message::ToggleGitStatusInTree => {
             state.git_status_in_tree = !state.git_status_in_tree;
             persist_settings(state);
@@ -3599,9 +3615,8 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
             tree_drag_moved(state);
         }
         Message::OpenShortcutsHelp => {
-            state.settings_open = true;
             state.settings_category = SettingsCategory::Shortcuts;
-            state.palette_open = false;
+            return open_settings(state);
         }
         Message::SetEditorFontSize(size) => {
             state.editor_font_size = size.clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
@@ -4234,6 +4249,9 @@ fn update_impl(state: &mut State, message: Message) -> iced::Task<Message> {
                 state.palette_open = false;
             } else if state.quick_open_open {
                 state.quick_open_open = false;
+            } else if state.settings_open && !state.settings_query.is_empty() {
+                state.settings_query.clear();
+                return iced::widget::operation::focus(settings_query_id());
             } else if state.settings_open {
                 state.settings_open = false;
             }

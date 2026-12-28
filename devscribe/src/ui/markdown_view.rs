@@ -73,7 +73,7 @@ fn badge_button(label: &'static str, on_press: Message, p: Palette) -> Element<'
 
 /// A `-`/`+` stepper for `State::markdown_preview_zoom`, right in the
 /// preview's own header — the Settings panel's "Markdown Preview Zoom" row
-/// (`settings_panel.rs::markdown_zoom_row`) drives the same
+/// (`settings_panel::controls::markdown_zoom_row`) drives the same
 /// `Message::SetMarkdownPreviewZoom`, just further away. Compact (no
 /// boxed value between the buttons, unlike Settings' `stepper_row`) since
 /// this has to share a single header row with PREVIEW/Outline/Edit.

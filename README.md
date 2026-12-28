@@ -4,7 +4,7 @@
 
 **A lightweight, keyboard-friendly code editor written entirely in Rust.**
 
-[![Version](https://img.shields.io/badge/version-1.11.2-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
+[![Version](https://img.shields.io/badge/version-1.11.3-7c9ce0?style=flat-square)](https://github.com/markdamics/DevScribe/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-3fb950?style=flat-square)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584?style=flat-square)](https://www.rust-lang.org)
 [![Rust 1.96+](https://img.shields.io/badge/rustc-1.96%2B-orange?style=flat-square)](https://www.rust-lang.org/tools/install)
@@ -197,7 +197,7 @@ Off by default. Turn on **AI helpers** in Settings › Notes to get an **AI ▾*
 
 **Settings**
 
-In the Notes window, Settings only shows what applies to notes: a Notes page (default layout, scroll sync, notes folder, spell check, AI), Appearance, the editor settings that matter for writing, and the Notes shortcuts.
+In the Notes window, Settings only shows what applies to notes: a Notes page (default layout, scroll sync, notes folder, spell check, AI), Appearance, the editor settings that matter for writing, and the Notes shortcuts. The search box finds a setting on any page.
 
 **In the window**
 

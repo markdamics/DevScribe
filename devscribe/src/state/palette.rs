@@ -180,7 +180,7 @@ pub(super) fn run_palette_action(state: &mut State, action: PaletteAction) -> ic
                 .clamp(MARKDOWN_PREVIEW_ZOOM_MIN, MARKDOWN_PREVIEW_ZOOM_MAX);
             persist_settings(state);
         }
-        PaletteAction::OpenSettings => state.settings_open = true,
+        PaletteAction::OpenSettings => return open_settings(state),
         PaletteAction::SaveFile => return save_current_file(state),
         PaletteAction::NewUntitledFile => begin_untitled_buffer(state),
         PaletteAction::OpenInNotes(path) => spawn_notes_window(state, Some(path)),

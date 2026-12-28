@@ -1,7 +1,7 @@
 //! Persisted app-level settings: every value the Settings panel exposes —
 //! theme mode + accent, syntax theme + its editor-look toggles, chrome
 //! style, chrome density, UI/editor font size, tab size,
-//! line-number visibility, word wrap, and the Explorer/Editor/Toolchains
+//! line-number visibility, word wrap, and the other
 //! toggles — in one JSON file under
 //! `~/.config/devscribe/`, loaded once at startup, best-effort on write (a
 //! failure here is never a hard error — the app just falls back to

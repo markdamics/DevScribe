@@ -241,7 +241,7 @@ pub fn view(state: &State) -> Option<Element<'static, Message>> {
     // "No matches" text are plain, non-capturing `text`/`container`, so
     // without this a click on them (or any other dead space in the panel)
     // would fall through to the backdrop's `on_press` and close the
-    // palette. Same fix as `settings_panel.rs`'s `panel` shield.
+    // palette. Same fix as `settings_panel`'s `panel` shield.
     let panel = mouse_area(panel).on_press(Message::Noop);
 
     let backdrop = mouse_area(
